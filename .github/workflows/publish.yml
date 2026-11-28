@@ -1,0 +1,51 @@
+name: Publish image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Resolve image tags
+        id: tags
+        run: |
+          declared=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/openripper/__init__.py)
+          if [ -z "$declared" ]; then
+            echo "__version__ not found in src/openripper/__init__.py" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF#refs/tags/v}"
+            if [ "$version" != "$declared" ]; then
+              echo "Tag v$version does not match __version__ ($declared); keep them in lockstep." >&2
+              exit 1
+            fi
+            echo "tags=v${version},latest" >> "$GITHUB_OUTPUT"
+            echo "version=${version}" >> "$GITHUB_OUTPUT"
+          else
+            short=$(git rev-parse --short=12 HEAD)
+            echo "tags=sha-${short}" >> "$GITHUB_OUTPUT"
+            # Semver build metadata keeps the image label sortable and traceable.
+            echo "version=${declared}+sha.${short}" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/${{ github.repository_lowercase }}:${{ steps.tags.outputs.tags }}
+          build-args: VERSION=${{ steps.tags.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

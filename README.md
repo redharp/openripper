@@ -16,23 +16,45 @@ Uncertain matches wait for review.
 
 ## Docker
 
-MakeMKV is included in the image. On a Linux host with your optical drive attached:
+Prebuilt images with MakeMKV included are published to the GitHub Container
+Registry:
+
+| Tag | Meaning |
+| --- | ------- |
+| `vX.Y.Z` | Release image, matching the version in `pyproject.toml` |
+| `latest` | Most recent release |
+| `sha-<12>` | Build of a specific `main` commit |
+
+On a Linux host with your optical drive attached:
 
 ```sh
 git clone https://github.com/redharp/openripper.git
 cd openripper
 cp .env.example .env
+docker pull ghcr.io/redharp/openripper:latest
+docker tag ghcr.io/redharp/openripper:latest openripper:local
 ```
 
 Set `OPENRIPPER_LIBRARY_HOST_PATH` and `POSTGRES_PASSWORD` in `.env`, then:
 
 ```sh
-docker compose up -d --build
+docker compose up -d
 ```
+
+Prefer to build from source instead? Use `docker compose up -d --build` and
+skip the pull and tag above.
 
 Open [localhost:8080](http://localhost:8080). The default Compose setup uses
 privileged device access; see [deployment options](docs/DEPLOYMENT.md) for explicit
 drive mappings and storage setup.
+
+## Releases
+
+Releases are cut by tagging `vX.Y.Z` while `__version__` in
+`src/openripper/__init__.py` and `version` in `pyproject.toml` carry the same
+value; the publish workflow refuses a tag that disagrees with `__version__`.
+Each tag publishes the `vX.Y.Z` and `latest` images, and every push to `main`
+publishes `sha-<12>`.
 
 ## Windows
 

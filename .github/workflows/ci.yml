@@ -30,7 +30,7 @@ jobs:
       - run: python scripts/check_packages.py
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '22'
+          node-version: '24'
       - run: node --check src/openripper/static/app.js
       - run: node --check src/openripper/static/integrations.js
       - run: node tests/test_queue_paths.cjs
