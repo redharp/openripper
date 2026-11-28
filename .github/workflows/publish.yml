@@ -45,7 +45,7 @@ jobs:
         with:
           context: .
           push: true
-          tags: ghcr.io/${{ github.repository_lowercase }}:${{ steps.tags.outputs.tags }}
+          tags: ghcr.io/redharp/openripper:${{ steps.tags.outputs.tags }}
           build-args: VERSION=${{ steps.tags.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
