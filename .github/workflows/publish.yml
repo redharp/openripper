@@ -28,13 +28,18 @@ jobs:
               echo "Tag v$version does not match __version__ ($declared); keep them in lockstep." >&2
               exit 1
             fi
-            echo "tags=v${version},latest" >> "$GITHUB_OUTPUT"
-            echo "version=${version}" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags=ghcr.io/redharp/openripper:v${version}"
+              echo "tags=ghcr.io/redharp/openripper:latest"
+              echo "version=${version}"
+            } >> "$GITHUB_OUTPUT"
           else
             short=$(git rev-parse --short=12 HEAD)
-            echo "tags=sha-${short}" >> "$GITHUB_OUTPUT"
             # Semver build metadata keeps the image label sortable and traceable.
-            echo "version=${declared}+sha.${short}" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags=ghcr.io/redharp/openripper:sha-${short}"
+              echo "version=${declared}+sha.${short}"
+            } >> "$GITHUB_OUTPUT"
           fi
       - uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
         with:
@@ -45,7 +50,7 @@ jobs:
         with:
           context: .
           push: true
-          tags: ghcr.io/redharp/openripper:${{ steps.tags.outputs.tags }}
+          tags: ${{ steps.tags.outputs.tags }}
           build-args: VERSION=${{ steps.tags.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
