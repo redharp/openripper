@@ -12,7 +12,7 @@ Assert-Success
 & $buildPython -m PyInstaller --noconfirm --clean --windowed --name OpenRipper `
     --distpath dist/desktop --workpath build/desktop --specpath build `
     --collect-data openripper --collect-all webview --collect-submodules uvicorn `
-    --hidden-import sqlalchemy.dialects.sqlite --hidden-import websockets.legacy.server `
+    --collect-submodules websockets --hidden-import sqlalchemy.dialects.sqlite `
     --exclude-module pytest --exclude-module tkinter packaging/desktop_entry.py
 Assert-Success
 Copy-Item LICENSE, THIRD_PARTY_NOTICES.md -Destination dist/desktop/OpenRipper
@@ -30,6 +30,7 @@ if ($process.ExitCode -ne 0) { throw "Packaged smoke check failed. See $smokeDir
 $result = Get-Content (Join-Path $smokeDirectory 'smoke-result.json') | ConvertFrom-Json
 if ($result.status -ne 'passed') { throw 'Missing packaged smoke check success' }
 $version = (& $buildPython -c 'import openripper; print(openripper.__version__)').Trim()
+Assert-Success
 Compress-Archive -Path dist/desktop/OpenRipper -DestinationPath "dist/OpenRipper-$version-windows-x64.zip" -Force
 if ($Installer) {
     $compiler = Get-Command ISCC.exe -ErrorAction SilentlyContinue

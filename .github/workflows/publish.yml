@@ -18,19 +18,29 @@ jobs:
         id: tags
         run: |
           declared=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/openripper/__init__.py)
+          pyproject_version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
           if [ -z "$declared" ]; then
             echo "__version__ not found in src/openripper/__init__.py" >&2
             exit 1
           fi
+          if [ "$declared" != "$pyproject_version" ]; then
+            echo "pyproject.toml version ($pyproject_version) does not match __version__ ($declared)." >&2
+            exit 1
+          fi
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            version="${GITHUB_REF#refs/tags/v}"
+            tag="${GITHUB_REF#refs/tags/}"
+            version="${tag#v}"
             if [ "$version" != "$declared" ]; then
-              echo "Tag v$version does not match __version__ ($declared); keep them in lockstep." >&2
+              echo "Tag ${tag} does not match __version__ ($declared); keep them in lockstep." >&2
               exit 1
             fi
             {
-              echo "tags=ghcr.io/redharp/openripper:v${version}"
-              echo "tags=ghcr.io/redharp/openripper:latest"
+              echo "tags<<EOF"
+              echo "ghcr.io/redharp/openripper:v${version}"
+              if printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+                echo "ghcr.io/redharp/openripper:latest"
+              fi
+              echo "EOF"
               echo "version=${version}"
             } >> "$GITHUB_OUTPUT"
           else

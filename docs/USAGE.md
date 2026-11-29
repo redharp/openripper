@@ -12,8 +12,8 @@ Interactive API documentation is available at `/api/docs`. Core endpoints:
 - `POST /api/jobs/{id}/retry`
 - `POST /api/jobs/{id}/cancel`
 - `POST /api/jobs/{id}/start` (loaded disc awaiting a manual start)
-- `POST /api/jobs/{id}/dismiss` (hide one failure; retain files)
-- `POST /api/jobs/failed/clear` (hide all failures; retain files)
+- `POST /api/jobs/{id}/dismiss` (hide one failure from history)
+- `POST /api/jobs/failed/clear` (hide all failures from history)
 - `GET /api/handbrake/presets`
 - `POST /api/drives/{id}/rip`
 - `POST /api/drives/{id}/eject`
@@ -86,16 +86,15 @@ submitted assignments persist if publication fails. An enabled Sonarr handoff
 reuses those assignments when the show and episodes match its catalog uniquely. The disc can be ejected and
 the drive reused while a rip waits for matching.
 
-New TV jobs and Library-mode movie jobs stage in `.openripper-staging` beside
-their configured library folder,
-including per-drive destinations. Give OpenRipper write access to that parent,
-and mount it persistently in Docker. Point media scanners at the movie and TV
-folders, not their shared parent. Same-filesystem publication is a rename;
-cross-filesystem publication copies to a temporary non-video filename first.
-Previously completed raw files are not automatically renamed or reclassified.
-Existing pending jobs keep their recorded staging locations.
-Raw disc-folder movie jobs retain staging inside their destination root so
-completion stays a same-filesystem rename, including when that root is a mount.
+Confident Library-mode movie rips and disc-folder rips write directly to their
+destination folder when the target does not already exist. Rips that need naming
+review or episode matching stage in `.openripper-staging` beside their configured
+library folder (including per-drive destinations). Give OpenRipper write access
+to that parent, and mount it persistently in Docker. Point media scanners at the
+movie and TV folders, not their shared parent. Same-filesystem publication is a
+rename; cross-filesystem publication copies to a temporary non-video filename
+first. Previously completed raw files are not automatically renamed or
+reclassified. Existing pending jobs keep their recorded staging locations.
 
 In Library mode, movie rips with multiple possible features wait for review,
 even when the movie identity is confident. A second track lasting an hour or
@@ -106,7 +105,8 @@ short extras to publish them; unselected files remain in staging for separate
 identification. These runtime checks flag uncertainty, not verified extra content.
 
 Use **Clear** on a failure or **Clear failed rips** above the list to hide entries.
-This preserves partial files and diagnostic records; it never deletes media.
+This keeps diagnostic records and never deletes published media; partial files
+from failed or cancelled rips are cleaned up automatically so retries start fresh.
 
 Queued jobs and drives have a **Rip now** button for starting that one queued
 job above the concurrency limit. The saved slot limit stays unchanged; other
@@ -161,12 +161,15 @@ Control artwork in **Settings → Artwork → Save posters and video thumbnails*
 TMDB token, OpenRipper downloads a poster for a confidently identified movie
 or show. Show posters are saved at the show level, above the season folders.
 
-With FFmpeg available, OpenRipper saves a frame beside each published episode
-as `<episode>-thumb.jpg`. A movie without a poster gets a `thumb.jpg` from
-the main feature. The dashboard prefers a poster and falls back to a generated
-frame. Existing image files are preserved. The Docker image includes FFmpeg.
-On Windows, install FFmpeg on the server's PATH, set `OPENRIPPER_FFMPEG_BIN`,
-or set `ffmpeg_bin` to the executable path in the JSON preferences file.
+With FFmpeg available, OpenRipper caches a preview frame internally alongside
+its preferences (`artwork/<job-id>.jpg`) for dashboard display rather than
+writing `thumb.jpg` or `<episode>-thumb.jpg` files into your media library, so
+Jellyfin, Plex, and other media servers manage their own library artwork without
+conflicts. The dashboard prefers a TMDB poster when present and falls back to
+the cached preview frame (or any legacy library thumbnail already on disk). The
+Docker image includes FFmpeg. On Windows, install FFmpeg on the server's PATH,
+set `OPENRIPPER_FFMPEG_BIN`, or set `ffmpeg_bin` to the executable path in the
+JSON preferences file.
 
 ## Storage and output checks
 
@@ -242,12 +245,9 @@ are sent in the link.
 - A disc is handled once per service session. Removing and reinserting it allows
   another rip. After a restart, automatic ripping may process an inserted disc
   again; disable automation before restarting if you want to review it first.
-- Interrupted work is marked failed. Retry can reuse completed titles, but the
-  incomplete title starts again in a fresh folder. Once a disc has been scanned,
-  Retry compares the scanned titles before reusing completed files or writing new
-  ones. Partial files and MakeMKV diagnostics are retained beside the job's staging
-  folder under `<job-id>.attempts`. The job detail API includes the retained path
-  in the event details. Cancel and Clear preserve those files.
+- Interrupted, failed, or cancelled work is marked accordingly and cleans up its
+  partial staging files automatically so retries start fresh without leftover
+  temporary files. Job events retain diagnostic details and error messages.
 - A Library-mode movie rip that cannot publish automatically stays in
   **Needs review**. Correct a naming conflict or restore access to the library,
   then publish from review. The disc can be removed after the video is staged.

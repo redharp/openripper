@@ -94,3 +94,8 @@ def test_closed_dashboard_releases_live_connection_without_next_poll(tmp_path):
         assert not server.server.config.app.state.service._subscribers
     finally:
         server.stop()
+
+
+def test_is_openripper_returns_false_on_non_dict_json(monkeypatch):
+    monkeypatch.setattr("openripper.desktop.read_json", lambda _url: ["unexpected"])
+    assert is_openripper("http://127.0.0.1:8080") is False

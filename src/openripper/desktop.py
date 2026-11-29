@@ -46,9 +46,15 @@ def read_json(url: str) -> dict:
 
 def is_openripper(url: str) -> bool:
     try:
+        spec = read_json(url + "/openapi.json")
+        health = read_json(url + "/healthz")
+        if not isinstance(spec, dict) or not isinstance(health, dict):
+            return False
+        info = spec.get("info")
         return (
-            read_json(url + "/openapi.json").get("info", {}).get("title") == "OpenRipper"
-            and read_json(url + "/healthz").get("status") == "ok"
+            isinstance(info, dict)
+            and info.get("title") == "OpenRipper"
+            and health.get("status") == "ok"
         )
     except (OSError, ValueError, URLError):
         return False
@@ -66,11 +72,14 @@ def desktop_settings(data_dir: Path, *, simulate: bool = False) -> Settings:
     mkv = shutil.which("makemkvcon64") or shutil.which("makemkvcon")
     if not mkv:
         for variable in ("ProgramFiles(x86)", "ProgramFiles"):
-            candidate = Path(os.environ.get(variable, "C:/Program Files")) / "MakeMKV"
+            base = (os.environ.get(variable) or "").strip() or "C:/Program Files"
+            candidate = Path(base) / "MakeMKV"
             for name in ("makemkvcon64.exe", "makemkvcon.exe"):
                 if (candidate / name).is_file():
                     mkv = str(candidate / name)
                     break
+            if mkv:
+                break
     defaults["OPENRIPPER_MAKEMKV_BIN"] = mkv or "makemkvcon"
     # Don't mutate process environment or override existing deployment settings.
     previous = dict(os.environ)
@@ -114,7 +123,7 @@ class LocalServer:
                     access_log=False,
                     loop="asyncio",
                     http="h11",
-                    ws="websockets",
+                    ws="auto",
                     timeout_graceful_shutdown=5,
                 )
             )
@@ -206,15 +215,20 @@ def run() -> None:
             local = LocalServer(desktop_settings(args.data_dir, simulate=True), port=0)
             url = local.start()
             health = read_json(url + "/healthz")
-            with build_opener(ProxyHandler({})).open(url + "/assets/app.js") as response:
-                assert response.status == 200 and len(response.read()) > 100
-            assert health["simulation"] and not health["auto_rip"]
+            with build_opener(ProxyHandler({})).open(url + "/assets/app.js", timeout=2) as response:
+                if response.status != 200 or len(response.read()) <= 100:
+                    raise RuntimeError("Packaged dashboard asset failed to load")
+            if not (
+                isinstance(health, dict) and health.get("simulation") and not health.get("auto_rip")
+            ):
+                raise RuntimeError("Packaged smoke test did not start in paused simulation mode")
             # Discovery may already have registered the simulated disc. Paused
             # jobs are expected; the smoke check must reject actual rip work.
-            assert all(
-                job["status"] == "awaiting_start"
-                for job in read_json(url + "/api/overview")["active_jobs"]
-            )
+            overview = read_json(url + "/api/overview")
+            if not isinstance(overview, dict) or not all(
+                job["status"] == "awaiting_start" for job in overview.get("active_jobs", [])
+            ):
+                raise RuntimeError("Packaged smoke test started unexpected rip work")
             if args.smoke_window:
                 check_native_window(url, args.data_dir)
             (args.data_dir / "smoke-result.json").write_text(

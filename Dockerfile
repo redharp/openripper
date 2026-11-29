@@ -6,6 +6,8 @@ ARG VERSION=0.2.0
 LABEL org.opencontainers.image.title="OpenRipper"
 LABEL org.opencontainers.image.description="Self-hosted automatic DVD and Blu-ray ripping"
 LABEL org.opencontainers.image.version="${VERSION}"
+LABEL org.opencontainers.image.source="https://github.com/redharp/openripper"
+LABEL org.opencontainers.image.licenses="MIT"
 
 COPY --from=makemkv /opt/makemkv /opt/makemkv
 
@@ -17,8 +19,9 @@ RUN apk add --no-cache \
     && ln -s /usr/lib/libudev.so.1 /usr/lib/libudev.so \
     && mkdir -p /opt/makemkv/appdata \
     && tar -xf /opt/makemkv/share/MakeMKV/appdata.tar -C /opt/makemkv/appdata \
-    && ln -s "$(find /opt/makemkv/appdata -name 'sdf_*.bin' -print -quit)" \
-      /opt/makemkv/appdata/sdf.bin
+    && sdf="$(find /opt/makemkv/appdata -name 'sdf_*.bin' -print -quit)" \
+    && test -n "$sdf" \
+    && ln -s "$sdf" /opt/makemkv/appdata/sdf.bin
 
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE alembic.ini ./
@@ -36,6 +39,7 @@ ENV HOME=/config \
     PYTHONUNBUFFERED=1 \
     OPENRIPPER_DATABASE_URL=postgresql+psycopg://openripper:openripper@postgres:5432/openripper \
     OPENRIPPER_LIBRARY_ROOT=/media/library \
+    OPENRIPPER_PREFERENCES_PATH=/config/openripper.json \
     OPENRIPPER_MAKEMKV_BIN=/opt/makemkv/bin/makemkvcon \
     OPENRIPPER_SDF_PATH=/opt/makemkv/appdata/sdf.bin
 

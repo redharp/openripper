@@ -31,18 +31,18 @@ On a Linux host with your optical drive attached:
 git clone https://github.com/redharp/openripper.git
 cd openripper
 cp .env.example .env
-docker pull ghcr.io/redharp/openripper:latest
-docker tag ghcr.io/redharp/openripper:latest openripper:local
 ```
 
-Set `OPENRIPPER_LIBRARY_HOST_PATH` and `POSTGRES_PASSWORD` in `.env`, then:
+Set `OPENRIPPER_LIBRARY_HOST_PATH` and `POSTGRES_PASSWORD` in `.env`, then pull
+the prebuilt image and start:
 
 ```sh
+docker compose pull
 docker compose up -d
 ```
 
 Prefer to build from source instead? Use `docker compose up -d --build` and
-skip the pull and tag above.
+skip `docker compose pull`.
 
 Open [localhost:8080](http://localhost:8080). The default Compose setup uses
 privileged device access; see [deployment options](docs/DEPLOYMENT.md) for explicit
@@ -52,9 +52,9 @@ drive mappings and storage setup.
 
 Releases are cut by tagging `vX.Y.Z` while `__version__` in
 `src/openripper/__init__.py` and `version` in `pyproject.toml` carry the same
-value; the publish workflow refuses a tag that disagrees with `__version__`.
-Each tag publishes the `vX.Y.Z` and `latest` images, and every push to `main`
-publishes `sha-<12>`.
+value; the publish workflow refuses tags or metadata that disagree.
+Each stable `vX.Y.Z` tag publishes `vX.Y.Z` and `latest` (prerelease tags publish
+only their own tag), and every push to `main` publishes `sha-<12>`.
 
 ## Windows
 

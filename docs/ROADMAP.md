@@ -4,9 +4,7 @@ These are requested follow-ups, not implemented capabilities.
 
 ## Reliability and post-rip quality
 
-- Direct-to-destination ripping without redundant temp-staging moves, cleaning up partial files cleanly on failure so interrupted rips simply restart fresh.
-- Accurate movie/episode naming, metadata matching, and cover art/thumbnails that work seamlessly with Jellyfin, Plex, Sonarr, and Radarr instead of overriding scanner artwork.
-- Check available space and mounted-share health before starting work.
+- Check mounted-share health before starting work and surface mount drops clearly.
 - Distinguish a duplicate disc from a deliberate rerip, with explicit choices.
 
 ## Queue control

@@ -15,13 +15,23 @@ from sqlalchemy import (
     String,
     Text,
     create_engine,
+    event,
+    inspect,
     select,
     text,
 )
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
-ACTIVE_JOB_STATUS_SQL = "status IN ('scanning','queued','ripping','publishing')"
+ACTIVE_JOB_STATUS_SQL = "status IN ('scanning','queued','ripping')"
+LEGACY_DRIVE_COLUMNS = (
+    "firmware_platform",
+    "firmware_date",
+    "firmware_type",
+    "flash_candidate",
+    "flash_profile",
+)
 
 
 def now_iso() -> datetime:
@@ -135,6 +145,16 @@ def _parameterize(sql: str, params: tuple[Any, ...]) -> tuple[str, dict[str, Any
     return rendered, bindings
 
 
+def _configure_sqlite(dbapi_connection: Any, _: Any) -> None:
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=15000")
+    finally:
+        cursor.close()
+
+
 class Database:
     def __init__(self, url: str):
         self.url = url
@@ -144,13 +164,45 @@ class Database:
             pool_pre_ping=True,
             connect_args=connect_args,
         )
+        if url.startswith("sqlite"):
+            event.listen(self.engine, "connect", _configure_sqlite)
 
     def initialize(self) -> None:
         Base.metadata.create_all(self.engine)
+        if self.engine.dialect.name == "sqlite":
+            self._upgrade_legacy_sqlite()
+
+    def _upgrade_legacy_sqlite(self) -> None:
+        drive_columns = {col["name"] for col in inspect(self.engine).get_columns("drives")}
+        stale_columns = [col for col in LEGACY_DRIVE_COLUMNS if col in drive_columns]
+        with self.engine.begin() as connection:
+            for column in stale_columns:
+                connection.execute(text(f"ALTER TABLE drives DROP COLUMN {column}"))
+            if stale_columns:
+                connection.execute(
+                    text("UPDATE drives SET uhd_status = 'unknown', firmware_message = ''")
+                )
+            index_sql = connection.execute(
+                text(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type = 'index' AND name = 'jobs_one_active_per_drive_idx'"
+                )
+            ).scalar_one_or_none()
+            if index_sql and "'publishing'" in index_sql:
+                connection.execute(text("DROP INDEX jobs_one_active_per_drive_idx"))
+                connection.execute(
+                    text(
+                        "CREATE UNIQUE INDEX jobs_one_active_per_drive_idx "
+                        f"ON jobs (drive_id) WHERE {ACTIVE_JOB_STATUS_SQL}"
+                    )
+                )
 
     def ping(self) -> bool:
-        with self.engine.connect() as connection:
-            return bool(connection.execute(text("SELECT 1")).scalar_one())
+        try:
+            with self.engine.connect() as connection:
+                return bool(connection.execute(text("SELECT 1")).scalar_one())
+        except SQLAlchemyError:
+            return False
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> int:
         rendered, bindings = _parameterize(sql, params)
@@ -338,6 +390,13 @@ class Database:
             result["episode_assignments"] = (
                 assignments.details.get("assignments", []) if assignments else []
             )
+            handoff = session.scalar(
+                select(Event)
+                .where(Event.job_id == job_id, Event.message.like("Library handoff:%"))
+                .order_by(Event.id.desc())
+                .limit(1)
+            )
+            result["latest_handoff_event"] = _model_dict(handoff) if handoff else None
             return result
 
     def add_event(

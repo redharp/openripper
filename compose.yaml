@@ -21,7 +21,7 @@ services:
   openripper:
     build:
       context: .
-    image: openripper:local
+    image: "${OPENRIPPER_IMAGE:-ghcr.io/redharp/openripper:latest}"
     container_name: openripper
     init: true
     restart: unless-stopped
@@ -32,7 +32,7 @@ services:
     ports:
       - "${OPENRIPPER_PORT:-8080}:8080"
     environment:
-      OPENRIPPER_DATABASE_URL: "postgresql+psycopg://${POSTGRES_USER:-openripper}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-openripper}"
+      OPENRIPPER_DATABASE_URL: "${OPENRIPPER_DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-openripper}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-openripper}}"
       OPENRIPPER_AUTO_RIP: "${OPENRIPPER_AUTO_RIP:-true}"
       OPENRIPPER_OUTPUT_MODE: "${OPENRIPPER_OUTPUT_MODE:-library}"
       OPENRIPPER_ARTWORK_ENABLED: "${OPENRIPPER_ARTWORK_ENABLED:-true}"
