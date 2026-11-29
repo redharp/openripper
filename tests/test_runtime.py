@@ -36,3 +36,47 @@ def test_transfer_measurements_handle_warmup_stalls_and_completion():
     stalled = meter.sample(80, 500, 1000)
     assert stalled["eta_seconds"] is None
     assert stalled["seconds_since_write"] == 70
+    # A trickle below 0.5 B/s rounds to 0 B/s and must not report an absurd ETA.
+    trickle = TransferMeter(0)
+    sample = trickle.sample(10, 1, 1000)
+    assert sample["bytes_per_second"] == 0
+    assert sample["eta_seconds"] is None
+
+
+@pytest.mark.asyncio
+async def test_slot_releases_capacity_and_override_under_repeated_cancellation():
+    slots = RipSlots(1)
+    entered = asyncio.Event()
+    waiter_acquired = asyncio.Event()
+
+    async def hold_override_slot():
+        async with slots.slot("job-override"):
+            entered.set()
+            await asyncio.Future()
+
+    async def wait_for_slot():
+        async with slots.slot("job-next"):
+            waiter_acquired.set()
+
+    await slots.override("job-override")
+    holder = asyncio.create_task(hold_override_slot())
+    await asyncio.wait_for(entered.wait(), 1)
+    assert slots.active == 1
+    assert "job-override" in slots.active_overrides
+
+    waiter = asyncio.create_task(wait_for_slot())
+    await asyncio.sleep(0)
+    assert not waiter_acquired.is_set()
+
+    # Hold _condition while issuing two cancellations so the second hits the finally block.
+    async with slots._condition:
+        holder.cancel()
+        await asyncio.sleep(0)
+        holder.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(holder, 1)
+    await asyncio.wait_for(waiter, 1)
+    assert waiter_acquired.is_set()
+    assert slots.active == 0
+    assert not slots.active_overrides

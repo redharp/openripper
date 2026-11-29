@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 import tempfile
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, ValidationError
+from sqlalchemy.exc import IntegrityError
 
 from . import __version__
 from .arr import PROVIDERS, ArrClient, ArrConfig, ArrError
@@ -31,6 +34,30 @@ from .makemkv import (
 )
 from .output import validate_template
 from .service import RipperService
+
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _coerce_int(value: Any, *, allow_none: bool = False) -> int | None:
+    if value is None and allow_none:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("Boolean is not a valid integer")
+    return int(value)
+
+
+def _origin_allowed(origin_header: str | None, host_header: str | None) -> bool:
+    if not origin_header:
+        return True
+    parsed = urlsplit(origin_header)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    if parsed.hostname.lower() in LOOPBACK_HOSTS:
+        return True
+    if not host_header:
+        return False
+    return parsed.netloc.lower() == host_header.strip().lower()
 
 
 class IntegrationUpdate(BaseModel):
@@ -57,11 +84,16 @@ def persist_settings(settings: Settings) -> None:
     path = settings.preferences_path
     path.parent.mkdir(parents=True, exist_ok=True)
     persisted = settings.public_preferences()
+    integrations = (
+        settings.persisted_integrations()
+        if hasattr(settings, "persisted_integrations")
+        else settings.integrations
+    )
     persisted.update(
         movie_root=str(settings.movie_root),
         tv_root=str(settings.tv_root),
         ffmpeg_bin=settings.ffmpeg_bin,
-        integrations=settings.integrations,
+        integrations=integrations,
     )
     with tempfile.NamedTemporaryFile(
         mode="w", dir=path.parent, suffix=".tmp", delete=False, encoding="utf-8"
@@ -173,9 +205,10 @@ def create_app(
         return FileResponse(static_root / "index.html")
 
     @app.get("/healthz")
-    async def health() -> dict[str, Any]:
-        return {
-            "status": "ok",
+    async def health() -> JSONResponse:
+        database_ready = database.ping()
+        payload = {
+            "status": "ok" if database_ready else "degraded",
             "version": __version__,
             "simulation": settings.simulate,
             "auto_rip": settings.auto_rip,
@@ -186,9 +219,10 @@ def create_app(
             "database": "postgresql"
             if settings.database_url.startswith("postgresql")
             else "sqlite",
-            "database_ready": database.ping(),
+            "database_ready": database_ready,
             "discovery": "udev+makemkv" if settings.udev_discovery else "makemkv-polling",
         }
+        return JSONResponse(payload, status_code=200 if database_ready else 503)
 
     @app.get("/api/settings")
     async def get_settings() -> dict[str, Any]:
@@ -225,11 +259,25 @@ def create_app(
                     409, "Wait for active naming tasks to finish before changing connections"
                 )
             values = {**settings.integrations, provider: config.private()}
+            overrides = getattr(settings, "_env_integration_fields", None)
+            extra = (
+                {"_env_integration_fields": {k: set(v) for k, v in overrides.items()}}
+                if isinstance(overrides, dict)
+                else {}
+            )
+            updated = replace(settings, integrations=values, **extra)
+            if hasattr(updated, "clear_env_integration_override"):
+                updated.clear_env_integration_override(provider)
             try:
-                persist_settings(replace(settings, integrations=values))
+                persist_settings(updated)
             except OSError:
                 raise HTTPException(422, "Could not save integration settings") from None
-            settings.integrations = values
+            if hasattr(settings, "set_integration"):
+                settings.set_integration(provider, config.private())
+            else:
+                if hasattr(settings, "clear_env_integration_override"):
+                    settings.clear_env_integration_override(provider)
+                settings.integrations = values
         return config.public()
 
     @app.post("/api/integrations/{provider}/test")
@@ -244,27 +292,67 @@ def create_app(
         integration_config(provider)
         try:
             items = await service.handoffs.client(provider).library(query)
-            return [
-                {"id": m["id"], "title": m["title"], "year": m.get("year")} for m in items[:100]
-            ]
         except ArrError as exc:
             raise HTTPException(422, str(exc)) from None
+        if not isinstance(items, list):
+            raise HTTPException(422, f"{provider.title()} returned an invalid library list")
+        results = []
+        for item in items[:100]:
+            if (
+                not isinstance(item, dict)
+                or "id" not in item
+                or not isinstance(item.get("title"), str)
+            ):
+                raise HTTPException(422, f"{provider.title()} returned an invalid library item")
+            try:
+                item_id = _coerce_int(item["id"])
+                year = _coerce_int(item.get("year"), allow_none=True)
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    422, f"{provider.title()} returned an invalid library item"
+                ) from None
+            results.append({"id": item_id, "title": item["title"], "year": year})
+        return results
 
     @app.get("/api/integrations/sonarr/episodes/{series_id}")
     async def integration_episodes(series_id: int):
+        if series_id <= 0:
+            raise HTTPException(422, "Series ID must be positive")
         try:
             items = await service.handoffs.client("sonarr").request(
                 "GET", "episode", params={"seriesId": series_id}
             )
-            return [
-                {k: item.get(k) for k in ("id", "title", "seasonNumber", "episodeNumber")}
-                for item in items
-            ]
         except ArrError as exc:
             raise HTTPException(422, str(exc)) from None
+        if not isinstance(items, list):
+            raise HTTPException(422, "Sonarr returned an invalid episode list")
+        episodes = []
+        for item in items:
+            if not isinstance(item, dict) or "id" not in item:
+                raise HTTPException(422, "Sonarr returned an invalid episode item")
+            title = item.get("title")
+            if title is not None and not isinstance(title, str):
+                raise HTTPException(422, "Sonarr returned an invalid episode item")
+            try:
+                episode_id = _coerce_int(item["id"])
+                season_number = _coerce_int(item.get("seasonNumber"), allow_none=True)
+                episode_number = _coerce_int(item.get("episodeNumber"), allow_none=True)
+            except (TypeError, ValueError):
+                raise HTTPException(422, "Sonarr returned an invalid episode item") from None
+            episodes.append(
+                {
+                    "id": episode_id,
+                    "title": title,
+                    "seasonNumber": season_number,
+                    "episodeNumber": episode_number,
+                }
+            )
+        return episodes
 
     @app.post("/api/jobs/{job_id}/integration", status_code=202)
     async def start_handoff(job_id: str, payload: HandoffRequest):
+        if not database.job_detail(job_id):
+            raise HTTPException(404, "Job not found")
         try:
             await service.handoffs.start(
                 job_id, payload.provider, payload.target_id, [f.model_dump() for f in payload.files]
@@ -275,6 +363,8 @@ def create_app(
 
     @app.post("/api/jobs/{job_id}/integration/check", status_code=202)
     async def check_handoff(job_id: str):
+        if not database.job_detail(job_id):
+            raise HTTPException(404, "Job not found")
         try:
             await service.handoffs.check(job_id)
         except ArrError as exc:
@@ -302,8 +392,10 @@ def create_app(
     @app.post("/api/jobs/failed/clear")
     async def clear_failed():
         count = database.execute("UPDATE jobs SET status='dismissed' WHERE status='failed'")
-        database.add_event(f"Cleared {count} failed entries; partial files retained")
-        await service.broadcast()
+        if count:
+            noun = "entry" if count == 1 else "entries"
+            database.add_event(f"Cleared {count} failed {noun}")
+            await service.broadcast()
         return {"cleared": count}
 
     @app.post("/api/jobs/{job_id}/dismiss")
@@ -313,12 +405,14 @@ def create_app(
             raise HTTPException(404, "Job not found")
         if job["status"] != "failed":
             raise HTTPException(409, "Only failed rips can be cleared")
-        database.execute(
+        count = database.execute(
             "UPDATE jobs SET status='dismissed' WHERE id=? AND status='failed'", (job_id,)
         )
-        database.add_event("Failed entry cleared; partial files retained", job_id=job_id)
+        if count == 0:
+            raise HTTPException(409, "Only failed rips can be cleared")
+        database.add_event("Failed entry cleared", job_id=job_id)
         await service.broadcast()
-        return {"cleared": 1}
+        return {"cleared": count}
 
     @app.put("/api/settings")
     async def save_settings(payload: PreferencesUpdate) -> dict[str, Any]:
@@ -328,14 +422,19 @@ def create_app(
                 "('scanning','queued','ripping','publishing','needs_review') LIMIT 1"
             )
             values = payload.model_dump(exclude_none=True)
-            protected = set(values) - {"max_concurrent_rips", "auto_rip"}
-            current = settings.public_preferences()
-            if busy and any(values[name] != current[name] for name in protected):
-                raise HTTPException(
-                    409,
-                    "While jobs are active, only automatic ripping and concurrent rips can change",
-                )
-            root = Path(payload.library_root.strip()).expanduser()
+            for name in (
+                "library_root",
+                "movie_root",
+                "tv_root",
+                "handbrake_bin",
+                "handbrake_preset",
+            ):
+                if name in values:
+                    stripped = values[name].strip()
+                    if not stripped:
+                        raise HTTPException(422, f"{name} cannot be blank")
+                    values[name] = stripped
+            root = Path(values["library_root"]).expanduser()
             if not root.is_absolute():
                 raise HTTPException(422, "Use an absolute destination path on the ripper host")
             root = root.resolve()
@@ -349,13 +448,33 @@ def create_app(
             if "drive_paths" in values:
                 if len(values["drive_paths"]) > 32:
                     raise HTTPException(422, "At most 32 drive overrides are supported")
-                for path_value in values["drive_paths"].values():
-                    if not Path(path_value).expanduser().is_absolute():
+                normalized_drives: dict[str, str] = {}
+                for key, path_value in values["drive_paths"].items():
+                    stripped_key = key.strip()
+                    stripped_path = path_value.strip()
+                    if not stripped_key or not stripped_path:
+                        raise HTTPException(422, "Drive destinations cannot be blank")
+                    candidate = Path(stripped_path).expanduser()
+                    if not candidate.is_absolute():
                         raise HTTPException(422, "Drive destinations must be absolute paths")
-                values["drive_paths"] = {
-                    key: str(Path(value).expanduser().resolve())
-                    for key, value in values["drive_paths"].items()
+                    normalized_drives[stripped_key] = str(candidate.resolve())
+                values["drive_paths"] = normalized_drives
+            protected = set(values) - {"max_concurrent_rips", "auto_rip"}
+            current = settings.public_preferences()
+            if isinstance(current.get("drive_paths"), dict):
+                current["drive_paths"] = {
+                    k: str(Path(v).expanduser().resolve())
+                    for k, v in current["drive_paths"].items()
                 }
+            if busy and any(
+                (str(values[name]) if isinstance(values[name], Path) else values[name])
+                != current[name]
+                for name in protected
+            ):
+                raise HTTPException(
+                    409,
+                    "While jobs are active, only automatic ripping and concurrent rips can change",
+                )
             try:
                 for name in ("disc_folder_template", "movie_name_template", "tv_name_template"):
                     if name in values:
@@ -369,7 +488,15 @@ def create_app(
                     updated.movie_root = root / "Movies"
                 if payload.tv_root is None:
                     updated.tv_root = root / "TV"
-            if updated.handbrake_enabled and not shutil.which(updated.handbrake_bin):
+            handbrake_changed = (
+                updated.handbrake_enabled != settings.handbrake_enabled
+                or updated.handbrake_bin != settings.handbrake_bin
+            )
+            if (
+                updated.handbrake_enabled
+                and handbrake_changed
+                and not shutil.which(updated.handbrake_bin)
+            ):
                 raise HTTPException(
                     422, "HandBrakeCLI was not found. Install it separately or fix its path"
                 )
@@ -381,7 +508,6 @@ def create_app(
                         destination.mkdir(parents=True, exist_ok=True)
                         with tempfile.TemporaryFile(dir=destination):
                             pass
-                    updated.staging_root.mkdir(parents=True, exist_ok=True)
                 persist_settings(updated)
             except OSError as exc:
                 raise HTTPException(422, f"Could not save destination/settings: {exc}") from exc
@@ -404,7 +530,7 @@ def create_app(
         job["telemetry"] = service._telemetry.get(job_id, {})
         job["integration"] = handoff_state(job)
         job["naming_supported"] = True
-        if job["stage_path"]:
+        if job["stage_path"] and (job["title"] or settings.output_mode == "disc"):
             job["destination_folder"] = str(service.destination_folder(job))
         return job
 
@@ -416,26 +542,33 @@ def create_app(
             return await service.update_metadata(job_id, **payload.model_dump())
         except (ValueError, OSError) as exc:
             raise HTTPException(409, str(exc)) from exc
+        except IntegrityError as exc:
+            raise HTTPException(409, "Another job is already active on this drive") from exc
 
     @app.get("/api/jobs/{job_id}/artwork")
     async def artwork(job_id: str) -> FileResponse:
+        if not JOB_ID_RE.fullmatch(job_id):
+            raise HTTPException(404, "No saved artwork")
         job = database.job_detail(job_id)
         if not job or not job["final_path"]:
             raise HTTPException(404, "No saved artwork")
         folder = Path(job["final_path"])
         kind = job["media_type"]
-        candidates = [
+        cache_root = settings.artwork_cache_root.resolve()
+        cached_thumb = dashboard_thumbnail_path(settings.artwork_cache_root, job_id)
+        candidates: list[Path] = [
             poster_path(job),
             folder / "poster.jpg",  # Older TV jobs saved the poster beside the episodes.
-            dashboard_thumbnail_path(settings.artwork_cache_root, job_id),
-            *(
-                thumbnail_path(Path(title["ripped_path"]), kind)
-                for title in published_videos(job)
-            ),
         ]
+        if not cached_thumb.is_symlink() and cached_thumb.resolve().is_relative_to(cache_root):
+            candidates.append(cached_thumb)
+        candidates.extend(
+            thumbnail_path(Path(title["ripped_path"]), kind) for title in published_videos(job)
+        )
         for path in candidates:
-            if path.is_file():
-                return FileResponse(path, media_type="image/jpeg")
+            if path.is_symlink() or not path.is_file():
+                continue
+            return FileResponse(path, media_type="image/jpeg")
         raise HTTPException(404, "No saved artwork")
 
     @app.post("/api/jobs/{job_id}/retry", status_code=202)
@@ -446,6 +579,8 @@ def create_app(
             raise HTTPException(404, "Job not found") from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
+        except IntegrityError as exc:
+            raise HTTPException(409, "Another job is already active on this drive") from exc
         return {"status": "queued"}
 
     @app.post("/api/jobs/{job_id}/start-now", status_code=202)
@@ -466,6 +601,8 @@ def create_app(
             raise HTTPException(404, "Job not found") from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
+        except IntegrityError as exc:
+            raise HTTPException(409, "Another job is already active on this drive") from exc
         return {"job_id": job_id}
 
     @app.post("/api/jobs/{job_id}/cancel", status_code=202)
@@ -480,26 +617,32 @@ def create_app(
 
     @app.post("/api/drives/{drive_id}/rip", status_code=202)
     async def rip_drive(drive_id: str) -> dict[str, str]:
-        row = database.fetchone("SELECT * FROM drives WHERE id=?", (drive_id,))
-        if not row:
-            raise HTTPException(404, "Drive not found")
-        if not row["disc_name"]:
-            raise HTTPException(409, "There is no disc in this drive")
-        if not row["online"]:
-            raise HTTPException(409, "This drive is disconnected")
-        drive = DriveInfo(
-            id=row["id"],
-            disc_index=row["disc_index"],
-            name=row["name"],
-            device=row["device"],
-            disc_name=row["disc_name"],
-            state=row["state"],
-            status_text=row["status_text"],
-        )
-        job_id = service.queue_drive(drive)
-        pending = database.job_detail(job_id)
-        if pending and pending["status"] == "awaiting_start":
-            await service.start_pending(job_id, "auto")
+        async with service._poll_lock:
+            row = database.fetchone("SELECT * FROM drives WHERE id=?", (drive_id,))
+            if not row:
+                raise HTTPException(404, "Drive not found")
+            if not row["disc_name"]:
+                raise HTTPException(409, "There is no disc in this drive")
+            if not row["online"]:
+                raise HTTPException(409, "This drive is disconnected")
+            drive = DriveInfo(
+                id=row["id"],
+                disc_index=row["disc_index"],
+                name=row["name"],
+                device=row["device"],
+                disc_name=row["disc_name"],
+                state=row["state"],
+                status_text=row["status_text"],
+            )
+            try:
+                job_id = service.queue_drive(drive)
+                pending = database.job_detail(job_id)
+                if pending and pending["status"] == "awaiting_start":
+                    await service.start_pending(job_id, "auto")
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except IntegrityError as exc:
+                raise HTTPException(409, "Another job is already active on this drive") from exc
         return {"job_id": job_id}
 
     @app.post("/api/drives/{drive_id}/eject", status_code=202)
@@ -510,6 +653,8 @@ def create_app(
             raise HTTPException(404, "Drive not found") from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
+        except MakeMKVError as exc:
+            raise HTTPException(503, str(exc)) from exc
         return {"status": "tray_opened"}
 
     @app.post("/api/drives/{drive_id}/compatibility")
@@ -518,16 +663,26 @@ def create_app(
             return await service.check_compatibility(drive_id)
         except KeyError as exc:
             raise HTTPException(404, "Drive not found") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/poll", status_code=202)
     async def poll_now(
         _: Annotated[dict[str, Any] | None, Body()] = None,
     ) -> dict[str, str]:
-        await service.poll_once()
+        try:
+            await service.poll_once()
+        except MakeMKVError as exc:
+            raise HTTPException(503, str(exc)) from exc
         return {"status": "complete"}
 
     @app.websocket("/api/ws")
     async def websocket(websocket: WebSocket) -> None:
+        if not _origin_allowed(
+            websocket.headers.get("origin"), websocket.headers.get("host")
+        ):
+            await websocket.close(code=1008)
+            return
         await websocket.accept()
 
         async def send_updates() -> None:
@@ -544,7 +699,7 @@ def create_app(
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
-        except WebSocketDisconnect:
+        except (WebSocketDisconnect, RuntimeError, ConnectionResetError):
             return
         finally:
             for task in tasks:

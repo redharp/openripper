@@ -7,6 +7,7 @@ import os
 import re
 import signal
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
@@ -20,6 +21,7 @@ CAPTURE_LIMIT_BYTES = 16 * 1024 * 1024
 DISC_SCAN_TIMEOUT = 600
 DISCOVERY_TIMEOUT = 30
 COMPATIBILITY_TIMEOUT = 45
+EJECT_TIMEOUT = 15
 
 
 async def stop_process(process: asyncio.subprocess.Process) -> None:
@@ -99,12 +101,14 @@ class RipperBackend(Protocol):
 
     async def eject(self, device: str) -> None: ...
 
-    async def compatibility_info(self, device: str) -> CompatibilityInfo: ...
+    async def compatibility_info(
+        self, device: str, product_hint: str = ""
+    ) -> CompatibilityInfo: ...
 
 
 def _csv_fields(line: str) -> list[str]:
     _, _, payload = line.partition(":")
-    return next(csv.reader([payload], skipinitialspace=False))
+    return next(csv.reader([payload.replace("\x00", "")], skipinitialspace=False))
 
 
 def _drive_id(index: int, name: str, device: str) -> str:
@@ -187,6 +191,7 @@ def successful_title_scan(output: str) -> bool:
 def rip_arguments(device: str, title_index: int, destination: Path) -> tuple[str, ...]:
     return (
         "--robot",
+        "--progress=-same",
         "--cache=1024",
         "--decrypt",
         "--minlength=0",
@@ -426,7 +431,9 @@ class MakeMKVBackend:
         before = set(destination.glob("*.mkv"))
         arguments = rip_arguments(device, title_index, destination)
         profile_path = None
-        if self.settings is not None:
+        if self.settings is not None and (
+            self.settings.audio_mode != "all" or self.settings.subtitle_mode != "all"
+        ):
             from .output import track_profile
 
             profile_path = track_profile(
@@ -446,8 +453,14 @@ class MakeMKVBackend:
             )
         except FileNotFoundError as exc:
             if profile_path:
-                profile_path.unlink(missing_ok=True)
+                with suppress(OSError):
+                    profile_path.unlink(missing_ok=True)
             raise MakeMKVError(f"{self.binary} was not found") from exc
+        except OSError:
+            if profile_path:
+                with suppress(OSError):
+                    profile_path.unlink(missing_ok=True)
+            raise
         assert process.stdout
         messages: list[str] = []
         log_path = destination / "makemkv.log"
@@ -464,9 +477,9 @@ class MakeMKVBackend:
                         await progress(0, "Disc read error; MakeMKV is retrying")
                     match = progress_pattern.match(line)
                     if match:
-                        current, total, maximum = (int(value) for value in match.groups())
-                        denominator = maximum or total or 1
-                        await progress(min(1.0, current / denominator), "Ripping title")
+                        _current, total, maximum = (int(value) for value in match.groups())
+                        if maximum > 0:
+                            await progress(min(1.0, total / maximum), "Ripping title")
             return_code = await process.wait()
             if return_code:
                 raise MakeMKVError(makemkv_failure(messages, "MakeMKV rip failed"))
@@ -477,16 +490,20 @@ class MakeMKVBackend:
                 )
             succeeded = True
             return max(created, key=lambda path: path.stat().st_mtime)
-        except asyncio.CancelledError:
-            await stop_process(process)
+        except BaseException:
+            if getattr(process, "returncode", None) is None:
+                await _stop_capture(process, process.stdout)
             raise
         finally:
-            log_path.unlink(missing_ok=True)
+            with suppress(OSError):
+                log_path.unlink(missing_ok=True)
             if profile_path:
-                profile_path.unlink(missing_ok=True)
+                with suppress(OSError):
+                    profile_path.unlink(missing_ok=True)
             if not succeeded:
                 for partial in set(destination.glob("*.mkv")) - before:
-                    partial.unlink(missing_ok=True)
+                    with suppress(OSError):
+                        partial.unlink(missing_ok=True)
 
     async def eject(self, device: str) -> None:
         if not device:
@@ -502,16 +519,31 @@ class MakeMKVBackend:
             arguments = ("powershell", "-NoProfile", "-NonInteractive", "-Command", command)
         else:
             arguments = ("eject", device)
-        process = await asyncio.create_subprocess_exec(
-            *arguments,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        return_code = await process.wait()
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *arguments,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                **process_group_options(),
+            )
+        except OSError as exc:
+            raise MakeMKVError(f"Unable to open the tray for {device}: {exc}") from exc
+        try:
+            return_code = await asyncio.wait_for(process.wait(), timeout=EJECT_TIMEOUT)
+        except TimeoutError as exc:
+            await stop_process(process)
+            raise MakeMKVError(f"Timed out opening the tray for {device}") from exc
+        except BaseException:
+            await stop_process(process)
+            raise
         if return_code:
             raise MakeMKVError(f"Unable to open the tray for {device}")
 
-    async def compatibility_info(self, device: str) -> CompatibilityInfo:
+    async def compatibility_info(
+        self, device: str, product_hint: str = ""
+    ) -> CompatibilityInfo:
+        if not device or not device.strip():
+            raise MakeMKVError("No optical device path is available for compatibility check")
         arguments = ["f"]
         # Windows MakeMKV locates its own SDF; only pass one that exists.
         if self.sdf_path and self.sdf_path.is_file():
@@ -531,7 +563,7 @@ class MakeMKVBackend:
         return parse_compatibility_info(
             output,
             manufacturer=read_identity("vendor"),
-            product=read_identity("model"),
+            product=read_identity("model") or product_hint,
             revision=read_identity("rev"),
         )
 
@@ -600,7 +632,9 @@ class SimulationBackend:
     async def eject(self, device: str) -> None:
         await asyncio.sleep(0.1)
 
-    async def compatibility_info(self, device: str) -> CompatibilityInfo:
+    async def compatibility_info(
+        self, device: str, product_hint: str = ""
+    ) -> CompatibilityInfo:
         await asyncio.sleep(0.1)
         if device == "/dev/sr0":
             return CompatibilityInfo(

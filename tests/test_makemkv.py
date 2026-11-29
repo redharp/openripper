@@ -106,6 +106,7 @@ def test_successful_title_scan_requires_completion_and_title_data() -> None:
 def test_rip_uses_same_unfiltered_title_indexes_as_scan(tmp_path) -> None:
     arguments = rip_arguments("/dev/sr0", 20, tmp_path)
     assert "--minlength=0" in arguments
+    assert "--progress=-same" in arguments
     assert arguments[-4:] == ("mkv", "dev:/dev/sr0", "20", str(tmp_path))
 
 
@@ -256,16 +257,19 @@ def test_all_mode_preserves_alternates_and_tv_can_select_two_episodes():
 @pytest.mark.asyncio
 async def test_read_errors_are_reported_while_process_is_still_running(tmp_path, monkeypatch):
     stream = asyncio.StreamReader()
-    stream.feed_data(b'PRGV:100,100,1000\nMSG:2003,0,0,"Read failed"\n')
+    # Distinct current (500) and total (100) prove overall progress uses total / maximum.
+    stream.feed_data(b'PRGV:500,100,1000\nMSG:2003,0,0,"Read failed"\n')
     stream.feed_eof()
     reports = []
 
     class Process:
         stdout = stream
+        returncode = None
 
         async def wait(self):
             assert reports[-1] == (0, "Disc read error; MakeMKV is retrying")
             (tmp_path / "test.mkv").write_bytes(b"video")
+            self.returncode = 0
             return 0
 
     async def spawn(*args, **kwargs):
@@ -279,3 +283,81 @@ async def test_read_errors_are_reported_while_process_is_still_running(tmp_path,
         await MakeMKVBackend().rip_title("/dev/sr0", 0, tmp_path, report) == tmp_path / "test.mkv"
     )
     assert reports[0] == (0.1, "Ripping title")
+
+
+def test_parse_titles_survives_embedded_nul_bytes() -> None:
+    output = 'TINFO:0,2,0,"Main\x00Feature"\nTINFO:0,9,0,"1:30:00"\n'
+    titles = parse_titles(output)
+    assert len(titles) == 1
+    assert titles[0].name == "MainFeature"
+    assert titles[0].duration_seconds == 5400
+
+
+@pytest.mark.asyncio
+async def test_rip_title_skips_profile_when_keeping_all_tracks(tmp_path, monkeypatch):
+    from openripper.config import Settings
+
+    recorded_args = []
+
+    async def spawn(*args, **kwargs):
+        recorded_args.append(args)
+        stream = asyncio.StreamReader()
+        stream.feed_eof()
+
+        class Process:
+            stdout = stream
+            returncode = 0
+
+            async def wait(self):
+                (tmp_path / f"out_{len(recorded_args)}.mkv").write_bytes(b"video")
+                return 0
+
+        return Process()
+
+    async def report(value, message):
+        pass
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    all_tracks = MakeMKVBackend(settings=Settings(audio_mode="all", subtitle_mode="all"))
+    await all_tracks.rip_title("/dev/sr0", 0, tmp_path, report)
+    assert not any(arg.startswith("--profile=") for arg in recorded_args[0])
+
+    filtered = MakeMKVBackend(settings=Settings(audio_mode="all", subtitle_mode="preferred"))
+    await filtered.rip_title("/dev/sr0", 0, tmp_path, report)
+    assert any(arg.startswith("--profile=") for arg in recorded_args[1])
+
+
+@pytest.mark.asyncio
+async def test_compatibility_info_guards_empty_device_and_uses_product_hint(monkeypatch):
+    backend = MakeMKVBackend()
+    with pytest.raises(MakeMKVError, match="No optical device"):
+        await backend.compatibility_info("")
+
+    sdf_only = """
+[Drive Specific SDF] Embedded Info Strings:
+8000:LibreDrive Information
+8013:Status
+8105:Enabled
+8001:Drive platform
+:RS9330
+8006:BD raw data read
+8100:Yes
+"""
+
+    async def capture(*args, **kwargs):
+        return sdf_only
+
+    monkeypatch.setattr(backend, "_capture", capture)
+    info = await backend.compatibility_info("F:", product_hint="PIONEER BD-RW BDR-212UBK")
+    assert info.status == "ready"
+    assert "BDR-212UBK" in info.product
+
+
+@pytest.mark.asyncio
+async def test_eject_converts_missing_binary_to_makemkv_error(monkeypatch):
+    async def missing(*args, **kwargs):
+        raise FileNotFoundError("eject")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", missing)
+    with pytest.raises(MakeMKVError, match="Unable to open the tray"):
+        await MakeMKVBackend().eject("/dev/sr0")

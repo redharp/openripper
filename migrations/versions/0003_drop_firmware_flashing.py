@@ -25,27 +25,43 @@ DROPPED = (
 
 
 def upgrade() -> None:
-    with op.batch_alter_table("drives") as batch:
-        for column in DROPPED:
-            batch.drop_column(column)
+    is_sqlite = op.get_bind().dialect.name == "sqlite"
+    if is_sqlite:
+        op.execute("PRAGMA foreign_keys=OFF")
+    try:
+        with op.batch_alter_table("drives") as batch:
+            for column in DROPPED:
+                batch.drop_column(column)
+    finally:
+        if is_sqlite:
+            op.execute("PRAGMA foreign_keys=ON")
     # Old flash-era classifications are re-derived on the next check.
     op.execute("UPDATE drives SET uhd_status = 'unknown', firmware_message = ''")
 
 
 def downgrade() -> None:
-    with op.batch_alter_table("drives") as batch:
-        batch.add_column(
-            sa.Column("firmware_platform", sa.String(80), nullable=False, server_default="")
-        )
-        batch.add_column(
-            sa.Column("firmware_date", sa.String(80), nullable=False, server_default="")
-        )
-        batch.add_column(
-            sa.Column("firmware_type", sa.String(160), nullable=False, server_default="")
-        )
-        batch.add_column(
-            sa.Column("flash_candidate", sa.Boolean(), nullable=False, server_default=sa.false())
-        )
-        batch.add_column(
-            sa.Column("flash_profile", sa.String(120), nullable=False, server_default="")
-        )
+    is_sqlite = op.get_bind().dialect.name == "sqlite"
+    if is_sqlite:
+        op.execute("PRAGMA foreign_keys=OFF")
+    try:
+        with op.batch_alter_table("drives") as batch:
+            batch.add_column(
+                sa.Column("firmware_platform", sa.String(80), nullable=False, server_default="")
+            )
+            batch.add_column(
+                sa.Column("firmware_date", sa.String(80), nullable=False, server_default="")
+            )
+            batch.add_column(
+                sa.Column("firmware_type", sa.String(160), nullable=False, server_default="")
+            )
+            batch.add_column(
+                sa.Column(
+                    "flash_candidate", sa.Boolean(), nullable=False, server_default=sa.false()
+                )
+            )
+            batch.add_column(
+                sa.Column("flash_profile", sa.String(120), nullable=False, server_default="")
+            )
+    finally:
+        if is_sqlite:
+            op.execute("PRAGMA foreign_keys=ON")

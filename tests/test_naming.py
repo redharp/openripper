@@ -77,3 +77,33 @@ def test_windows_device_names_are_not_used_as_components(name):
 
 def test_truncation_does_not_leave_a_windows_invalid_trailing_dot():
     assert not clean_component("A" * 179 + ". more text").endswith(".")
+
+
+@pytest.mark.parametrize(
+    "label, expected",
+    [
+        ("PAL_JOEY_1957", ("Pal Joey", 1957)),
+        ("RETAIL_THERAPY_2020", ("Retail Therapy", 2020)),
+        ("EXAMPLE_MOVIE_PAL_RETAIL_2020", ("Example Movie", 2020)),
+        ("EXAMPLE_MOVIE_DISC_1_OF_2", ("Example Movie", None)),
+        ("EXAMPLE_MOVIE_2020_DISC_1_OF_2", ("Example Movie", 2020)),
+        ("R2-D2", ("R2 D2", None)),
+        ("STAR_WARS_R2-D2_2020", ("Star Wars R2 D2", 2020)),
+    ],
+)
+def test_disc_labels_preserve_leading_words_and_droid_names_while_stripping_disc_of(
+    label, expected
+):
+    assert title_from_disc_label(label) == expected
+
+
+def test_clean_component_caps_utf8_byte_length_without_splitting_codepoints():
+    cjk = clean_component("A" + "日" * 100)
+    assert len(cjk.encode("utf-8")) <= 180
+    assert cjk == "A" + "日" * 59
+    emoji = clean_component("🎬" * 100)
+    assert len(emoji.encode("utf-8")) <= 180
+    assert emoji == "🎬" * 45
+    reserved = clean_component("CON." + "A" * 200)
+    assert reserved.startswith("_CON.")
+    assert len(reserved.encode("utf-8")) <= 180

@@ -136,3 +136,37 @@ def test_not_yet_enabled_is_not_treated_as_enabled() -> None:
         LG_INFO.replace("BD raw data read: Possible", "BD raw data read: Yes")
     )
     assert info.status == "needs_firmware"
+
+
+def test_negated_libredrive_statuses_never_classify_as_ready() -> None:
+    base = LG_INFO.replace("BD raw data read: Possible", "BD raw data read: Yes")
+    for status in ("Not enabled", "Disabled", "Cannot be enabled", "Possible, not enabled"):
+        info = parse_compatibility_info(
+            base.replace("Status: Possible, not yet enabled", f"Status: {status}")
+        )
+        assert info.status == "needs_firmware", status
+
+
+def test_sdf_parser_merges_identification_and_drive_sections_and_normalizes_platform() -> None:
+    output = """
+[Drive Specific SDF] Embedded Info Strings:
+8000:LibreDrive Information
+8013:Status
+8105:Enabled
+8006:BD raw data read
+8100:Yes
+
+[Identification SDF] Embedded Info Strings:
+8000:LibreDrive Information
+8013:Status
+8102:Possible, not yet enabled
+8001:Drive platform
+: mt1959
+8003:Firmware version
+:1.04
+"""
+    info = parse_compatibility_info(output)
+    assert info.libredrive_status == "Enabled"
+    assert info.platform == "mt1959"
+    assert info.firmware_version == "1.04"
+    assert info.status == "ready"

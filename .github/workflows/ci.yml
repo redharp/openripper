@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ['3.12', '3.13']
+        python: ['3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -32,6 +32,7 @@ jobs:
         with:
           node-version: '24'
       - run: node --check src/openripper/static/app.js
+      - run: node --check src/openripper/static/episodes.js
       - run: node --check src/openripper/static/integrations.js
       - run: node tests/test_queue_paths.cjs
       - run: node tests/test_live_feedback.cjs
@@ -55,3 +56,4 @@ jobs:
       - run: docker compose -f compose.yaml -f compose.simulate.yaml config --quiet
       - run: docker compose -f compose.yaml -f compose.devices.example.yaml config --quiet
       - run: docker build -t openripper:ci .
+      - run: docker run --rm --entrypoint python openripper:ci -c "import openripper; print(openripper.__version__)"

@@ -89,12 +89,48 @@ def mapped_path(value: str, config: ArrConfig) -> str:
     return str(path_type(config.remote_path)(config.remote_path).joinpath(*relative.parts))
 
 
+YEAR_SUFFIX = re.compile(r"\s*\(((?:19|20)\d{2})\)\s*$")
+
+
+def _is_unc_path(value: str) -> bool:
+    return bool(re.match(r"^(?:\\\\|//)[^\\/]+[\\/][^\\/]+", value))
+
+
 def same_path(left: str, right: str) -> bool:
-    return path_type(left)(left) == path_type(right)(right)
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    left_type = path_type(left)
+    right_type = path_type(right)
+    if left_type is PureWindowsPath or right_type is PureWindowsPath:
+        if left_type is right_type or (_is_unc_path(left) and _is_unc_path(right)):
+            return PureWindowsPath(left) == PureWindowsPath(right)
+        return False
+    return left_type(left) == right_type(right)
 
 
 def normalized_title(value: str) -> str:
     return re.sub(r"[\W_]+", "", value.casefold())
+
+
+def series_title_matches(series: dict, title_keys: set[str], year: int | None) -> bool:
+    """Match a Sonarr series title, including year-disambiguated names like 'Doctor Who (2005)'."""
+    title = series.get("title")
+    if not isinstance(title, str) or not title.strip():
+        return False
+    series_year = series.get("year")
+    if year is not None and series_year != year:
+        return False
+    if normalized_title(title) in title_keys:
+        return True
+    match = YEAR_SUFFIX.search(title)
+    if match:
+        suffix_year = int(match.group(1))
+        base_title = title[: match.start()]
+        if normalized_title(base_title) in title_keys:
+            if year is not None:
+                return suffix_year == year
+            return series_year in (None, suffix_year)
+    return False
 
 
 class ArrClient:
@@ -149,7 +185,13 @@ class ArrClient:
         if not isinstance(result, list):
             raise ArrError("The server returned an invalid library response")
         query = normalized_title(query)
-        return [item for item in result if query in normalized_title(item.get("title", ""))]
+        return [
+            item
+            for item in result
+            if isinstance(item, dict)
+            and isinstance(item.get("title"), str)
+            and query in normalized_title(item["title"])
+        ]
 
     async def prepare(self, job: dict, target_id: int, selections: list[dict]) -> dict:
         target = await self.request("GET", f"{self.kind}/{target_id}")
@@ -174,9 +216,15 @@ class ArrClient:
             raise ArrError("The server returned an invalid import preview")
         episodes = {}
         if self.provider == "sonarr":
+            raw_episodes = await self.request("GET", "episode", params={"seriesId": target_id})
+            if not isinstance(raw_episodes, list):
+                raise ArrError("The server returned an invalid episode list")
             episodes = {
                 e["id"]: e
-                for e in await self.request("GET", "episode", params={"seriesId": target_id})
+                for e in raw_episodes
+                if isinstance(e, dict)
+                and type(e.get("id")) is int
+                and type(e.get("seasonNumber")) is int
             }
         used_episodes = set()
         files = []
@@ -185,7 +233,13 @@ class ArrClient:
             if not title:
                 raise ArrError("A selected file does not belong to this completed rip")
             path = mapped_path(title["ripped_path"], self.config)
-            matches = [c for c in candidates if same_path(c.get("path", ""), path)]
+            matches = [
+                c
+                for c in candidates
+                if isinstance(c, dict)
+                and isinstance(c.get("path"), str)
+                and same_path(c["path"], path)
+            ]
             if len(matches) != 1:
                 raise ArrError(
                     "The server cannot see a selected file. Check the path mapping and "
@@ -208,7 +262,8 @@ class ArrClient:
             if self.provider == "sonarr":
                 ids = selection.get("episode_ids", [])
                 if (
-                    not ids
+                    not isinstance(ids, list)
+                    or not ids
                     or len(set(ids)) != len(ids)
                     or any(e not in episodes or e in used_episodes for e in ids)
                 ):
@@ -226,7 +281,9 @@ class ArrClient:
         if not isinstance(checked, list) or len(checked) != len(files):
             raise ArrError("The server could not validate all selected files")
         for original, item in zip(files, checked, strict=True):
-            if not same_path(original["path"], item.get("path", "")):
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                raise ArrError("The server returned an invalid import validation response")
+            if not same_path(original["path"], item["path"]):
                 raise ArrError("The server changed the import selection. Review it in the server")
             if item.get("rejections"):
                 raise ArrError(
@@ -236,11 +293,12 @@ class ArrClient:
             for key in ("quality", "languages", "releaseGroup", "indexerFlags", "releaseType"):
                 if key in item:
                     original[key] = item[key]
-        return {"target_id": target_id, "title": target.get("title", ""), "files": files}
+        target_title = target.get("title") if isinstance(target.get("title"), str) else ""
+        return {"target_id": target_id, "title": target_title, "files": files}
 
     async def command(self, payload: dict) -> int:
         result = await self.request("POST", "command", json=payload)
-        if not isinstance(result, dict) or not isinstance(result.get("id"), int):
+        if not isinstance(result, dict) or type(result.get("id")) is not int:
             raise ArrError(
                 "The server did not return a command ID. Check its activity before retrying"
             )

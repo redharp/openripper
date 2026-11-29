@@ -85,7 +85,7 @@ def _parse_sdf_info(output: str) -> dict[str, str]:
         elif pending_key and ((code and code.startswith("81")) or not code):
             sections[section][pending_key] = value
             pending_key = ""
-    return sections["drive"] or sections["identification"]
+    return {**sections["identification"], **sections["drive"]}
 
 
 def parse_compatibility_info(
@@ -130,11 +130,18 @@ def parse_compatibility_info(
 def classify(info: CompatibilityInfo) -> tuple[str, str]:
     """Summarize what a drive can rip. Every recognized drive rips Blu-ray and DVD."""
     product = info.product.upper()
-    uhd_capable = info.platform in UHD_PLATFORMS or any(
+    platform = info.platform.strip().upper()
+    uhd_capable = platform in UHD_PLATFORMS or any(
         model in product for model in KNOWN_UHD_PRODUCTS
     )
     status = info.libredrive_status.casefold()
-    enabled = "enabled" in status and "not yet enabled" not in status
+    negated = bool(
+        re.search(
+            r"\b(?:disabled|not\b.*\benabled|cannot\s+be\s+enabled|can't\s+be\s+enabled)\b",
+            status,
+        )
+    )
+    enabled = bool(re.search(r"\benabled\b", status)) and not negated
     if uhd_capable and enabled and info.bd_raw_data_read:
         return "ready", "Rips 4K UHD, Blu-ray and DVD"
     if uhd_capable:

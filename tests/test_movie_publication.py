@@ -160,3 +160,131 @@ def test_disc_folder_movie_staging_remains_on_destination_filesystem(tmp_path):
     assert service.staging_folder("drive-test", "movie", "job") == (
         tmp_path / "mounted-drive" / "Movies" / ".openripper-staging" / "job"
     )
+
+
+def test_library_staging_stays_inside_separate_mount_roots(tmp_path):
+    service = make_service(tmp_path, output_mode="library")
+    movies_mount = tmp_path / "movies-mount"
+    tv_mount = tmp_path / "tv-mount"
+    service.settings.movie_root = movies_mount
+    service.settings.tv_root = tv_mount
+    assert service.staging_folder("drive-test", "movie", "job") == (
+        movies_mount / ".openripper-staging" / "job"
+    )
+    assert service.staging_folder("drive-test", "tv", "job") == (
+        tv_mount / ".openripper-staging" / "job"
+    )
+
+
+@pytest.mark.asyncio
+async def test_retrying_failed_direct_rip_preserves_new_existing_movie_and_stages_retry(
+    tmp_path, monkeypatch
+):
+    from openripper.makemkv import MakeMKVError
+
+    service = make_service(tmp_path, output_mode="library", rip_mode="all")
+    ripped_into = []
+    attempt = 0
+
+    async def scan(device):
+        return [TitleInfo(index=0, name="Feature", duration_seconds=7200)]
+
+    async def rip(device, title_index, destination, progress):
+        nonlocal attempt
+        attempt += 1
+        ripped_into.append(destination)
+        destination.mkdir(parents=True, exist_ok=True)
+        if attempt == 1:
+            raise MakeMKVError("Read error mid-rip")
+        path = destination / "raw_title_0.mkv"
+        path.write_bytes(b"new-rip")
+        await progress(1, "Done")
+        return path
+
+    async def metadata(disc_name, titles, *, media_type=None):
+        return MetadataMatch("Example", 2020, confidence=0.99, source="tmdb")
+
+    monkeypatch.setattr(service.backend, "scan_disc", scan)
+    monkeypatch.setattr(service.backend, "rip_title", rip)
+    monkeypatch.setattr(service.metadata, "resolve", metadata)
+
+    await service.poll_once()
+    await finish(service)
+    job_id = service.database.fetchone("SELECT id FROM jobs")["id"]
+    failed = service.database.job_detail(job_id)
+    assert failed["status"] == "failed"
+    assert failed["stage_path"] == ""
+
+    # Before retrying, a real movie file now occupies the destination folder.
+    live_movie = service.settings.movie_root / "Example (2020)" / "Example (2020).mkv"
+    live_movie.parent.mkdir(parents=True, exist_ok=True)
+    live_movie.write_bytes(b"precious existing movie")
+
+    await service.retry_job(job_id)
+    await finish(service)
+
+    retried = service.database.job_detail(job_id)
+    assert retried["status"] == "needs_review"
+    assert "Refusing to overwrite" in retried["error"]
+    assert live_movie.read_bytes() == b"precious existing movie"
+    assert ".openripper-staging" in ripped_into[1].parts
+    assert Path(retried["titles"][0]["ripped_path"]).read_bytes() == b"new-rip"
+
+
+@pytest.mark.asyncio
+async def test_handbrake_enabled_movie_rips_to_staging_instead_of_live_folder(
+    tmp_path, monkeypatch
+):
+    service = make_service(
+        tmp_path,
+        output_mode="library",
+        rip_mode="all",
+        handbrake_enabled=True,
+        handbrake_keep_original=True,
+        verify_video=False,
+    )
+    service.settings.simulate = False
+    ripped_into = []
+    encoded_sources = []
+
+    async def scan(device):
+        return [TitleInfo(index=0, name="Feature", duration_seconds=7200)]
+
+    async def rip(device, title_index, destination, progress):
+        ripped_into.append(destination)
+        destination.mkdir(parents=True, exist_ok=True)
+        path = destination / "raw_title_0.mkv"
+        path.write_bytes(b"raw-video")
+        await progress(1, "Done")
+        return path
+
+    async def fake_encode(source, settings, progress, *, verify=None):
+        encoded_sources.append(source)
+        await progress(0.5)
+        await progress(1.0)
+        encoded = source.with_name(f"{source.stem}.encoded.mkv")
+        encoded.write_bytes(b"encoded-video")
+        return encoded
+
+    async def metadata(disc_name, titles, *, media_type=None):
+        return MetadataMatch("Example", 2020, confidence=0.99, source="tmdb")
+
+    monkeypatch.setattr("openripper.service.optical_media_labels", lambda **_: {})
+    monkeypatch.setattr("openripper.service.encode", fake_encode)
+    monkeypatch.setattr(service.backend, "scan_disc", scan)
+    monkeypatch.setattr(service.backend, "rip_title", rip)
+    monkeypatch.setattr(service.metadata, "resolve", metadata)
+
+    await service.poll_once()
+    await finish(service)
+
+    job_id = service.database.fetchone("SELECT id FROM jobs")["id"]
+    job = service.database.job_detail(job_id)
+    assert job["status"] == "complete", job["error"]
+    assert ".openripper-staging" in ripped_into[0].parts
+    assert ".openripper-staging" in encoded_sources[0].parts
+    live_dir = service.settings.movie_root / "Example (2020)"
+    assert [p.name for p in live_dir.iterdir()] == ["Example (2020).mkv"]
+    assert (live_dir / "Example (2020).mkv").read_bytes() == b"encoded-video"
+    # Retained original stays safely in staging, never in the live movie folder.
+    assert encoded_sources[0].read_bytes() == b"raw-video"

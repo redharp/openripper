@@ -17,6 +17,7 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
 ]
 authors = [{ name = "Trevor" }]
 dependencies = [
@@ -24,6 +25,7 @@ dependencies = [
   "fastapi>=0.116,<1",
   "httpx>=0.28,<1",
   "psycopg[binary]>=3.2,<4",
+  "pydantic>=2.7,<3",
   "pyudev>=0.24,<1; sys_platform == 'linux'",
   "sqlalchemy>=2.0,<3",
   "uvicorn[standard]>=0.35,<1",

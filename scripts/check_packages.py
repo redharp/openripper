@@ -1,18 +1,51 @@
 """Verify release payloads include the UI and omit local/private artifacts."""
 
+import re
 import tarfile
+import tomllib
 import zipfile
 from pathlib import Path
 
 
+def check_versions() -> None:
+    pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    pyproject_version = pyproject["project"]["version"]
+
+    init_match = re.search(
+        r'^__version__\s*=\s*"([^"]+)"',
+        Path("src/openripper/__init__.py").read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    dockerfile_match = re.search(
+        r"^ARG\s+VERSION=([^\s]+)",
+        Path("Dockerfile").read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    iss_match = re.search(
+        r'#define\s+AppVersion\s+"([^"]+)"',
+        Path("packaging/windows.iss").read_text(encoding="utf-8"),
+    )
+
+    versions = {
+        "pyproject.toml": pyproject_version,
+        "src/openripper/__init__.py": init_match.group(1) if init_match else None,
+        "Dockerfile": dockerfile_match.group(1) if dockerfile_match else None,
+        "packaging/windows.iss": iss_match.group(1) if iss_match else None,
+    }
+    if any(value is None for value in versions.values()) or len(set(versions.values())) != 1:
+        details = ", ".join(f"{source}={value!r}" for source, value in versions.items())
+        raise SystemExit(f"Version mismatch across release metadata: {details}")
+
+
 def main() -> None:
+    check_versions()
     wheels = list(Path("dist").glob("*.whl"))
     sources = list(Path("dist").glob("*.tar.gz"))
     if len(wheels) != 1 or len(sources) != 1:
         raise SystemExit("Expected one wheel and one source distribution in dist/")
     with zipfile.ZipFile(wheels[0]) as archive:
         names = archive.namelist()
-        for filename in ("index.html", "app.js", "integrations.js", "styles.css"):
+        for filename in ("index.html", "app.js", "episodes.js", "integrations.js", "styles.css"):
             if f"openripper/static/{filename}" not in names:
                 raise SystemExit(f"Wheel missing dashboard asset: {filename}")
     with tarfile.open(sources[0]) as archive:

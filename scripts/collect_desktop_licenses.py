@@ -13,6 +13,8 @@ def main():
     manifest = []
     for distribution in importlib.metadata.distributions():
         name = distribution.metadata["Name"]
+        if not name:
+            continue
         manifest.append({"name": name, "version": distribution.version})
         destination = target / name
         destination.mkdir(exist_ok=True)
@@ -20,6 +22,8 @@ def main():
             distribution.read_text("METADATA") or "", encoding="utf-8"
         )
         for file in distribution.files or []:
+            if file.suffix.lower() in {".py", ".pyc"}:
+                continue
             if any(word in file.name.lower() for word in ("license", "copying", "notice")):
                 source = Path(distribution.locate_file(file))
                 if source.is_file():

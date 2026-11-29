@@ -50,9 +50,10 @@ touch /path/to/media/.openripper-write-test
 rm /path/to/media/.openripper-write-test
 ```
 
-Point `OPENRIPPER_LIBRARY_HOST_PATH` at that host path. Staging is kept below
-the library root at `.openripper-staging`, so publishing is normally an atomic
-rename on the same filesystem.
+Point `OPENRIPPER_LIBRARY_HOST_PATH` at that host path. Confident movie rips
+and disc-folder rips write directly into their destination folder; rips that
+wait for review stage under `.openripper-staging` alongside the configured
+library folder so publishing is normally an atomic rename on the same filesystem.
 
 Set `OPENRIPPER_MOVIE_ROOT` and `OPENRIPPER_TV_ROOT` to the movie and
 television directories inside that mounted filesystem. They may use different
@@ -79,10 +80,11 @@ OPENRIPPER_TMDB_TOKEN=your-optional-tmdb-v4-read-token
 POSTGRES_PASSWORD=replace-this-with-a-long-random-password
 ```
 
-Then:
+Then pull the prebuilt image and start (or pass `--build` to build locally):
 
 ```sh
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 docker compose logs -f openripper
 ```
 
@@ -91,11 +93,11 @@ Open `http://DOCKER-HOST:8080`.
 The application container waits for PostgreSQL health and applies Alembic
 migrations before the API starts.
 
-The default `OPENRIPPER_OUTPUT_MODE=disc` needs no TMDB token or naming review.
-It saves selected titles into a unique folder below the destination, then ejects
-the disc. Use `OPENRIPPER_OUTPUT_MODE=library` for metadata-gated publishing;
-that mode requests title/year confirmation when no confident match is available.
-Dashboard preferences in `/config/openripper.json` override these defaults.
+The default `OPENRIPPER_OUTPUT_MODE=library` publishes confidently identified
+movies and episodes into your Movies/TV folders and holds uncertain matches for
+review. Set `OPENRIPPER_OUTPUT_MODE=disc` if you prefer raw disc folders without
+TMDB lookup or naming review. Dashboard preferences in `/config/openripper.json`
+override these defaults.
 
 ## 4. Reverse proxy and access
 

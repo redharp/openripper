@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import os
 import re
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date
 from difflib import SequenceMatcher
 from pathlib import Path
 
 import httpx
 
-from .arr import ArrClient, ArrConfig, ArrError, normalized_title
+from .arr import ArrClient, ArrConfig, ArrError, normalized_title, series_title_matches
 from .makemkv import TitleInfo
-from .naming import title_from_disc_label
+from .naming import DISC_SUFFIX, NOISE, title_from_disc_label
 
 SEASON_WORDS = {
     word: index
@@ -42,23 +46,111 @@ SEASON_WORDS = {
     )
 }
 SEASON_MARKER = re.compile(
-    r"(?:^|[\s_.-])(?:S(?P<short>\d{1,3})(?:E\d+)?(?:D\d+)?|"
-    r"SEASON[\s_.-]*(?P<long>\d+|" + "|".join(SEASON_WORDS) + r"))(?=$|[\s_.-])",
+    r"(?:^|[\s_.-])(?:S(?P<short>\d{1,3})(?:E\d+(?:(?:-?E\d+)+|-\d+)?)?(?:D\d+)?|"
+    r"SEASON[\s_.-]*(?P<long>\d+|" + "|".join(SEASON_WORDS) + r")|"
+    r"(?P<xseason>\d{1,2})x\d{2,3}(?:-\d{1,4})?)(?=$|[\s_.-])",
     re.I,
+)
+EPISODE_NAME_MARKER = re.compile(
+    r"(?<![a-z0-9])(?:episode[\s_.-]*\d+|"
+    r"s\d{1,3}e\d{1,4}(?:(?:-?e\d{1,4})+|-\d{1,4})?|"
+    r"\d{1,2}x\d{2,3}(?:-\d{1,4})?)(?![a-z0-9])",
+    re.I,
+)
+PLAY_ALL_MARKER = re.compile(r"(?<![a-z0-9])play[\s_.-]*all(?![a-z0-9])", re.I)
+TRAILING_DISC_TOKEN = re.compile(
+    r"\b(?:DISC|DISK|BD|D)\s*\d+(?:\s+OF\s+\d+)?\b",
+    re.IGNORECASE,
 )
 GENERIC_DISC_NAME = re.compile(
     r"(?:dvd|blu\s*ray|bd|bdmv|uhd|avchd|video|disc|disk|volume|main\s*feature|"
     r"feature|movie|title|track|untitled|unknown|default)"
     r"(?:\s*(?:video|rom|ts|disc|disk|movie|feature|\d+))*"
-    r"|\d{3,}(?:\s+(?:mpls|m2ts|vob|mkv))?"
+    r"|\d+\s+(?:mpls|m2ts|vob|mkv)|0\d{2,}|\d{5,}"
 )
 MASTERING_SUFFIX = re.compile(r"[_-][A-Z]{2,5}[0-9]{2,5}$")
+ROMAN_NUMERALS = {
+    "ii": "2",
+    "iii": "3",
+    "iv": "4",
+    "v": "5",
+    "vi": "6",
+    "vii": "7",
+    "viii": "8",
+    "ix": "9",
+    "x": "10",
+    "xi": "11",
+    "xii": "12",
+    "xiii": "13",
+    "xiv": "14",
+    "xv": "15",
+}
+NUMBER_WORDS = {
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+    "ten": "10",
+}
+SEQUEL_PREFIXES = {"part", "chapter", "volume", "vol", "book", "episode", "act"}
+
+
+def _normalize_compare_title(value: str) -> str:
+    collapsed = re.sub(r"['’]", "", value.casefold())
+    return re.sub(r"[\W_]+", " ", collapsed).strip()
+
+
+def _sequel_designators(normalized: str) -> tuple[str, ...]:
+    tokens = normalized.split()
+    designators: list[str] = []
+    for index, token in enumerate(tokens):
+        prev = tokens[index - 1] if index > 0 else ""
+        if token.isdigit():
+            designators.append(str(int(token)))
+        elif token in ROMAN_NUMERALS:
+            designators.append(ROMAN_NUMERALS[token])
+        elif prev in SEQUEL_PREFIXES:
+            if token == "i":
+                designators.append("1")
+            elif token in NUMBER_WORDS:
+                designators.append(NUMBER_WORDS[token])
+    return tuple(designators)
+
+
+def _title_similarity(left: str, right: str) -> float:
+    norm_left = _normalize_compare_title(left)
+    norm_right = _normalize_compare_title(right)
+    if not norm_left or not norm_right:
+        return 0.0
+    if _sequel_designators(norm_left) != _sequel_designators(norm_right):
+        return 0.0
+    return SequenceMatcher(None, norm_left, norm_right).ratio()
+
+
+def _extract_trailing_year(tail: str) -> int | None:
+    cleaned = tail.replace("_", " ").replace(".", " ").replace("-", " ")
+    cleaned = NOISE.sub(" ", cleaned)
+    cleaned = TRAILING_DISC_TOKEN.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = DISC_SUFFIX.sub("", cleaned).strip()
+    match = re.fullmatch(r"(?:\(((?:19|20)\d{2})\)|((?:19|20)\d{2}))", cleaned)
+    if not match:
+        return None
+    candidate = int(match.group(1) or match.group(2))
+    return candidate if candidate <= date.today().year + 1 else None
 
 
 def disc_season(disc_name: str, titles=()) -> int | None:
     match = SEASON_MARKER.search(disc_name)
     if match:
-        value = (match.group("short") or match.group("long")).lower()
+        value = (
+            match.group("short") or match.group("long") or match.group("xseason")
+        ).lower()
         return int(value) if value.isdigit() else SEASON_WORDS[value]
     seasons = {disc_season(t.name) for t in titles} - {None}
     return seasons.pop() if len(seasons) == 1 else None
@@ -68,7 +160,10 @@ def disc_title(disc_name: str) -> tuple[str, int | None]:
     # Strip disc/season suffixes for lookup, keeping the original label on the job.
     marker = SEASON_MARKER.search(disc_name)
     label = disc_name[: marker.start()] if marker else disc_name
-    return title_from_disc_label(label or disc_name)
+    title, year = title_from_disc_label(label or disc_name)
+    if marker and label.strip(" _-.") and year is None:
+        year = _extract_trailing_year(disc_name[marker.end() :])
+    return title, year
 
 
 def disc_media_type(disc_name: str) -> str:
@@ -76,19 +171,32 @@ def disc_media_type(disc_name: str) -> str:
     return "tv" if SEASON_MARKER.search(disc_name) else "movie"
 
 
+def _is_play_all(
+    title: TitleInfo, episodes: list[TitleInfo], distinct_durations: list[int]
+) -> bool:
+    if PLAY_ALL_MARKER.search(title.name or ""):
+        return True
+    totals = {sum(item.duration_seconds for item in episodes), sum(distinct_durations)}
+    return any(
+        total - 15 <= title.duration_seconds <= total * 1.03 + 30 for total in totals
+    )
+
+
 def episode_structure(titles) -> bool:
     episodes = [t for t in titles if 900 <= t.duration_seconds <= 5400]
-    named = [t for t in episodes if re.search(r"\b(?:episode\s*\d+|s\d+e\d+)\b", t.name, re.I)]
+    named = [t for t in episodes if EPISODE_NAME_MARKER.search(t.name or "")]
     if len(named) >= 2:
         return True
     # Equal-length feature variants alone are not an episode cluster. Require
-    # at least three distinct durations, no long movie, and a close running time.
+    # at least three distinct durations, close running times, and no long movie
+    # (a single "Play All" title spanning the episode cluster is allowed).
     durations = sorted({t.duration_seconds for t in episodes})
-    return (
-        len(durations) >= 3
-        and max(durations) <= min(durations) * 1.25
-        and not any(t.duration_seconds > 5400 for t in titles)
-    )
+    if len(durations) < 3 or max(durations) > min(durations) * 1.25:
+        return False
+    long_titles = [t for t in titles if t.duration_seconds > 5400]
+    if not long_titles:
+        return True
+    return len(long_titles) == 1 and _is_play_all(long_titles[0], episodes, durations)
 
 
 def generic_disc_name(name: str) -> bool:
@@ -106,6 +214,22 @@ def _feature_names(titles) -> set[tuple[str, int | None]]:
         for title in titles
         if title.duration_seconds >= 3600 and not generic_disc_name(title.name)
     }
+
+
+def _track_series_names(titles, *, min_duration: int = 900) -> set[tuple[str, int | None]]:
+    names: set[tuple[str, int | None]] = set()
+    for item in titles:
+        if item.duration_seconds < min_duration:
+            continue
+        marker = SEASON_MARKER.search(item.name or "")
+        if not marker:
+            continue
+        if not item.name[: marker.start()].strip(" _-."):
+            continue
+        candidate_title, candidate_year = disc_title(item.name)
+        if not generic_disc_name(candidate_title):
+            names.add((candidate_title, candidate_year))
+    return names
 
 
 def _local_identity(
@@ -226,15 +350,32 @@ async def resolve_library_series(
     if not config.url or not config.api_key.get_secret_value():
         return None
     title, year = disc_title(disc_name)
+    track_names = _track_series_names(titles)
     if generic_disc_name(title):
-        return None
-    label_keys = {normalized_title(title)}
-    prefix = MASTERING_SUFFIX.sub("", disc_name)
-    if prefix != disc_name:
-        prefix_title, prefix_year = disc_title(prefix)
-        if not generic_disc_name(prefix_title):
-            label_keys.add(normalized_title(prefix_title))
-            year = year or prefix_year
+        track_keys = {normalized_title(name) for name, _ in track_names}
+        if len(track_keys) != 1:
+            return None
+        track_years = {value for _, value in track_names if value}
+        if len(track_years) > 1:
+            return None
+        label_keys = track_keys
+        year = next(iter(track_years), None)
+    else:
+        label_keys = {normalized_title(title)}
+        prefix = MASTERING_SUFFIX.sub("", disc_name)
+        if prefix != disc_name:
+            prefix_title, prefix_year = disc_title(prefix)
+            if not generic_disc_name(prefix_title):
+                label_keys.add(normalized_title(prefix_title))
+                year = year or prefix_year
+        if any(normalized_title(name) not in label_keys for name, _ in track_names):
+            return None
+        years = {value for _, value in track_names if value}
+        if year:
+            years.add(year)
+        if len(years) > 1:
+            return None
+        year = next(iter(years), None)
     try:
         async with asyncio.timeout(5):
             series_list = await ArrClient("sonarr", config).request("GET", "series")
@@ -245,18 +386,26 @@ async def resolve_library_series(
     matches = [
         show
         for show in series_list
-        if isinstance(show, dict)
-        and isinstance(show.get("title"), str)
-        and normalized_title(show["title"]) in label_keys
-        and (not year or show.get("year") == year)
+        if isinstance(show, dict) and series_title_matches(show, label_keys, year)
     ]
     if len(matches) != 1:
         return None
     show = matches[0]
+    season = disc_season(disc_name, titles)
+    if season is not None:
+        seasons = show.get("seasons")
+        if isinstance(seasons, list) and seasons:
+            known_seasons = {
+                entry.get("seasonNumber")
+                for entry in seasons
+                if isinstance(entry, dict) and type(entry.get("seasonNumber")) is int
+            }
+            if season not in known_seasons:
+                return None
     identity, release_year = show.get("id"), show.get("year")
-    if not (isinstance(identity, int) and identity > 0):
+    if not (type(identity) is int and identity > 0):
         return None
-    clean_year = release_year if isinstance(release_year, int) and release_year >= 1920 else year
+    clean_year = release_year if type(release_year) is int and release_year >= 1920 else year
     return MetadataMatch(
         title=show["title"],
         year=clean_year,
@@ -274,27 +423,39 @@ class MetadataResolver:
     async def save_poster(
         self, folder: Path, title: str, year: int | None, media_type: str
     ) -> bool:
-        if not self.tmdb_token or (folder / "poster.jpg").exists():
+        destination = folder / "poster.jpg"
+        if not self.tmdb_token or destination.exists():
             return False
         kind = "tv" if media_type == "tv" else "movie"
+        params: dict[str, str] = {"query": title, "include_adult": "false"}
+        if year:
+            params["first_air_date_year" if kind == "tv" else "primary_release_year"] = str(year)
         async with httpx.AsyncClient(timeout=15) as client:
             response = await client.get(
                 f"https://api.themoviedb.org/3/search/{kind}",
                 headers={"Authorization": f"Bearer {self.tmdb_token}"},
-                params={"query": title, "include_adult": "false"},
+                params=params,
             )
             response.raise_for_status()
+            payload = response.json()
+            results = payload.get("results") if isinstance(payload, dict) else None
+            if not isinstance(results, list):
+                return False
             candidates = {}
-            for candidate in response.json().get("results") or []:
-                name = candidate.get("name" if kind == "tv" else "title") or ""
-                date = candidate.get("first_air_date" if kind == "tv" else "release_date") or ""
-                poster = candidate.get("poster_path") or ""
-                if SequenceMatcher(None, title.casefold(), name.casefold()).ratio() < 0.95:
+            for candidate in results:
+                if not isinstance(candidate, dict):
                     continue
-                if year and not date.startswith(str(year)):
+                name = candidate.get("name" if kind == "tv" else "title") or ""
+                date_str = candidate.get("first_air_date" if kind == "tv" else "release_date") or ""
+                poster = candidate.get("poster_path") or ""
+                if not isinstance(name, str) or not isinstance(date_str, str):
+                    continue
+                if _title_similarity(title, name) < 0.95:
+                    continue
+                if year and not date_str.startswith(str(year)):
                     continue
                 identity = candidate.get("id")
-                if not isinstance(identity, int) or identity <= 0:
+                if type(identity) is not int or identity <= 0:
                     continue
                 candidates[identity] = poster
             # A title alone can name several remakes. Never make the first search
@@ -302,15 +463,35 @@ class MetadataResolver:
             if len(candidates) != 1:
                 return False
             poster = next(iter(candidates.values()))
-            if not re.fullmatch(r"/[A-Za-z0-9_-]+\.jpg", poster):
+            if not isinstance(poster, str) or not re.fullmatch(r"/[A-Za-z0-9_-]+\.jpg", poster):
                 return False
             image = await client.get(f"https://image.tmdb.org/t/p/w780{poster}")
             image.raise_for_status()
             if len(image.content) > 8_000_000 or not image.content.startswith(b"\xff\xd8"):
                 raise ValueError("Invalid poster image")
-            with (folder / "poster.jpg").open("xb") as output:
-                output.write(image.content)
-            return True
+            temporary: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    dir=folder, prefix=".poster.", suffix=".tmp", delete=False
+                ) as output:
+                    temporary = Path(output.name)
+                    output.write(image.content)
+                    output.flush()
+                try:
+                    os.link(temporary, destination)
+                except FileExistsError:
+                    return False
+                except OSError as exc:
+                    if exc.errno not in {errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOTSUP}:
+                        raise
+                    if destination.exists():
+                        return False
+                    temporary.replace(destination)
+                    temporary = None
+                return True
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
         return False
 
     async def resolve(
@@ -320,11 +501,11 @@ class MetadataResolver:
         kind = disc_media_type(disc_name)
         # Volume labels can be generic while MakeMKV's title names carry the season.
         if kind != "tv" and disc_season(disc_name, titles) is not None:
-            named = [t.name for t in titles if disc_season(t.name) is not None]
-            names = {disc_title(name) for name in named}
-            if len(names) == 1:
-                title, year = names.pop()
-                kind = "tv"
+            kind = "tv"
+            if generic_disc_name(disc_name):
+                names = _track_series_names(titles, min_duration=0)
+                if len(names) == 1:
+                    title, year = names.pop()
         source = "season marker" if kind == "tv" else "disc-label"
         if kind != "tv" and episode_structure(titles):
             kind, source = "tv", "episode structure"
@@ -357,18 +538,14 @@ class MetadataResolver:
         if kind == "tv" and disc_season(disc_name) is not None:
             # Only names with a real prefix corroborate a show. A bare S01E01 or
             # an inferred episode cluster does not identify a series.
-            show_names = {
-                disc_title(item.name)
-                for item in titles
-                if (marker := SEASON_MARKER.search(item.name))
-                and item.name[: marker.start()].strip()
-                and item.duration_seconds >= 900
-            }
+            show_names = _track_series_names(titles)
             if show_names:
                 offline = _local_identity(fallback, show_names, volume_named=True) or fallback
         if not self.tmdb_token or not title:
             return offline
 
+        required_kind = media_type or ("tv" if kind == "tv" else None)
+        endpoint = required_kind or "multi"
         headers = {
             "Authorization": f"Bearer {self.tmdb_token}",
             "accept": "application/json",
@@ -379,43 +556,56 @@ class MetadataResolver:
             "language": "en-US",
             "page": 1,
         }
+        if year and required_kind == "movie":
+            params["primary_release_year"] = year
+        elif year and required_kind == "tv":
+            params["first_air_date_year"] = year
         try:
             async with httpx.AsyncClient(timeout=10) as client:
                 response = await client.get(
-                    "https://api.themoviedb.org/3/search/multi",
+                    f"https://api.themoviedb.org/3/search/{endpoint}",
                     headers=headers,
                     params=params,
                 )
                 response.raise_for_status()
-                results = response.json().get("results") or []
+                payload = response.json()
+                results = payload.get("results") if isinstance(payload, dict) else None
+                if not isinstance(results, list):
+                    results = []
         except (httpx.HTTPError, ValueError, TypeError):
             return offline
 
-        required_kind = media_type or ("tv" if kind == "tv" else None)
         candidates = []
         for candidate in results:
-            media_type = candidate.get("media_type")
-            if media_type not in {"movie", "tv"}:
+            if not isinstance(candidate, dict):
                 continue
-            if required_kind and media_type != required_kind:
+            candidate_kind = candidate.get("media_type") or required_kind
+            if candidate_kind not in {"movie", "tv"}:
                 continue
-            name = candidate.get("name" if media_type == "tv" else "title") or ""
-            date = candidate.get("first_air_date" if media_type == "tv" else "release_date") or ""
+            if required_kind and candidate_kind != required_kind:
+                continue
+            name = candidate.get("name" if candidate_kind == "tv" else "title") or ""
+            date_str = (
+                candidate.get("first_air_date" if candidate_kind == "tv" else "release_date") or ""
+            )
+            if not isinstance(name, str) or not isinstance(date_str, str):
+                continue
             # Automatic publication requires a real provider identity and release
             # year; an incomplete search record is only a review suggestion.
-            if not isinstance(candidate.get("id"), int) or candidate["id"] <= 0:
+            if type(candidate.get("id")) is not int or candidate["id"] <= 0:
                 continue
-            if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
                 continue
-            score = SequenceMatcher(None, title.casefold(), name.casefold()).ratio()
-            if score < 0.9 or (year and not date.startswith(str(year))):
+            score = _title_similarity(title, name)
+            if score < 0.9 or (year and not date_str.startswith(str(year))):
                 continue
-            candidates.append((score, candidate))
+            candidates.append((score, candidate_kind, candidate))
         candidates.sort(key=lambda item: item[0], reverse=True)
-        if not candidates or (len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.05):
+        if not candidates:
+            return offline
+        if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.05:
             return fallback
-        similarity, candidate = candidates[0]
-        kind = candidate["media_type"]
+        similarity, kind, candidate = candidates[0]
         candidate_title = candidate.get("name" if kind == "tv" else "title") or title
         release_date = candidate.get("first_air_date" if kind == "tv" else "release_date") or ""
         candidate_year = int(release_date[:4]) if release_date[:4].isdigit() else year

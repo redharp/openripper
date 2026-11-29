@@ -24,7 +24,7 @@ def test_settings_persist_and_invalid_destination_does_not_replace_them(tmp_path
     with TestClient(create_app(settings)) as client:
         values = client.get("/api/settings").json()
         values["library_root"] = str(tmp_path / "new destination")
-        values["output_mode"] = "library"
+        values["output_mode"] = "disc"
         assert client.put("/api/settings", json=values).status_code == 200
         assert (
             json.loads(settings.preferences_path.read_text())["library_root"]
@@ -42,7 +42,7 @@ def test_settings_persist_and_invalid_destination_does_not_replace_them(tmp_path
     monkeypatch.setenv("OPENRIPPER_PREFERENCES_PATH", str(settings.preferences_path))
     loaded = Settings.from_env()
     assert loaded.library_root == tmp_path / "new destination"
-    assert loaded.output_mode == "library"
+    assert loaded.output_mode == "disc"
     assert loaded.auto_rip is False
 
 

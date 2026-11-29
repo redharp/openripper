@@ -14,7 +14,7 @@ python -m venv .venv
 # Windows PowerShell: .venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"
 python -m pytest -q
-python -m ruff check src tests migrations
+python -m ruff check src tests migrations scripts
 ```
 
 Use the hardware-free setup in the README. Tests use temporary SQLite databases
@@ -23,7 +23,10 @@ For changes to the MakeMKV parser, add a minimal, sanitized robot-output fixture
 For job lifecycle changes, cover cancellation, failure, and duplicate insertion
 where relevant. Schema changes require an Alembic migration.
 
-Check JavaScript with `node --check src/openripper/static/app.js`. Verify UI
+Check JavaScript with `node --check src/openripper/static/app.js`,
+`node --check src/openripper/static/episodes.js`, and
+`node --check src/openripper/static/integrations.js`, and run the JS tests with
+`node tests/test_queue_paths.cjs` and `node tests/test_live_feedback.cjs`. Verify UI
 changes at desktop and mobile sizes, including keyboard use and failure states.
 Build distributable packages with `python -m build` after installing `build`.
 

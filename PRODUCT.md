@@ -17,8 +17,9 @@ Audio CDs are outside this release.
 MIT-licensed Python application using FastAPI, SQLAlchemy and a small vanilla
 JavaScript dashboard. Linux Docker deployment and native Windows launchers.
 MakeMKV supplies the optical ripping engine under its separate license.
-Direct disc folders are the unattended default. Optional library mode keeps
-metadata confirmation for uncertain movie and episode names.
+Library mode is the default, naming confidently identified movies and episodes
+into the library while holding uncertain matches for review. Optional disc-folder
+mode writes raw disc folders without naming review.
 
 ## Operating context
 

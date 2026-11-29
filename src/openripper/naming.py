@@ -7,28 +7,41 @@ from pathlib import Path
 ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 SPACES = re.compile(r"\s+")
 YEAR = re.compile(r"(?:^|\s)(?:\(((?:19|20)\d{2})\)|((?:19|20)\d{2}))$")
-DISC_SUFFIX = re.compile(r"\s+(?:DISC|DISK|BD|D)\s*\d+$", re.IGNORECASE)
-NOISE = re.compile(
-    r"\b(?:4K|2160P|1080P|UHD|ULTRA\s*HD|BLU[ -]?RAY|BDMV|BD[ -]?ROM|"
-    r"DVD[ -]?VIDEO|DVD|NTSC|PAL|WIDESCREEN|FULLSCREEN|RETAIL|REMUX)\b",
+DISC_SUFFIX = re.compile(
+    r"(?:\s+(?:DISC|DISK|BD)\s*\d+|(?<=[A-Za-z0-9]{3})\s+D\s*\d+)(?:\s+OF\s+\d+)?$",
     re.IGNORECASE,
 )
+NOISE = re.compile(
+    r"\b(?:4K|2160P|1080P|UHD|ULTRA\s*HD|BLU[ -]?RAY|BDMV|BD[ -]?ROM|"
+    r"DVD[ -]?VIDEO|DVD|WIDESCREEN|FULLSCREEN|REMUX)\b",
+    re.IGNORECASE,
+)
+NON_LEADING_NOISE = re.compile(r"(?<=\s)(?:NTSC|PAL|RETAIL)\b", re.IGNORECASE)
+
+
+def _truncate_utf8(value: str, max_bytes: int) -> str:
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return value
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def clean_component(value: str, fallback: str = "Untitled") -> str:
     value = ILLEGAL.sub(" - ", value)
     value = re.sub(r"(?:\s*-\s*){2,}", " - ", value)
     value = SPACES.sub(" ", value).strip(" .-_")
-    value = value[:180].rstrip(" .") or fallback
+    value = _truncate_utf8(value, 180).rstrip(" .") or fallback
     # Windows reserves these stems even when followed by an extension.
     if re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", value.split(".")[0], re.I):
-        value = "_" + value
+        value = _truncate_utf8("_" + value, 180).rstrip(" .")
     return value
 
 
 def title_from_disc_label(label: str) -> tuple[str, int | None]:
     raw = label.replace("_", " ").replace(".", " ").replace("-", " ")
     raw = NOISE.sub(" ", raw)
+    raw = SPACES.sub(" ", raw).strip()
+    raw = NON_LEADING_NOISE.sub(" ", raw)
     raw = SPACES.sub(" ", raw).strip()
     raw = DISC_SUFFIX.sub("", raw).strip()
     match = YEAR.search(raw)

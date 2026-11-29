@@ -10,9 +10,9 @@
     />
     <title>OpenRipper · Rip queue</title>
     <link rel="stylesheet" href="/assets/styles.css?v=0.4.0" />
-    <script src="/assets/app.js?v=0.4.0" defer></script>
-    <script src="/assets/episodes.js?v=0.1.0" defer></script>
-    <script src="/assets/integrations.js?v=0.1.0" defer></script>
+    <script src="/assets/app.js?v=0.4.1" defer></script>
+    <script src="/assets/episodes.js?v=0.1.1" defer></script>
+    <script src="/assets/integrations.js?v=0.1.1" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">Skip to rip queue</a>
@@ -94,7 +94,7 @@
             <section id="attention-section" class="attention-section" hidden>
               <div class="section-heading">
                 <h2>Needs attention</h2>
-                <button class="text-button" data-action="clear-failed" title="Clear failed entries; keep partial files">Clear failed rips</button>
+                <button class="text-button" data-action="clear-failed" title="Clear failed entries from the list">Clear failed rips</button>
                 <button class="text-button" data-view="history">
                   View history
                 </button>
@@ -147,7 +147,7 @@
             <h1>Rip history</h1>
             <p>Completed outputs, failed attempts, and cancelled jobs.</p>
           </div>
-          <div class="job-actions"><span class="muted">Last 50 jobs</span><button class="mini-button" data-action="clear-failed" title="Clear failed entries; keep partial files">Clear failed rips</button></div>
+          <div class="job-actions"><span class="muted">Last 50 jobs</span><button class="mini-button" data-action="clear-failed" title="Clear failed entries from the list">Clear failed rips</button></div>
         </div>
         <div class="filter-bar">
           <label class="field"
@@ -398,7 +398,8 @@
                   type="number"
                   min="0"
                   max="600"
-                  step="1"
+                  step="any"
+                  required
               /></label>
               <label class="field"
                 ><span>Audio tracks</span
@@ -445,6 +446,7 @@
                   type="number"
                   min="1"
                   max="36000"
+                  required
               /></label>
               <p class="field-help">
                 Bonus titles are identified by length, not editorial metadata.
@@ -462,22 +464,23 @@
               </p>
             </div>
             <fieldset class="settings-fields advanced-protected">
-              <legend class="sr-only">Posters and thumbnails</legend>
+              <legend class="sr-only">Posters and dashboard previews</legend>
               <label class="check-field"
                 ><input
                   id="cfg-artwork_enabled"
                   data-setting="artwork_enabled"
                   type="checkbox"
                 />
-                Save posters and video thumbnails</label
+                Save posters and cached dashboard previews</label
               >
               <p id="artwork-status" class="field-help">
-                Posters use TMDB. Video thumbnails use FFmpeg.
+                Posters use TMDB. Cached dashboard previews use FFmpeg.
               </p>
               <p class="field-help">
                 Set OPENRIPPER_TMDB_TOKEN for metadata lookup and posters.
-                FFmpeg extracts thumbnails locally. This product uses the TMDB
-                API but is not endorsed or certified by TMDB.
+                FFmpeg extracts cached dashboard previews locally without
+                writing thumbnails into your media library. This product uses
+                the TMDB API but is not endorsed or certified by TMDB.
               </p>
             </fieldset>
           </section>
@@ -531,9 +534,9 @@
                 Keep the original MKV after successful encoding</label
               >
               <p class="field-help">
-                Originals are always kept on failure. In library mode, retained
-                originals stay in staging. In disc mode, both versions are kept
-                in the disc folder.
+                Originals are always kept on failure. Retained originals stay
+                alongside the encoded output (or in staging when the rip was
+                staged for review).
               </p>
             </fieldset>
           </section>
@@ -705,7 +708,7 @@
         </div>
         <fieldset class="title-picker">
           <legend>Titles to publish</legend>
-          <p class="tv-only">Disc title numbers do not identify episodes. Match each copied file below; leave extras unselected.</p>
+          <p class="tv-only">Choose which disc titles to copy. Disc title numbers do not identify episodes — you will match copied files to episodes after ripping.</p>
           <div id="review-titles"></div>
         </fieldset>
         <section id="episode-matching" hidden aria-label="Episode matching">
@@ -790,8 +793,8 @@
       <form method="dialog">
         <h2 id="cancel-title">Cancel this rip?</h2>
         <p>
-          The job will stop. Partial files stay in staging; you can retry with
-          the same disc inserted.
+          The job will stop and incomplete files will be removed. You can retry
+          with the same disc inserted.
         </p>
         <div class="dialog-actions">
           <button class="button" value="keep">Keep ripping</button

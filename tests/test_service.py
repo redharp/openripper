@@ -196,3 +196,170 @@ async def test_queue_drive_reuses_existing_active_job(tmp_path: Path) -> None:
 
     assert service.queue_drive(drive) == "job-active"
     assert database.fetchone("SELECT COUNT(*) AS count FROM jobs") == {"count": 1}
+
+
+@pytest.mark.asyncio
+async def test_startup_recovery_preserves_publishing_and_cleans_only_marked_direct_rips(
+    tmp_path: Path,
+) -> None:
+    service = make_service(tmp_path, output_mode="library", auto_rip=False)
+    drive = (await service.backend.list_drives())[0]
+    service.database.upsert_drive(drive.to_dict())
+
+    # 1. Interrupted publishing job with completed staged output -> preserved as needs_review.
+    pub_stage = service.staging_folder(drive.id, "movie", "job-pub")
+    pub_stage.mkdir(parents=True)
+    pub_mkv = pub_stage / "title00.mkv"
+    pub_mkv.write_bytes(b"completed movie")
+    service.database.create_job(
+        {
+            "id": "job-pub",
+            "drive_id": drive.id,
+            "disc_name": "PUB_DISC",
+            "fingerprint": "fp-pub",
+            "title": "Published Movie",
+            "status": "publishing",
+            "stage_path": str(pub_stage),
+        }
+    )
+    service.database.replace_titles("job-pub", [TitleInfo(index=0, selected=True).to_dict()])
+    service.database.execute(
+        "UPDATE titles SET ripped_path=? WHERE job_id=?", (str(pub_mkv), "job-pub")
+    )
+
+    # 2. Interrupted direct rip marked with .openripper-in-progress -> cleaned up.
+    direct_dir = service.settings.movie_root / "Interrupted Movie (2024)"
+    direct_dir.mkdir(parents=True)
+    (direct_dir / ".openripper-in-progress").write_text("job-direct", encoding="utf-8")
+    (direct_dir / "partial.mkv").write_bytes(b"partial")
+    (direct_dir / "makemkv.log").write_text("log", encoding="utf-8")
+    service.database.create_job(
+        {
+            "id": "job-direct",
+            "drive_id": drive.id,
+            "disc_name": "DIRECT_DISC",
+            "fingerprint": "fp-direct",
+            "title": "Interrupted Movie",
+            "status": "ripping",
+            "stage_path": str(direct_dir),
+        }
+    )
+
+    # 3. Interrupted job pointing at an unmarked user folder -> user files untouched.
+    other_drive = {**drive.to_dict(), "id": "drive-test-2", "disc_index": 1, "device": "/dev/sr1"}
+    service.database.upsert_drive(other_drive)
+    user_dir = service.settings.movie_root / "User Movie (2020)"
+    user_dir.mkdir(parents=True)
+    user_mkv = user_dir / "User Movie (2020).mkv"
+    user_mkv.write_bytes(b"existing library movie")
+    service.database.create_job(
+        {
+            "id": "job-unmarked",
+            "drive_id": "drive-test-2",
+            "disc_name": "USER_DISC",
+            "fingerprint": "fp-user",
+            "title": "User Movie",
+            "status": "queued",
+            "stage_path": str(user_dir),
+        }
+    )
+
+    await service.start()
+    try:
+        pub = service.database.job_detail("job-pub")
+        assert pub is not None
+        assert pub["status"] == "needs_review"
+        assert "Interrupted while publishing" in pub["error"]
+        assert pub_mkv.read_bytes() == b"completed movie"
+
+        direct = service.database.job_detail("job-direct")
+        assert direct is not None
+        assert direct["status"] == "failed"
+        assert direct["stage_path"] == ""
+        assert not direct_dir.exists()
+
+        unmarked = service.database.job_detail("job-unmarked")
+        assert unmarked is not None
+        assert unmarked["status"] == "failed"
+        assert unmarked["stage_path"] == ""
+        assert user_mkv.read_bytes() == b"existing library movie"
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancel_job_protects_tracked_publishing_and_allows_needs_review(
+    tmp_path: Path,
+) -> None:
+    service = make_service(tmp_path, output_mode="library", auto_rip=False)
+    drive = (await service.backend.list_drives())[0]
+    service.database.upsert_drive(drive.to_dict())
+
+    # Tracked publishing task must be refused even though it is in service._tasks.
+    service.database.create_job(
+        {
+            "id": "job-publishing",
+            "drive_id": drive.id,
+            "disc_name": "PUB_DISC",
+            "fingerprint": "fp-pub",
+            "title": "Publishing Movie",
+            "status": "publishing",
+        }
+    )
+    gate = asyncio.Event()
+    task = asyncio.create_task(gate.wait())
+    service._track_task("job-publishing", task)
+    try:
+        with pytest.raises(ValueError, match="Files are being published"):
+            await service.cancel_job("job-publishing")
+        assert not task.cancelled()
+    finally:
+        gate.set()
+        await task
+
+    # needs_review job can be cancelled and its staging directory is cleaned up.
+    stage = service.staging_folder(drive.id, "movie", "job-review")
+    stage.mkdir(parents=True)
+    staged_mkv = stage / "title00.mkv"
+    staged_mkv.write_bytes(b"staged")
+    service.database.create_job(
+        {
+            "id": "job-review",
+            "drive_id": drive.id,
+            "disc_name": "REVIEW_DISC",
+            "fingerprint": "fp-review",
+            "title": "Review Movie",
+            "status": "needs_review",
+            "stage_path": str(stage),
+        }
+    )
+    service.database.replace_titles("job-review", [TitleInfo(index=0, selected=True).to_dict()])
+    service.database.execute(
+        "UPDATE titles SET ripped_path=? WHERE job_id=?", (str(staged_mkv), "job-review")
+    )
+
+    await service.cancel_job("job-review")
+    cancelled = service.database.job_detail("job-review")
+    assert cancelled is not None
+    assert cancelled["status"] == "cancelled"
+    assert not stage.exists()
+    assert not cancelled["titles"][0]["ripped_path"]
+
+
+@pytest.mark.asyncio
+async def test_check_compatibility_rejects_active_drive(tmp_path: Path) -> None:
+    service = make_service(tmp_path, output_mode="library", auto_rip=False)
+    drive = (await service.backend.list_drives())[0]
+    service.database.upsert_drive(drive.to_dict())
+    service.database.create_job(
+        {
+            "id": "job-ripping",
+            "drive_id": drive.id,
+            "disc_name": drive.disc_name,
+            "fingerprint": "fp-rip",
+            "title": "Movie",
+            "status": "ripping",
+        }
+    )
+    with pytest.raises(ValueError, match="active ingest"):
+        await service.check_compatibility(drive.id)
