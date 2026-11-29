@@ -13,6 +13,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .arr import ArrConfig
 from .artwork import (
     dashboard_thumbnail_path,
@@ -1740,6 +1741,7 @@ class RipperService:
             if job["stage_path"] and (job["title"] or self.settings.output_mode == "disc"):
                 job["destination_folder"] = str(self.destination_folder(job))
         snapshot["runtime"] = {
+            "version": __version__,
             "max_concurrent_rips": self._semaphore.limit,
             "slots_in_use": self._semaphore.active,
             "slot_override_supported": True,
