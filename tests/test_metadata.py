@@ -1,13 +1,20 @@
+import errno
+import os
+from pathlib import Path
+
 import httpx
 import pytest
 
 from openripper.arr import ArrConfig
+from openripper.artwork import save_thumbnail
 from openripper.makemkv import TitleInfo
 from openripper.metadata import (
     MetadataResolver,
     disc_media_type,
     disc_season,
+    disc_title,
     episode_structure,
+    generic_disc_name,
     resolve_library_movie,
     resolve_library_series,
 )
@@ -65,7 +72,7 @@ async def test_tv_metadata_lookup_and_ambiguous_names(monkeypatch):
     assert match.media_type == "tv"
     assert match.title == "Example Show"
     assert match.year == 2020
-    assert requests[0].url.path == "/3/search/multi"
+    assert requests[0].url.path == "/3/search/tv"
     assert requests[0].url.params["query"] == "Example Show"
     results.append(
         {"id": 2, "media_type": "movie", "title": "Example Show", "release_date": "2021-01-01"}
@@ -403,3 +410,241 @@ async def test_empty_search_results_keep_disc_identity(monkeypatch):
     assert match.title == "1917"
     assert match.year is None
     assert match.source == "disc-label"
+
+
+@pytest.mark.parametrize("title", ["1917", "300", "2012", "1408", "1883", "1923", "1899"])
+def test_generic_disc_name_preserves_numeric_titles_and_rejects_playlist_ids(title):
+    assert not generic_disc_name(title)
+    assert generic_disc_name("00800.mpls")
+    assert generic_disc_name("00800")
+    assert generic_disc_name("12345")
+
+
+def test_season_and_episode_structure_handle_underscores_x_notation_play_all_and_year():
+    assert disc_title("THE_OFFICE_S01_2005") == ("The Office", 2005)
+    assert disc_season("SHOW_1x02") == 1
+    assert disc_season("SHOW_S01E01E02") == 1
+    assert episode_structure(
+        [
+            TitleInfo(index=0, name="SHOW_S01E01E02", duration_seconds=2700),
+            TitleInfo(index=1, name="SHOW_S01E03", duration_seconds=2720),
+        ]
+    )
+    assert episode_structure(
+        [
+            TitleInfo(index=0, name="SHOW_1x01", duration_seconds=2600),
+            TitleInfo(index=1, name="SHOW_1x02", duration_seconds=2650),
+        ]
+    )
+    assert episode_structure(
+        [
+            TitleInfo(index=0, name="Play All", duration_seconds=7500),
+            TitleInfo(index=1, duration_seconds=2400),
+            TitleInfo(index=2, duration_seconds=2450),
+            TitleInfo(index=3, duration_seconds=2500),
+        ]
+    )
+    assert episode_structure(
+        [
+            TitleInfo(index=0, duration_seconds=7350),
+            TitleInfo(index=1, duration_seconds=2400),
+            TitleInfo(index=2, duration_seconds=2450),
+            TitleInfo(index=3, duration_seconds=2500),
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolve_keeps_valid_disc_title_when_tracks_are_bare_episode_codes():
+    titles = [
+        TitleInfo(index=0, name="S01E01", duration_seconds=2700),
+        TitleInfo(index=1, name="S01E02", duration_seconds=2750),
+    ]
+    match = await MetadataResolver().resolve("BREAKING_BAD", titles)
+    assert match.media_type == "tv"
+    assert match.title == "Breaking Bad"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "disc_label, wrong_candidate",
+    [
+        ("FAST_AND_FURIOUS_6", "Fast and Furious 7"),
+        ("ROCKY_II", "Rocky III"),
+        ("MISSION_IMPOSSIBLE_2", "Mission: Impossible 3"),
+    ],
+)
+async def test_sequel_mismatch_never_autopublishes_or_saves_poster(
+    monkeypatch, tmp_path, disc_label, wrong_candidate
+):
+    mock_metadata(
+        monkeypatch,
+        [
+            {
+                "id": 99,
+                "media_type": "movie",
+                "title": wrong_candidate,
+                "release_date": "2015-04-01",
+                "poster_path": "/wrong.jpg",
+            }
+        ],
+    )
+    resolver = MetadataResolver("test")
+    match = await resolver.resolve(disc_label)
+    assert match.source != "tmdb"
+    assert match.confidence < 0.88
+    assert not await resolver.save_poster(
+        tmp_path, disc_title(disc_label)[0], None, "movie"
+    )
+    assert not (tmp_path / "poster.jpg").exists()
+
+
+@pytest.mark.asyncio
+async def test_punctuated_title_matches_tmdb_and_saves_poster_with_year_param(
+    monkeypatch, tmp_path
+):
+    requests = mock_metadata(
+        monkeypatch,
+        [
+            {
+                "id": 634649,
+                "title": "Spider-Man: No Way Home",
+                "release_date": "2021-12-15",
+                "poster_path": "/spidey.jpg",
+            }
+        ],
+    )
+    resolver = MetadataResolver("test")
+    match = await resolver.resolve("SPIDER_MAN_NO_WAY_HOME_2021", media_type="movie")
+    assert (match.title, match.year, match.source) == ("Spider-Man: No Way Home", 2021, "tmdb")
+    assert requests[0].url.path == "/3/search/movie"
+    assert requests[0].url.params["primary_release_year"] == "2021"
+
+    saved = await resolver.save_poster(tmp_path, "Spider Man No Way Home", 2021, "movie")
+    assert saved
+    assert requests[1].url.params["primary_release_year"] == "2021"
+    assert (tmp_path / "poster.jpg").read_bytes() == b"\xff\xd8test-poster"
+
+
+@pytest.mark.asyncio
+async def test_tmdb_zero_results_and_malformed_payload_preserve_corroborated_offline_identity(
+    monkeypatch,
+):
+    async def respond(request):
+        return httpx.Response(200, json=["unexpected-list"])
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        "openripper.metadata.httpx.AsyncClient",
+        lambda **kw: original(transport=httpx.MockTransport(respond), **kw),
+    )
+    titles = [TitleInfo(index=0, name="MainFeature", duration_seconds=9540)]
+    match = await MetadataResolver("test").resolve("DUNE_PART_TWO_2024_UHD", titles)
+    assert (match.title, match.year, match.source) == ("Dune Part Two", 2024, "disc identity")
+    assert match.confidence >= 0.88
+
+
+@pytest.mark.asyncio
+async def test_managed_series_lookup_uses_tracks_seasons_and_year_disambiguated_titles(
+    monkeypatch,
+):
+    series = [
+        {
+            "id": 10,
+            "title": "Doctor Who (2005)",
+            "year": 2005,
+            "seasons": [{"seasonNumber": 1}, {"seasonNumber": 2}],
+        },
+        {
+            "id": 11,
+            "title": "Doctor Who (1963)",
+            "year": 1963,
+            "seasons": [{"seasonNumber": 1}],
+        },
+    ]
+
+    async def respond(request):
+        return httpx.Response(200, json=series)
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        "openripper.arr.httpx.AsyncClient",
+        lambda **kw: original(transport=httpx.MockTransport(respond), **kw),
+    )
+    config = ArrConfig(url="https://sonarr.example.test", api_key="test-key")
+
+    # Generic volume derives show name from titled tracks.
+    derived = await resolve_library_series(
+        "BLURAY_DISC",
+        [TitleInfo(index=0, name="Doctor Who (2005) S02E01", duration_seconds=2700)],
+        config,
+    )
+    assert derived is not None and derived.external_id == "10"
+
+    # Year-disambiguated title matches by year and rejects missing seasons.
+    year_match = await resolve_library_series(
+        "DOCTOR_WHO_2005_S02_D1",
+        [TitleInfo(index=0, name="Episode 1", duration_seconds=2700)],
+        config,
+    )
+    assert year_match is not None and year_match.external_id == "10"
+
+    missing_season = await resolve_library_series(
+        "DOCTOR_WHO_2005_S09_D1",
+        [TitleInfo(index=0, name="Episode 1", duration_seconds=2700)],
+        config,
+    )
+    assert missing_season is None
+
+    # Conflicting track show name rejects auto-match.
+    conflict = await resolve_library_series(
+        "DOCTOR_WHO_2005_S01_D1",
+        [TitleInfo(index=0, name="Torchwood S01E01", duration_seconds=2700)],
+        config,
+    )
+    assert conflict is None
+
+
+@pytest.mark.asyncio
+async def test_poster_and_thumbnail_atomic_writes_leave_no_truncated_file_on_enospc(
+    monkeypatch, tmp_path
+):
+    mock_metadata(
+        monkeypatch,
+        [
+            {
+                "id": 1,
+                "title": "Example",
+                "release_date": "2020-01-01",
+                "poster_path": "/ok.jpg",
+            }
+        ],
+    )
+    real_link = os.link
+
+    def fail_enospc(src, dst):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "link", fail_enospc)
+    with pytest.raises(OSError):
+        await MetadataResolver("test").save_poster(tmp_path, "Example", 2020, "movie")
+    assert list(tmp_path.iterdir()) == []
+
+    async def fake_frame(executable, video, seek):
+        return b"\xff\xd8thumb\xff\xd9"
+
+    monkeypatch.setattr("openripper.artwork._video_frame", fake_frame)
+    thumb = tmp_path / "preview.jpg"
+    with pytest.raises(OSError):
+        await save_thumbnail("ffmpeg", Path("video.mkv"), thumb, 120)
+    assert list(tmp_path.iterdir()) == []
+
+    # Concurrent creation before os.link returns False without overwriting.
+    def race_exists(src, dst):
+        Path(dst).write_bytes(b"existing")
+        return real_link(src, dst)
+
+    monkeypatch.setattr(os, "link", race_exists)
+    assert not await MetadataResolver("test").save_poster(tmp_path, "Example", 2020, "movie")
+    assert (tmp_path / "poster.jpg").read_bytes() == b"existing"
+    assert [p.name for p in tmp_path.iterdir()] == ["poster.jpg"]

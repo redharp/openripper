@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from test_autorip import finish, make_service
 
 from openripper.api import create_app
-from openripper.arr import ArrClient, ArrConfig, ArrError, mapped_path
+from openripper.arr import ArrClient, ArrConfig, ArrError, mapped_path, same_path
 from openripper.config import Settings
 from openripper.integrations import Handoffs, handoff_state
 
@@ -309,3 +309,208 @@ async def test_sonarr_reuses_confirmed_matching_without_guessing(
     assert handoff_state(result)["status"] == expected
     assert result["status"] == "complete"
     assert len(server.commands) == (2 if expected == "complete" else 0)
+
+
+def test_config_env_parsing_secret_repr_and_persisted_integrations(tmp_path, monkeypatch):
+    prefs = tmp_path / "openripper.json"
+    prefs.write_text(
+        json.dumps(
+            {
+                "library_root": str(tmp_path / "lib"),
+                "movie_root": None,
+                "tv_root": "   ",
+                "integrations": {
+                    "radarr": {
+                        "enabled": True,
+                        "url": "http://file-radarr.test",
+                        "api_key": "file-radarr-key",
+                    },
+                    "sonarr": None,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENRIPPER_PREFERENCES_PATH", str(prefs))
+    monkeypatch.setenv("OPENRIPPER_POLL_INTERVAL", "   ")
+    monkeypatch.setenv("OPENRIPPER_MAX_CONCURRENT_RIPS", "")
+    monkeypatch.setenv("OPENRIPPER_MIN_TITLE_SECONDS", "  ")
+    monkeypatch.setenv("OPENRIPPER_AUTO_PUBLISH_CONFIDENCE", "")
+    monkeypatch.setenv("OPENRIPPER_OUTPUT_MODE", "  DISC ")
+    monkeypatch.setenv("OPENRIPPER_TMDB_TOKEN", "secret-tmdb")
+    monkeypatch.setenv("OPENRIPPER_MAKEMKV_KEY", "secret-mkv")
+    monkeypatch.setenv("OPENRIPPER_DATABASE_URL", f"sqlite:///{tmp_path / 'secret.db'}")
+    monkeypatch.setenv("OPENRIPPER_RADARR_URL", "http://env-radarr.test")
+    monkeypatch.setenv("OPENRIPPER_RADARR_API_KEY", "   ")
+    monkeypatch.setenv("OPENRIPPER_SONARR_URL", "   ")
+    monkeypatch.setenv("OPENRIPPER_SONARR_API_KEY", "env-sonarr-key")
+
+    settings = Settings.from_env()
+    assert settings.poll_interval == 8.0
+    assert settings.max_concurrent_rips == 2
+    assert settings.min_title_seconds == 1200
+    assert settings.auto_publish_confidence == 0.88
+    assert settings.output_mode == "disc"
+    assert settings.movie_root == (tmp_path / "lib" / "Movies")
+    assert settings.tv_root == (tmp_path / "lib" / "TV")
+
+    rendered = repr(settings)
+    assert "secret-tmdb" not in rendered
+    assert "secret-mkv" not in rendered
+    assert "secret.db" not in rendered
+
+    # URL override without API key clears saved key in active config so it is
+    # never sent to the new server, while persisted_integrations restores disk values.
+    assert settings.integrations["radarr"]["url"] == "http://env-radarr.test"
+    assert settings.integrations["radarr"]["api_key"] == ""
+    assert settings.integrations["radarr"]["enabled"] is False
+    assert settings.integrations["sonarr"]["api_key"] == "env-sonarr-key"
+
+    persisted = settings.persisted_integrations()
+    assert persisted["radarr"]["url"] == "http://file-radarr.test"
+    assert persisted["radarr"]["api_key"] == "file-radarr-key"
+    assert persisted["radarr"]["enabled"] is True
+    assert persisted["sonarr"]["api_key"] == ""
+
+    # Explicitly saving an integration clears its env-only mask.
+    settings.set_integration(
+        "sonarr",
+        ArrConfig(enabled=True, url="http://ui-sonarr.test", api_key="ui-key").private(),
+    )
+    assert settings.persisted_integrations()["sonarr"]["api_key"] == "ui-key"
+
+    settings.clear_env_integration_override("radarr")
+    assert settings.persisted_integrations()["radarr"]["url"] == "http://env-radarr.test"
+
+
+def test_same_path_handles_mixed_slash_unc_and_arr_guards_malformed_payloads():
+    assert same_path("//server/share/Movie/title.mkv", r"\\server\share\Movie\title.mkv")
+    assert same_path(r"\\SERVER\Share\Movie\title.mkv", "//server/share/Movie/title.mkv")
+    assert not same_path("/data/title.mkv", r"\data\title.mkv")
+    assert not same_path(None, "/data/title.mkv")
+
+
+@pytest.mark.asyncio
+async def test_arr_client_raises_arr_error_on_malformed_responses(monkeypatch):
+    payload = None
+
+    async def fake_request(self, method, route, **kw):
+        return payload
+
+    monkeypatch.setattr(ArrClient, "request", fake_request)
+    client = ArrClient("sonarr", connection())
+    payload = [None, {"title": None}, {"id": 1, "title": "Valid Show"}]
+    assert await client.library("valid") == [{"id": 1, "title": "Valid Show"}]
+
+    payload = {"id": True}
+    with pytest.raises(ArrError):
+        await client.command({"name": "ManualImport"})
+
+
+def test_handoff_state_prefers_latest_handoff_event_over_events_list():
+    job = {
+        "latest_handoff_event": {
+            "details": {"integration": "sonarr", "status": "complete", "phase": "rename"}
+        },
+        "events": [{"details": {"integration": "sonarr", "status": "running", "phase": "import"}}],
+    }
+    assert handoff_state(job)["status"] == "complete"
+    direct = {"latest_handoff_event": {"integration": "radarr", "status": "waiting"}}
+    assert handoff_state(direct)["status"] == "waiting"
+
+
+@pytest.mark.asyncio
+async def test_sonarr_episode_lookup_error_waits_and_partial_multi_episode_link_fails(
+    tmp_path, monkeypatch
+):
+    service, job = await completed_service(tmp_path)
+    title = job["titles"][0]
+
+    class MultiEpisodeServer(ArrServer):
+        def __init__(self, job):
+            super().__init__(job, "sonarr")
+            self.fail_episode_verify = False
+            self.partial_link = False
+
+        async def request(self, client, method, route, **kw):
+            if route == "episode":
+                if self.imported and self.fail_episode_verify:
+                    raise ArrError("Temporary timeout")
+                return [
+                    {
+                        "id": 81,
+                        "seasonNumber": 1,
+                        "episodeNumber": 1,
+                        "episodeFileId": 12 if self.imported else 0,
+                    },
+                    {
+                        "id": 82,
+                        "seasonNumber": 1,
+                        "episodeNumber": 2,
+                        "episodeFileId": 0 if self.partial_link else (12 if self.imported else 0),
+                    },
+                ]
+            return await super().request(client, method, route, **kw)
+
+    server = MultiEpisodeServer(job)
+    server.fail_episode_verify = True
+    install_server(monkeypatch, server)
+    selections = [{"title_id": title["id"], "episode_ids": [81, 82]}]
+    await service.handoffs.start(job["id"], "sonarr", 7, selections)
+    await drain(service)
+    assert handoff_state(service.database.job_detail(job["id"]))["status"] == "waiting"
+    assert [c["name"] for c in server.commands] == ["ManualImport"]
+
+    # When connection recovers but only 1 of 2 episodes was linked, handoff must fail.
+    server.fail_episode_verify = False
+    server.partial_link = True
+    await service.handoffs.check(job["id"])
+    await drain(service)
+    assert handoff_state(service.database.job_detail(job["id"]))["status"] == "failed"
+    assert [c["name"] for c in server.commands] == ["ManualImport"]
+
+
+@pytest.mark.asyncio
+async def test_stalled_command_polling_times_out_to_waiting(tmp_path, monkeypatch):
+    service, job = await completed_service(tmp_path)
+
+    class StalledServer(ArrServer):
+        async def request(self, client, method, route, **kw):
+            if route.startswith("command/"):
+                return {"status": "started"}
+            return await super().request(client, method, route, **kw)
+
+    monkeypatch.setattr("openripper.integrations.COMMAND_POLL_TIMEOUT_SECONDS", 0.0)
+    monkeypatch.setattr("openripper.integrations.COMMAND_POLL_INTERVAL_SECONDS", 0.0)
+    install_server(monkeypatch, StalledServer(job))
+    await service.handoffs.start(job["id"], "radarr", 7, [{"title_id": job["titles"][0]["id"]}])
+    await drain(service)
+    assert handoff_state(service.database.job_detail(job["id"]))["status"] == "waiting"
+    assert not service.handoffs.tasks
+
+
+@pytest.mark.asyncio
+async def test_sonarr_auto_match_handles_year_disambiguated_series_title(tmp_path, monkeypatch):
+    service, job = await completed_service(tmp_path)
+    service.database.update_job(job["id"], media_type="tv", title="Doctor Who", year=2005)
+    service.database.add_event(
+        "Episode assignments confirmed",
+        job_id=job["id"],
+        details={"assignments": [dict(title_id=job["titles"][0]["id"], season=1, episode=2)]},
+    )
+
+    class YearSeriesServer(ArrServer):
+        async def request(self, client, method, route, **kw):
+            if route == "series":
+                return [
+                    {"id": 7, "title": "Doctor Who (2005)", "year": 2005},
+                    {"id": 8, "title": "Doctor Who (1963)", "year": 1963},
+                ]
+            return await super().request(client, method, route, **kw)
+
+    server = YearSeriesServer(job, "sonarr")
+    install_server(monkeypatch, server)
+    await service.handoffs.auto(job["id"])
+    await drain(service)
+    assert handoff_state(service.database.job_detail(job["id"]))["status"] == "complete"
+    assert [c["name"] for c in server.commands] == ["ManualImport", "RenameFiles"]

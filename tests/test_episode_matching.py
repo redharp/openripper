@@ -83,8 +83,12 @@ async def test_tv_artwork_prefers_show_poster_then_episode_frame(tmp_path, monke
     service.settings.tmdb_token = "test"
     show = service.settings.tv_root / "Example Show (2024)"
 
+    allow_poster = True
+
     async def save_poster(folder, title, year, kind):
         assert (folder, title, year, kind) == (show, "Example Show", 2024, "tv")
+        if not allow_poster:
+            return False
         (folder / "poster.jpg").write_bytes(b"poster")
         return True
 
@@ -106,7 +110,7 @@ async def test_tv_artwork_prefers_show_poster_then_episode_frame(tmp_path, monke
     assert not list(season.glob("*-thumb.jpg"))
     assert not (season / "poster.jpg").exists()
     cached_preview = service.settings.artwork_cache_root / f"{job['id']}.jpg"
-    assert cached_preview.read_bytes() == b"thumbnail"
+    assert not cached_preview.exists()
 
     app = create_app(service.settings, service.backend)
     async with httpx.AsyncClient(
@@ -118,6 +122,10 @@ async def test_tv_artwork_prefers_show_poster_then_episode_frame(tmp_path, monke
         (season / "poster.jpg").write_bytes(b"legacy poster")
         assert (await client.get(url)).content == b"legacy poster"
         (season / "poster.jpg").unlink()
+        allow_poster = False
+        await service._save_artwork(job["id"])
+        assert not list(season.glob("*-thumb.jpg"))
+        assert cached_preview.read_bytes() == b"thumbnail"
         response = await client.get(url)
         assert response.headers["content-type"] == "image/jpeg"
         assert response.content == b"thumbnail"
@@ -319,6 +327,9 @@ async def test_metadata_api_requires_assignments_and_accepts_typed_mapping(tmp_p
         ("Example Show - S01E01-E03.mkv", 2, None),
         ("Example Show - S01E03.mkv", 2, 4),
         ("Example Show - S01E01E03.mkv", 3, None),
+        ("Example Show - S01E01-02.mkv", 2, None),
+        ("Example Show - 1x01-02.mkv", 2, None),
+        ("Example Show - Season 01 Episode 02.mkv", 2, None),
     ],
 )
 @pytest.mark.asyncio
@@ -355,6 +366,11 @@ def test_episode_tokens_do_not_turn_resolution_into_an_episode_range():
     assert named_episodes("Example - S01E02-1080p") == {(1, 2)}
     assert named_episodes("Example - S01E01E03") == {(1, 1), (1, 3)}
     assert named_episodes("Example - S01E01-E03") == {(1, 1), (1, 2), (1, 3)}
+    assert named_episodes("Example - S01E01-02 - Pilot") == {(1, 1), (1, 2)}
+    assert named_episodes("Example - 1x01-02") == {(1, 1), (1, 2)}
+    assert named_episodes("Example - Season 01 Episode 01-02") == {(1, 1), (1, 2)}
+    assert named_episodes("Example - S01E05 - The 10x10 Room") == {(1, 5)}
+    assert named_episodes("Documentary - 16x10") == set()
 
 
 @pytest.mark.asyncio

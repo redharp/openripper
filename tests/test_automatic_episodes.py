@@ -97,6 +97,70 @@ def test_automatic_episode_matching_preserves_episode_titles_and_x_notation():
     # Aspect ratios and resolutions must never be mistaken for episode codes.
     assert not has_explicit_episode("Example Show 1920x1080")
     assert not has_explicit_episode("Example Show 4x3")
+    assert not has_explicit_episode("Documentary - 16x10")
+    assert not has_explicit_episode("Featurette: 16x10")
+
+
+def test_automatic_episode_matching_parses_dash_ranges_and_prioritizes_explicit_codes():
+    rows = [
+        title(10, "Example Show S01E01-02 - Pilot"),
+        title(20, "Example Show 1x03-04 - Double Feature"),
+        title(30, "Example Show Season 1 Episode 5-6 - Finale"),
+        title(40, "Example Show S01E07 - The 10x10 Room"),
+        title(50, "Example Show S01E08 - 16x10"),
+    ]
+    assert automatic_episode_assignments(rows, season=1, disc_name="EXAMPLE_S01_D1") == [
+        {
+            "title_id": 10,
+            "season": 1,
+            "episode": 1,
+            "episode_end": 2,
+            "episode_title": "Pilot",
+        },
+        {
+            "title_id": 20,
+            "season": 1,
+            "episode": 3,
+            "episode_end": 4,
+            "episode_title": "Double Feature",
+        },
+        {
+            "title_id": 30,
+            "season": 1,
+            "episode": 5,
+            "episode_end": 6,
+            "episode_title": "Finale",
+        },
+        {
+            "title_id": 40,
+            "season": 1,
+            "episode": 7,
+            "episode_end": 7,
+            "episode_title": "The 10x10 Room",
+        },
+        {
+            "title_id": 50,
+            "season": 1,
+            "episode": 8,
+            "episode_end": 8,
+            "episode_title": "16x10",
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        "Example Show S01E02-01",
+        "Example Show S01E01-02-03",
+        "Example Show S01E01-02D1",
+        "Example Show 1x02-01",
+        "Example Show Season 1 Episode 2-1",
+    ],
+)
+def test_malformed_dash_episode_ranges_go_to_review(malformed):
+    rows = [title(10, malformed)]
+    assert automatic_episode_assignments(rows, season=1, disc_name="EXAMPLE_S01_D1") == []
 
 
 @pytest.mark.asyncio

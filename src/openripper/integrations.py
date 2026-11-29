@@ -5,14 +5,26 @@ import hashlib
 from collections import Counter
 from pathlib import Path
 
-from .arr import ArrClient, ArrConfig, ArrError, normalized_title
+from .arr import ArrClient, ArrConfig, ArrError, normalized_title, series_title_matches
 from .episodes import validate_assignments
+
+COMMAND_POLL_TIMEOUT_SECONDS = 1200.0
+COMMAND_POLL_INTERVAL_SECONDS = 5.0
 
 
 def handoff_state(job: dict) -> dict:
+    latest = job.get("latest_handoff_event")
+    if isinstance(latest, dict) and latest:
+        if latest.get("integration"):
+            return latest
+        details = latest.get("details")
+        if isinstance(details, dict) and details.get("integration"):
+            return details
     for event in job.get("events", []):
-        if event.get("details", {}).get("integration"):
-            return event["details"]
+        if isinstance(event, dict):
+            details = event.get("details")
+            if isinstance(details, dict) and details.get("integration"):
+                return details
     return {}
 
 
@@ -125,7 +137,9 @@ class Handoffs:
     async def files(self, client, target_id):
         route = "moviefile" if client.provider == "radarr" else "episodefile"
         result = await client.request("GET", route, params={f"{client.kind}Id": target_id})
-        if not isinstance(result, list):
+        if not isinstance(result, list) or any(
+            not isinstance(item, dict) or type(item.get("id")) is not int for item in result
+        ):
             raise ArrError("The server returned an invalid file list")
         return result
 
@@ -153,11 +167,19 @@ class Handoffs:
             job = self.database.job_detail(job_id)
             if state["phase"] == "prepare":
                 if not state["target_id"]:
+                    title_key = normalized_title(job["title"])
                     matches = [
                         m
                         for m in await client.library()
-                        if normalized_title(m.get("title", "")) == normalized_title(job["title"])
-                        and (not job["year"] or m.get("year") == job["year"])
+                        if (
+                            series_title_matches(m, {title_key}, job.get("year"))
+                            if client.provider == "sonarr"
+                            else (
+                                isinstance(m.get("title"), str)
+                                and normalized_title(m["title"]) == title_key
+                                and (not job.get("year") or m.get("year") == job["year"])
+                            )
+                        )
                     ]
                     if len(matches) != 1 or (
                         client.provider == "sonarr" and not job.get("episode_assignments")
@@ -170,7 +192,10 @@ class Handoffs:
                             "files in Process names",
                         )
                         return
-                    state["target_id"] = matches[0]["id"]
+                    target_id = matches[0].get("id")
+                    if type(target_id) is not int:
+                        raise ArrError("The server returned an invalid library entry")
+                    state["target_id"] = target_id
                     selected = [t for t in job["titles"] if t["selected"] and t["ripped_path"]]
                     if not selected:
                         raise ArrError("No finished files were found")
@@ -181,6 +206,8 @@ class Handoffs:
                         catalog = await client.request(
                             "GET", "episode", params={"seriesId": state["target_id"]}
                         )
+                        if not isinstance(catalog, list):
+                            raise ArrError("The server returned an invalid episode list")
                         selections = []
                         for title_id, assignment in assignments.items():
                             ids = []
@@ -190,7 +217,9 @@ class Handoffs:
                                 found = [
                                     e["id"]
                                     for e in catalog
-                                    if e.get("seasonNumber") == assignment["season"]
+                                    if isinstance(e, dict)
+                                    and type(e.get("id")) is int
+                                    and e.get("seasonNumber") == assignment["season"]
                                     and e.get("episodeNumber") == number
                                 ]
                                 if len(found) != 1:
@@ -221,6 +250,8 @@ class Handoffs:
                     {"name": "ManualImport", "importMode": "copy", "files": plan["files"]},
                     "import",
                 )
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + COMMAND_POLL_TIMEOUT_SECONDS
             while True:
                 try:
                     command = await client.request("GET", f"command/{state['command_id']}")
@@ -233,6 +264,8 @@ class Handoffs:
                         "check naming status; no import will be sent again",
                     )
                     return
+                if not isinstance(command, dict):
+                    raise ArrError("The server returned an invalid command status")
                 status = command.get("status")
                 if status in {"failed", "aborted", "cancelled", "orphaned"}:
                     raise ArrError(
@@ -241,7 +274,16 @@ class Handoffs:
                         "warnings"
                     )
                 if status != "completed":
-                    await asyncio.sleep(5)
+                    if loop.time() >= deadline:
+                        state["status"] = "waiting"
+                        await self.record(
+                            job_id,
+                            state,
+                            "The server is still working on this naming task. "
+                            "Check its activity, then check naming status",
+                        )
+                        return
+                    await asyncio.sleep(COMMAND_POLL_INTERVAL_SECONDS)
                     continue
                 try:
                     files = await self.files(client, state["target_id"])
@@ -269,16 +311,35 @@ class Handoffs:
                             "before renaming"
                         )
                     if client.provider == "sonarr":
-                        episodes = await client.request(
-                            "GET", "episode", params={"seriesId": state["target_id"]}
-                        )
+                        try:
+                            episodes = await client.request(
+                                "GET", "episode", params={"seriesId": state["target_id"]}
+                            )
+                        except ArrError:
+                            state["status"] = "waiting"
+                            await self.record(
+                                job_id,
+                                state,
+                                "Cannot verify imported episodes. Restore the connection, "
+                                "then check naming status",
+                            )
+                            return
+                        if not isinstance(episodes, list):
+                            raise ArrError("The server returned an invalid episode list")
                         expected = {e for s in state["selections"] for e in s["episode_ids"]}
-                        linked = {
-                            e["episodeFileId"]
+                        imported_ids = {f["id"] for f in imported}
+                        episode_files = {
+                            e.get("id"): e.get("episodeFileId")
                             for e in episodes
-                            if e["id"] in expected and e.get("episodeFileId")
+                            if isinstance(e, dict) and e.get("id") in expected
                         }
-                        if linked != {f["id"] for f in imported}:
+                        if (
+                            set(episode_files) != expected
+                            or any(
+                                file_id not in imported_ids for file_id in episode_files.values()
+                            )
+                            or set(episode_files.values()) != imported_ids
+                        ):
                             raise ArrError(
                                 "Imported episode assignments could not be confirmed; check Sonarr"
                             )
@@ -294,9 +355,14 @@ class Handoffs:
                         },
                         "rename",
                     )
+                    deadline = loop.time() + COMMAND_POLL_TIMEOUT_SECONDS
                     continue
-                outputs = [f.get("path", "") for f in files if f["id"] in state["file_ids"]]
-                if len(outputs) != len(state["file_ids"]) or not all(outputs):
+                outputs = [
+                    f["path"]
+                    for f in files
+                    if f["id"] in state["file_ids"] and isinstance(f.get("path"), str) and f["path"]
+                ]
+                if len(outputs) != len(state["file_ids"]):
                     raise ArrError(
                         "The server finished renaming but did not confirm all final paths"
                     )

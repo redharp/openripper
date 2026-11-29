@@ -1,6 +1,9 @@
 """Published media artwork and local frame extraction."""
 
 import asyncio
+import errno
+import os
+import tempfile
 from pathlib import Path
 
 from .makemkv import process_group_options, stop_process
@@ -47,12 +50,33 @@ async def save_thumbnail(
         return False
     seek = min(duration_seconds * 0.15, 90) if duration_seconds > 0 else 0
     image = await _video_frame(executable, video, seek)
+    thumbnail.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
     try:
-        with thumbnail.open("xb") as output:
+        with tempfile.NamedTemporaryFile(
+            dir=thumbnail.parent,
+            prefix=f".{thumbnail.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as output:
+            temporary = Path(output.name)
             output.write(image)
-    except FileExistsError:
-        return False
-    return True
+            output.flush()
+        try:
+            os.link(temporary, thumbnail)
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            if exc.errno not in {errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOTSUP}:
+                raise
+            if thumbnail.exists():
+                return False
+            temporary.replace(thumbnail)
+            temporary = None
+        return True
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 async def verify_video(executable: str, video: Path) -> None:

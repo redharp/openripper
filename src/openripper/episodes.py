@@ -6,31 +6,75 @@ import re
 from pathlib import Path
 
 VIDEO_SUFFIXES = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".wmv", ".webm"}
-EPISODE_TOKEN = re.compile(r"(?<![a-z0-9])s(\d{1,3})e(\d{1,4})((?:-?e\d{1,4})*)(?!\d)", re.I)
-EPISODE_WORDS = re.compile(
-    r"(?<![a-z0-9])season[\s_.-]+(\d{1,3})[\s_.-]+episode[\s_.-]+(\d{1,4})(?![a-z0-9])",
+EPISODE_TOKEN = re.compile(
+    r"(?<![a-z0-9])s(\d{1,3})e(\d{1,4})((?:(?:-?e\d{1,4})+|-\d{1,4}(?![a-z0-9]))?)(?!\d)",
     re.I,
 )
-EPISODE_X_TOKEN = re.compile(r"(?<![a-z0-9])(\d{1,2})x(\d{2,3})(?![a-z0-9])", re.I)
+EPISODE_WORDS = re.compile(
+    r"(?<![a-z0-9])season[\s_.-]+(\d{1,3})[\s_.-]+episode[\s_.-]+(\d{1,4})(?:-(\d{1,4}))?(?![a-z0-9])",
+    re.I,
+)
+EPISODE_X_TOKEN = re.compile(
+    r"(?<![a-z0-9])(\d{1,2})x(\d{2,3})(?:-(\d{1,4}))?(?![a-z0-9])",
+    re.I,
+)
 EPISODE_TITLE_DELIMITER = re.compile(r"^\s*(?:[-–—:]|\|)\s*")
+TITLE_DELIMITER_BEFORE = re.compile(r"(?:\s[-–—]|[:|])")
+ASPECT_RATIO_X_TOKENS = {(16, 10)}
 GENERIC_EPISODE_TAIL = re.compile(r"^(?:main\s*feature|title\s*\d+|disc\s*\d+)$", re.I)
+
+
+def _is_trailing_aspect_ratio(name: str, match: re.Match[str]) -> bool:
+    if match[3] is not None or (int(match[1]), int(match[2])) not in ASPECT_RATIO_X_TOKENS:
+        return False
+    prefix = name[: match.start()]
+    tail = re.sub(
+        r"\.(?:mkv|mp4|m4v|avi|mov|ts|m2ts|wmv|webm)$",
+        "",
+        name[match.end() :],
+        flags=re.I,
+    ).strip()
+    if prefix.rstrip().endswith("(") and tail == ")":
+        return True
+    return not tail and TITLE_DELIMITER_BEFORE.search(prefix) is not None
 
 
 def named_episodes(filename: str) -> set[tuple[int, int]]:
     """Recognize canonical single, repeated, and ranged SxxExx filename tokens."""
-    episodes = set()
+    episodes: set[tuple[int, int]] = set()
     for match in EPISODE_TOKEN.finditer(filename):
         season, previous = int(match[1]), int(match[2])
         episodes.add((season, previous))
-        for extra in re.finditer(r"(-?)e(\d{1,4})", match[3], re.I):
-            number = int(extra[2])
-            if extra[1] and number >= previous:
+        suffix = match[3]
+        if suffix.startswith("-") and suffix[1:2].lower() != "e":
+            number = int(suffix[1:])
+            if previous <= number <= previous + 49:
                 episodes.update((season, n) for n in range(previous, number + 1))
-            else:
-                episodes.add((season, number))
-            previous = number
-    for match in EPISODE_X_TOKEN.finditer(filename):
-        episodes.add((int(match[1]), int(match[2])))
+        else:
+            for extra in re.finditer(r"(-?)e(\d{1,4})", suffix, re.I):
+                number = int(extra[2])
+                if extra[1] and previous <= number <= previous + 49:
+                    episodes.update((season, n) for n in range(previous, number + 1))
+                else:
+                    episodes.add((season, number))
+                previous = number
+    for match in EPISODE_WORDS.finditer(filename):
+        season, first = int(match[1]), int(match[2])
+        episodes.add((season, first))
+        if match[3]:
+            last = int(match[3])
+            if first <= last <= first + 49:
+                episodes.update((season, n) for n in range(first, last + 1))
+    if not episodes:
+        for match in EPISODE_X_TOKEN.finditer(filename):
+            if _is_trailing_aspect_ratio(filename, match):
+                continue
+            season, first = int(match[1]), int(match[2])
+            episodes.add((season, first))
+            if match[3]:
+                last = int(match[3])
+                if first <= last <= first + 49:
+                    episodes.update((season, n) for n in range(first, last + 1))
     return episodes
 
 
@@ -41,7 +85,7 @@ def _extract_episode_title(tail: str) -> str:
     candidate = re.sub(
         r"\.(?:mkv|mp4|m4v|avi|mov|ts|m2ts|wmv|webm)$",
         "",
-        tail[delimiter.end():],
+        tail[delimiter.end() :],
         flags=re.I,
     )
     candidate = re.sub(r"\s+", " ", candidate).strip(" -_.")
@@ -53,29 +97,57 @@ def _extract_episode_title(tail: str) -> str:
 def _title_episode_match(name: str) -> tuple[int, int, int, str] | None:
     codes = list(EPISODE_TOKEN.finditer(name))
     words = list(EPISODE_WORDS.finditer(name))
-    xcodes = list(EPISODE_X_TOKEN.finditer(name))
-    if len(codes) + len(words) + len(xcodes) != 1:
-        return None
-    if words:
-        match = words[0]
-        season, episode = map(int, match.groups())
-        return season, episode, episode, _extract_episode_title(name[match.end():])
-    if xcodes:
-        match = xcodes[0]
-        season, episode = map(int, match.groups())
-        return season, episode, episode, _extract_episode_title(name[match.end():])
+    if codes or words:
+        if len(codes) + len(words) != 1:
+            return None
+        if words:
+            match = words[0]
+            tail = name[match.end() :]
+            if re.match(r"-\d|\s*-\s*(?:e|episode[\s_.-]*)\d", tail, re.I):
+                return None
+            season, first = int(match[1]), int(match[2])
+            last = first
+            if match[3]:
+                number = int(match[3])
+                if number <= first:
+                    return None
+                last = number
+            return season, first, last, _extract_episode_title(tail)
 
-    match = codes[0]
-    # A complete episode code is required; an alphanumeric suffix could be
-    # a disc or title identifier. Likewise, do not discard a spaced range end.
-    tail = name[match.end():]
-    if tail[:1].isalnum() or re.match(r"\s*-\s*e\d", tail, re.I):
+        match = codes[0]
+        # A complete episode code is required; an alphanumeric suffix could be
+        # a disc or title identifier. Likewise, do not discard a spaced or malformed range end.
+        tail = name[match.end() :]
+        if tail[:1].isalnum() or re.match(r"-\d|\s*-\s*e\d", tail, re.I):
+            return None
+        season, first = int(match[1]), int(match[2])
+        last = first
+        suffix = match[3]
+        if suffix.startswith("-") and suffix[1:2].lower() != "e":
+            number = int(suffix[1:])
+            if number <= first:
+                return None
+            last = number
+        else:
+            for part in re.finditer(r"(-?)e(\d{1,4})", suffix, re.I):
+                number = int(part[2])
+                if number <= last or (not part[1] and number != last + 1):
+                    return None
+                last = number
+        return season, first, last, _extract_episode_title(tail)
+
+    xcodes = [m for m in EPISODE_X_TOKEN.finditer(name) if not _is_trailing_aspect_ratio(name, m)]
+    if len(xcodes) != 1:
+        return None
+    match = xcodes[0]
+    tail = name[match.end() :]
+    if re.match(r"-\d|\s*-\s*e\d", tail, re.I):
         return None
     season, first = int(match[1]), int(match[2])
     last = first
-    for part in re.finditer(r"(-?)e(\d{1,4})", match[3], re.I):
-        number = int(part[2])
-        if number <= last or (not part[1] and number != last + 1):
+    if match[3]:
+        number = int(match[3])
+        if number <= first:
             return None
         last = number
     return season, first, last, _extract_episode_title(tail)
