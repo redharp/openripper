@@ -120,10 +120,30 @@ def test_open_failure_never_probes_or_closes_an_invalid_descriptor(monkeypatch):
     probe.assert_not_called()
 
 
-def test_label_probe_timeout_is_conservative(monkeypatch):
-    _, probe, _, _ = fake_linux(monkeypatch, {"/dev/sr0": 4})
+def test_label_probe_timeout_preserves_loaded_disc_and_drops_ejected_disc(monkeypatch):
+    _, probe, _, _ = fake_linux(monkeypatch, {"/dev/sr0": [4, 4]})
+    probe.side_effect = subprocess.TimeoutExpired("blkid", 10)
+    assert discovery.optical_media_labels(existing_labels={"/dev/sr0": "KNOWN_DISC"}) == {
+        "/dev/sr0": "KNOWN_DISC"
+    }
+
+    _, probe, _, _ = fake_linux(monkeypatch, {"/dev/sr0": [4, 4]})
+    probe.side_effect = FileNotFoundError("blkid")
+    assert discovery.optical_media_labels() == {"/dev/sr0": "DISC_sr0"}
+
+    _, probe, _, _ = fake_linux(monkeypatch, {"/dev/sr0": [4, 2]})
     probe.side_effect = subprocess.TimeoutExpired("blkid", 10)
     assert discovery.optical_media_labels() == {}
+
+
+def test_skip_devices_avoids_probing_busy_drives(monkeypatch):
+    _, probe, _, _ = fake_linux(
+        monkeypatch, {"/dev/sr0": 4, "/dev/sr1": 4}, output='/dev/sr1: LABEL="IDLE_DISC"'
+    )
+    labels = discovery.optical_media_labels(skip_devices={"/dev/sr0"})
+    assert labels == {"/dev/sr1": "IDLE_DISC"}
+    assert probe.call_count == 1
+    assert probe.call_args.args[0] == ["blkid", "-p", "/dev/sr1"]
 
 
 def test_each_drive_has_independent_presence(monkeypatch):

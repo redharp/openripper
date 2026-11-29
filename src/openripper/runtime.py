@@ -21,6 +21,14 @@ class RipSlots:
     def clear_override(self, job_id: str) -> None:
         self._overrides.discard(job_id)
 
+    async def _release(self, job_id: str, acquired: bool) -> None:
+        async with self._condition:
+            self._overrides.discard(job_id)
+            self.active_overrides.discard(job_id)
+            if acquired:
+                self.active -= 1
+            self._condition.notify_all()
+
     @asynccontextmanager
     async def slot(self, job_id: str):
         acquired = False
@@ -36,12 +44,7 @@ class RipSlots:
                 acquired = True
             yield
         finally:
-            async with self._condition:
-                self._overrides.discard(job_id)
-                self.active_overrides.discard(job_id)
-                if acquired:
-                    self.active -= 1
-                self._condition.notify_all()
+            await asyncio.shield(self._release(job_id, acquired))
 
     async def set_limit(self, limit: int) -> None:
         async with self._condition:
@@ -80,6 +83,8 @@ class TransferMeter:
             "bytes_written": written,
             "bytes_expected": expected,
             "bytes_per_second": round(rate) if rate is not None else None,
-            "eta_seconds": round(remaining / rate) if rate and expected else None,
+            "eta_seconds": round(remaining / rate)
+            if rate and round(rate) > 0 and expected
+            else None,
             "seconds_since_write": round(now - self.last_change),
         }

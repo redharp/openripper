@@ -57,11 +57,11 @@ def track_profile(path: Path, *, audio: str, subtitles: str, languages: str) -> 
     lang = languages.replace(",", "|")
     selection = "+sel:all,-sel:mvcvideo"
     if audio == "preferred":
-        selection += f",-sel:audio,+sel:audio&({lang}|nolang)"
+        selection += f",-sel:audio,+sel:(audio*({lang}|nolang))"
     if subtitles == "none":
         selection += ",-sel:subtitle"
     elif subtitles == "preferred":
-        selection += f",-sel:subtitle,+sel:subtitle&({lang})"
+        selection += f",-sel:subtitle,+sel:(subtitle*({lang}))"
     profile = ET.Element("profile")
     ET.SubElement(profile, "name", lang="eng").text = "OpenRipper track selection"
     ET.SubElement(profile, "mkvSettings", setFirstSubtitleTrackAsDefault="false")

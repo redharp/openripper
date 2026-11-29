@@ -61,10 +61,13 @@ async def test_encode_only_publishes_successful_output(tmp_path, monkeypatch, re
         Process.stdout.feed_eof()
         return Process()
 
+    progress_values = []
+
     async def progress(value):
-        assert value == 0.5
+        progress_values.append(value)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
     async def verify(video):
         assert video.read_bytes() == b"encoded video"
         assert source.is_file()
@@ -82,6 +85,7 @@ async def test_encode_only_publishes_successful_output(tmp_path, monkeypatch, re
         with pytest.raises(MakeMKVError, match="Original retained"):
             await encode(source, settings, progress)
         assert not (tmp_path / "feature.encoded.mkv").exists()
+    assert progress_values == [0.5]
     assert source.read_bytes() == b"original video"
     assert not (tmp_path / "feature.encoding.mkv").exists()
     assert "--all-subtitles" in calls

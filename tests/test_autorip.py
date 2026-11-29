@@ -179,7 +179,7 @@ async def test_rip_checks_free_space_before_reading_video(tmp_path, monkeypatch)
     async def rip(*args):
         pytest.fail("The rip started even though it would not fit")
 
-    monkeypatch.setattr("openripper.service.optical_media_labels", lambda: {})
+    monkeypatch.setattr("openripper.service.optical_media_labels", lambda **_: {})
     monkeypatch.setattr(
         "openripper.service.shutil.disk_usage", lambda path: SimpleNamespace(free=100)
     )
@@ -238,7 +238,7 @@ async def test_rip_reports_preparation_real_writes_and_verification(
         verified.append(video.read_bytes())
 
     monkeypatch.setattr("openripper.service.asyncio.wait", sample_soon)
-    monkeypatch.setattr("openripper.service.optical_media_labels", lambda: {})
+    monkeypatch.setattr("openripper.service.optical_media_labels", lambda **_: {})
     monkeypatch.setattr(
         "openripper.service.shutil.which", lambda _: "ffmpeg" if ffmpeg_available else None
     )
@@ -268,7 +268,7 @@ async def test_rip_reports_preparation_real_writes_and_verification(
 
 
 @pytest.mark.asyncio
-async def test_invalid_video_is_retained_without_publication(tmp_path, monkeypatch):
+async def test_invalid_video_is_removed_without_publication(tmp_path, monkeypatch):
     service = make_service(tmp_path)
     service.settings.simulate = False
 
@@ -276,7 +276,7 @@ async def test_invalid_video_is_retained_without_publication(tmp_path, monkeypat
         assert output.read_bytes() == b"test video contents"
         raise ValueError("Output verification failed")
 
-    monkeypatch.setattr("openripper.service.optical_media_labels", lambda: {})
+    monkeypatch.setattr("openripper.service.optical_media_labels", lambda **_: {})
     monkeypatch.setattr("openripper.service.shutil.which", lambda _: "ffmpeg")
     monkeypatch.setattr("openripper.service.verify_video", verify)
     await service.poll_once()
@@ -425,7 +425,9 @@ async def test_polling_reads_os_media_without_udev(tmp_path, monkeypatch):
     service = make_service(tmp_path, verify_video=False)
     service.settings.simulate = False
     service.backend.label = ""
-    monkeypatch.setattr("openripper.service.optical_media_labels", lambda: {"/dev/sr0": "DVD"})
+    monkeypatch.setattr(
+        "openripper.service.optical_media_labels", lambda **_: {"/dev/sr0": "DVD"}
+    )
     await service.poll_once()
     await finish(service)
     assert service.database.overview()["totals"]["completed"] == 1
@@ -813,3 +815,73 @@ async def test_tv_publish_requires_episode_confirmation_without_mutating_job(tmp
         await service.publish_job("tv-review")
     assert source.read_bytes() == b"episode"
     assert service.database.job_detail("tv-review")["status"] == "needs_review"
+
+
+@pytest.mark.asyncio
+async def test_pre_rip_metadata_update_does_not_mutate_when_disc_is_missing(tmp_path):
+    service = make_service(tmp_path, review_before_rip=True)
+    await service.poll_once()
+    await finish(service)
+    job = service.database.overview()["active_jobs"][0]
+    original = service.database.job_detail(job["id"])
+    assert original is not None
+    assert original["status"] == "needs_review"
+
+    service.backend.label = ""
+    await service.poll_once()
+    with pytest.raises(ValueError, match="Insert the original disc"):
+        await service.update_metadata(
+            job["id"],
+            media_type="movie",
+            title="Changed Title",
+            year=2025,
+            season=None,
+            episode_start=None,
+            edition="",
+            selected_title_ids=[original["titles"][0]["id"]],
+        )
+    after = service.database.job_detail(job["id"])
+    assert after is not None
+    assert after["title"] == original["title"]
+    assert after["metadata_confidence"] == original["metadata_confidence"]
+
+
+@pytest.mark.asyncio
+async def test_retry_preserves_manual_media_type_and_dismisses_stale_awaiting_start(
+    tmp_path, monkeypatch
+):
+    service = make_service(tmp_path, auto_rip=False)
+    service.backend.label = "UNLABELED_DISC"
+    original_scan = service.backend.scan_disc
+
+    async def fail_scan(device):
+        raise MakeMKVError("Activation required")
+
+    monkeypatch.setattr(service.backend, "scan_disc", fail_scan)
+    await service.poll_once()
+    first_id = service.overview()["active_jobs"][0]["id"]
+    await service.start_pending(first_id, "tv")
+    await finish(service)
+    assert service.database.job_detail(first_id)["status"] == "failed"
+
+    # Simulate a stale awaiting_start job created on the same drive before retrying.
+    service.database.create_job(
+        {
+            "id": "stale-pending",
+            "drive_id": "drive-test",
+            "disc_name": "UNLABELED_DISC",
+            "fingerprint": "drive-test:UNLABELED_DISC",
+            "title": "Unlabeled Disc",
+            "media_type": "movie",
+            "status": "awaiting_start",
+        }
+    )
+
+    monkeypatch.setattr(service.backend, "scan_disc", original_scan)
+    await service.retry_job(first_id)
+    await finish(service)
+
+    assert service.database.job_detail("stale-pending")["status"] == "dismissed"
+    retried = service.database.job_detail(first_id)
+    assert retried["media_type"] == "tv"
+    assert retried["status"] == "needs_review"

@@ -4,7 +4,7 @@ import asyncio
 import os
 import re
 import subprocess
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection, Mapping
 from contextlib import suppress
 from pathlib import Path
 
@@ -69,15 +69,27 @@ def linux_disc_loaded(device: str) -> bool:
             os.close(descriptor)
 
 
-def optical_media_labels() -> dict[str, str]:
+def optical_media_labels(
+    skip_devices: Collection[str] = (),
+    existing_labels: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Return loaded optical media labels keyed by device (/dev/sr* or a drive letter)."""
     if os.name == "nt":
-        return windows_media_labels()
+        labels = windows_media_labels()
+        if skip_devices:
+            skip = {device.upper() for device in skip_devices}
+            labels = {dev: label for dev, label in labels.items() if dev.upper() not in skip}
+        return labels
 
+    skipped = set(skip_devices)
     labels: dict[str, str] = {}
     for device in Path("/dev").glob("sr*"):
         name = str(device)
-        if not re.fullmatch(r"sr\d+", device.name) or not linux_disc_loaded(name):
+        if (
+            name in skipped
+            or not re.fullmatch(r"sr\d+", device.name)
+            or not linux_disc_loaded(name)
+        ):
             continue
         try:
             result = subprocess.run(
@@ -90,6 +102,8 @@ def optical_media_labels() -> dict[str, str]:
                 timeout=10,
             )
         except (OSError, subprocess.TimeoutExpired):
+            if linux_disc_loaded(name):
+                labels[name] = (existing_labels or {}).get(name) or f"DISC_{device.name}"
             continue
         label = parse_blkid_label(result.stdout) if result.returncode == 0 else ""
         # A user may eject the disc during the label probe. Unlabelled loaded

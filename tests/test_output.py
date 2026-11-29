@@ -24,11 +24,13 @@ def test_naming_formats_episodes_and_sanitizes_source():
 
 def test_track_selection_profile_does_not_depend_on_global_preferences(tmp_path):
     path = track_profile(
-        tmp_path / "profile.xml", audio="all", subtitles="preferred", languages="eng,jpn"
+        tmp_path / "profile.xml", audio="preferred", subtitles="preferred", languages="eng,jpn"
     )
     output = ET.parse(path).find("trackSettings/output")
     assert output is not None
     selection = output.attrib["defaultSelection"]
     assert "+sel:all" in selection
-    assert "+sel:subtitle&(eng|jpn)" in selection
+    assert "+sel:(audio*(eng|jpn|nolang))" in selection
+    assert "+sel:(subtitle*(eng|jpn))" in selection
+    assert "&" not in selection
     assert "$app_DefaultSelectionString" not in selection

@@ -96,9 +96,7 @@ async def encode(source: Path, settings, progress, *, verify=None) -> Path:
             **process_group_options(),
         )
     except OSError as exc:
-        raise MakeMKVError(
-            "HandBrakeCLI could not start. The original MKV is safe in staging."
-        ) from exc
+        raise MakeMKVError("HandBrakeCLI could not start. Original retained.") from exc
     tail: deque[str] = deque(maxlen=12)
     try:
         assert process.stdout
@@ -115,9 +113,7 @@ async def encode(source: Path, settings, progress, *, verify=None) -> Path:
             buffer = buffer[-8192:]
         await process.wait()
         if process.returncode or not temporary.is_file() or not temporary.stat().st_size:
-            raise MakeMKVError(
-                "HandBrake encoding failed. Original retained in staging.\n" + "\n".join(tail)
-            )
+            raise MakeMKVError("HandBrake encoding failed. Original retained.\n" + "\n".join(tail))
         if verify is not None:
             await verify(temporary)
         temporary.rename(destination)
