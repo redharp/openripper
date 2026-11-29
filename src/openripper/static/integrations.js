@@ -112,7 +112,7 @@ async function searchNamingLibrary() {
       items
         .map(
           (m) =>
-            `<option value="${m.id}">${escapeHtml(m.title)}${m.year ? ` (${m.year})` : ""}</option>`,
+            `<option value="${escapeHtml(m.id)}">${escapeHtml(m.title)}${m.year ? ` (${escapeHtml(m.year)})` : ""}</option>`,
         )
         .join("");
     if (!items.length)
@@ -136,7 +136,7 @@ async function loadNamingFiles() {
   const tv = $("#naming-provider").value === "sonarr";
   try {
     const episodes = tv
-      ? await api(`/api/integrations/sonarr/episodes/${id}`)
+      ? await api(`/api/integrations/sonarr/episodes/${encodeURIComponent(id)}`)
       : [];
     if (request !== namingRequest) return;
     episodes.sort(
@@ -147,7 +147,7 @@ async function loadNamingFiles() {
       .filter((t) => t.ripped_path)
       .map(
         (t, i) =>
-          `<div class="naming-file"><label class="check-field"><input type="${tv ? "checkbox" : "radio"}" name="naming-file" value="${t.id}" ${!tv && i === 0 ? "checked" : ""}>${escapeHtml(t.name || `Title ${t.title_index}`)} · ${escapeHtml(formatDuration(t.duration_seconds))}</label>${tv ? `<label class="field"><span>Episode(s) in this file</span><select multiple size="4" data-episodes="${t.id}">${episodes.map((ep) => `<option value="${ep.id}">S${String(ep.seasonNumber).padStart(2, "0")}E${String(ep.episodeNumber).padStart(2, "0")} · ${escapeHtml(ep.title || "")}</option>`).join("")}</select></label>` : ""}</div>`,
+          `<div class="naming-file"><label class="check-field"><input type="${tv ? "checkbox" : "radio"}" name="naming-file" value="${escapeHtml(t.id)}" ${!tv && i === 0 ? "checked" : ""}>${escapeHtml(t.name || `Title ${t.title_index}`)} · ${escapeHtml(formatDuration(t.duration_seconds))}</label>${tv ? `<label class="field"><span>Episode(s) in this file</span><select multiple size="4" data-episodes="${escapeHtml(t.id)}">${episodes.map((ep) => `<option value="${escapeHtml(ep.id)}">S${escapeHtml(String(ep.seasonNumber).padStart(2, "0"))}E${escapeHtml(String(ep.episodeNumber).padStart(2, "0"))} · ${escapeHtml(ep.title || "")}</option>`).join("")}</select></label>` : ""}</div>`,
       )
       .join("");
     $("#naming-submit").disabled = false;

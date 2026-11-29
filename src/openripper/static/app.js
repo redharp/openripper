@@ -1,3 +1,5 @@
+const RENDER_THROTTLE_MS = 200;
+
 const appState = {
   overview: { drives: [], active_jobs: [], history: [], totals: {} },
   socket: null,
@@ -9,8 +11,21 @@ const appState = {
   feedbackTimer: null,
 
   lastSnapshotAt: 0,
+  pendingSnapshot: null,
+  renderFrame: null,
+  renderTimer: null,
+  lastRenderAt: 0,
+  lastStructuralKey: "",
 
   writeObservations: new Map(),
+  missingArtwork: new Set(),
+  renderedSignatures: {
+    drives: "",
+    attention: "",
+    completed: "",
+    history: "",
+  },
+  queueLayoutKey: "",
 
   activityTimer: null,
   activityInFlight: false,
@@ -19,8 +34,16 @@ const appState = {
   activityJobs: new Map(),
   detailJobId: null,
   detailRequest: 0,
+  presetRequest: 0,
   destroyed: false,
   preferences: null,
+  settingsBaseline: {
+    library_root: "",
+    movie_root: "",
+    tv_root: "",
+    movie_root_default: false,
+    tv_root_default: false,
+  },
   view: "queue",
   knownStatuses: new Map(),
   pendingTypes: new Map(),
@@ -154,6 +177,9 @@ function finalFolder(job) {
   return `${job.stage_path.replace(suffix, "")}${separator}${disc.slice(0, 100)} - ${job.id}`;
 }
 function ripLocation(job) {
+  return `<dl class="rip-location">${ripLocationInner(job)}</dl>`;
+}
+function ripLocationInner(job) {
   const title = job.telemetry?.title_name;
   const phase = job.telemetry?.phase;
   const label = phase === "encoding" ? "Encoding" : transferPhase(phase) ? "Title" : "Copying";
@@ -164,7 +190,7 @@ function ripLocation(job) {
   const destination = folder
     ? `<div><dt>Final folder</dt><dd class="path">${escapeHtml(folder)}</dd></div>`
     : `<div><dt>Final folder</dt><dd>Determined after title selection</dd></div>`;
-  return `<dl class="rip-location">${copying}${destination}</dl>`;
+  return `${copying}${destination}`;
 }
 function driveLabel(job) {
   return driveFor(job)?.device || "Disconnected drive";
@@ -208,7 +234,7 @@ function problemCopy(text) {
   if (/Interrupted by service restart/i.test(text))
     return [
       "Interrupted by a restart",
-      "Reinsert the same disc and retry. Partial files remain in staging.",
+      "Reinsert the same disc and retry from the beginning.",
     ];
   return [
     String(text || "The rip did not finish").split("\n")[0],
@@ -230,15 +256,16 @@ function transferPhase(phase) {
 
 function jobFeedback(job) {
   const t = job.telemetry || {};
-  const phase = job.status === "ripping" ? transferPhase(t.phase) : null;
-  const slow = !phase && t.seconds_since_write >= 60;
+  const isRip = job.status === "ripping";
+  const phase = isRip ? transferPhase(t.phase) : null;
+  const slow = isRip && !phase && t.seconds_since_write >= 60;
   let eta = t.eta_seconds;
   if (
     !phase &&
     eta == null &&
     t.bytes_per_second == null &&
     !slow &&
-    job.status === "ripping" &&
+    isRip &&
     job.progress > 0.01 &&
     job.started_at
   ) {
@@ -254,7 +281,7 @@ function jobFeedback(job) {
         ? "Not available yet"
         : t.bytes_per_second === 0 ? "0 B/s" : `${formatBytes(t.bytes_per_second)}/s`,
     eta:
-      phase ? null : slow ? "Waiting for data" : eta != null && job.status === "ripping"
+      phase ? null : slow ? "Waiting for data" : eta != null && isRip
         ? `~${formatDuration(Math.max(60, eta))}`
         : "Calculating…",
     bytes:
@@ -390,33 +417,31 @@ function transferMarkup(job) {
 }
 
 function updateTransferFeedback() {
+  if (!appState.lastSnapshotAt) return;
   const age = (Date.now() - appState.lastSnapshotAt) / 1000;
+  const rows = $$(".job-row[data-job]");
+  const visible = document.visibilityState === "visible";
 
-  for (const row of $$(".job-row[data-job]")) {
+  for (const row of rows) {
     const job = appState.overview.active_jobs.find(
       (item) => item.id === row.dataset.job,
     );
-
     const label = $("[data-transfer-label]", row);
-
     if (!job || !label) continue;
 
     const activity = transferActivity(job, age);
-
     row.dataset.activity = activity.kind;
-
     label.textContent = activity.label;
-
     $("[data-transfer-detail]", row).textContent = activity.detail;
 
-    const bounds = row.getBoundingClientRect();
-
-    row.dataset.animating = String(
-      activity.kind === "writing" &&
-        document.visibilityState === "visible" &&
-        bounds.bottom > 0 &&
-        bounds.top < innerHeight,
-    );
+    if (activity.kind === "writing" && visible) {
+      const bounds = row.getBoundingClientRect();
+      row.dataset.animating = String(
+        bounds.bottom > 0 && bounds.top < innerHeight,
+      );
+    } else {
+      row.dataset.animating = "false";
+    }
 
     if (activity.kind === "stale") {
       for (const metric of $$("[data-live-estimate]", row))
@@ -424,12 +449,14 @@ function updateTransferFeedback() {
     }
   }
 
-  if (age >= 15 && appState.lastSnapshotAt) {
+  const wsOpen = appState.socket?.readyState === WebSocket.OPEN;
+  const hasTransferring = appState.overview.active_jobs.some((j) =>
+    ["scanning", "ripping", "publishing"].includes(j.status),
+  );
+  if (age >= 15 && (!wsOpen || hasTransferring)) {
     setConnection(
       "offline",
-
       "Updates delayed",
-
       `No fresh status for ${Math.floor(age)} seconds`,
     );
   }
@@ -495,16 +522,50 @@ function renderMetrics(data) {
     : "Detailed queue states need a service restart";
 }
 function renderDrives(data) {
+  const driveEntries = data.drives.map((drive) => {
+    const job =
+      data.active_jobs.find(
+        (j) => j.drive_id === drive.id && j.status !== "needs_review",
+      ) ||
+      data.active_jobs.find(
+        (j) => j.drive_id === drive.id && j.disc_name === drive.disc_name,
+      );
+    return { drive, job };
+  });
+  const signature = JSON.stringify([
+    Boolean(data.runtime?.slot_override_supported),
+    driveEntries.map(({ drive, job }) => [
+      drive.id,
+      drive.device,
+      drive.disc_index,
+      drive.disc_name || "",
+      drive.name,
+      drive.online !== false,
+      drive.uhd_status || "",
+      drive.firmware_message || "",
+      job?.id || "",
+      job?.status || "",
+      job ? needsEpisodeMatching(job) : false,
+    ]),
+  ]);
+  if (signature === appState.renderedSignatures.drives) return;
+  appState.renderedSignatures.drives = signature;
+
+  const expandedDrives = [
+    ...document.querySelectorAll("#drive-grid details[open]"),
+  ].map((el) => el.closest(".drive-row")?.dataset.drive);
+
   $("#drive-count").textContent = data.drives.length;
   $("#drive-summary").textContent = data.drives.length
     ? `${data.drives.filter((d) => !d.disc_name).length} empty · ${data.drives.filter((d) => d.disc_name).length} with a disc`
     : "No drives detected";
-  $("#drive-grid").innerHTML = data.drives.length
-    ? data.drives
-        .map((drive) => {
-          const job = data.active_jobs.find(j => j.drive_id === drive.id && j.status !== "needs_review")
-            || data.active_jobs.find(j => j.drive_id === drive.id && j.disc_name === drive.disc_name);
-          const active =
+  $("#drive-grid").innerHTML = driveEntries.length
+    ? driveEntries
+        .map(({ drive, job }) => {
+          const driveBusy =
+            job &&
+            ["queued", "scanning", "ripping", "publishing"].includes(job.status);
+          const hasJob =
             job &&
             [
               "awaiting_start",
@@ -515,10 +576,18 @@ function renderDrives(data) {
               "needs_review",
             ].includes(job.status);
 
-          return `<article class="drive-row" data-drive="${escapeHtml(drive.id)}"><div class="drive-heading"><strong>Drive ${escapeHtml(drive.device || drive.disc_index)}</strong><span class="state-pill ${escapeHtml(job?.status || "")}">${escapeHtml(job ? jobStatus(job) : drive.disc_name ? "Disc loaded" : "Empty")}</span></div><span class="drive-name">${escapeHtml(shortDrive(drive))}</span>${driveUpgrade(drive)}<details><summary>Drive details</summary><p>${escapeHtml(drive.name)}</p><p>${escapeHtml(drive.firmware_message || COMPATIBILITY_LABELS[drive.uhd_status] || "Compatibility not checked")}</p></details><div class="drive-actions">${job?.status === "queued" ? startNowButton(job) : ""}${!active ? `${drive.disc_name ? `<button class="text-button" data-action="rip" data-drive="${escapeHtml(drive.id)}">Rip now</button>` : ""}<button class="text-button" data-action="eject" data-drive="${escapeHtml(drive.id)}">Open tray</button>` : ""}</div></article>`;
+          return `<article class="drive-row" data-drive="${escapeHtml(drive.id)}"><div class="drive-heading"><strong>Drive ${escapeHtml(drive.device || drive.disc_index)}</strong><span class="state-pill ${escapeHtml(job?.status || "")}">${escapeHtml(job ? jobStatus(job) : drive.disc_name ? "Disc loaded" : "Empty")}</span></div><span class="drive-name">${escapeHtml(shortDrive(drive))}</span>${driveUpgrade(drive)}<details><summary>Drive details</summary><p>${escapeHtml(drive.name)}</p><p>${escapeHtml(drive.firmware_message || COMPATIBILITY_LABELS[drive.uhd_status] || "Compatibility not checked")}</p></details><div class="drive-actions">${job?.status === "queued" ? startNowButton(job) : ""}${!hasJob && drive.disc_name ? `<button class="text-button" data-action="rip" data-drive="${escapeHtml(drive.id)}">Rip now</button>` : ""}${!driveBusy ? `<button class="text-button" data-action="eject" data-drive="${escapeHtml(drive.id)}">Open tray</button>` : ""}</div></article>`;
         })
         .join("")
     : `<p class="muted">Connect an optical drive, then refresh. MakeMKV must be able to see it.</p>`;
+
+  expandedDrives.forEach((id) => {
+    if (id) {
+      document
+        .querySelector(`#drive-grid [data-drive="${CSS.escape(id)}"] details`)
+        ?.setAttribute("open", "");
+    }
+  });
 }
 function pendingDiscMarkup(job) {
   const choice = appState.pendingTypes.get(job.id) || "auto";
@@ -526,7 +595,7 @@ function pendingDiscMarkup(job) {
   const p = appState.preferences || {};
   const override = p.drive_paths?.[job.drive_id];
   const root = override ? override.replace(/[\\/]+$/, "") + (override.includes("\\") ? "\\" : "/") + (type === "tv" ? "TV" : "Movies") : type === "tv" ? p.tv_root : p.movie_root;
-  return `<article class="pending-row"><div><h3>${escapeHtml(titleFor(job))}</h3><p>Drive ${escapeHtml(driveLabel(job))} · Waiting for you to start</p><p class="path" data-pending-path="${escapeHtml(job.id)}">${escapeHtml(root || "Set a destination in Configuration")}</p></div><div class="job-actions"><label class="field"><span>Save as</span><select data-pending-type="${escapeHtml(job.id)}" aria-label="Media type for ${escapeHtml(titleFor(job))}"><option value="auto" ${choice === "auto" ? "selected" : ""}>${job.media_type === "tv" ? "Auto · TV show" : "Auto · Detect from disc"}</option><option value="movie" ${choice === "movie" ? "selected" : ""}>Movie</option><option value="tv" ${choice === "tv" ? "selected" : ""}>TV show</option></select></label><button class="button button-primary" data-action="start-pending" data-job="${escapeHtml(job.id)}">Start</button><button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Remove</button></div></article>`;
+  return `<article class="pending-row"><div><h3>${escapeHtml(titleFor(job))}</h3><p>Drive ${escapeHtml(driveLabel(job))} · Waiting for you to start</p><p class="path" data-pending-path="${escapeHtml(job.id)}">${escapeHtml(root || "Set a destination in Settings")}</p></div><div class="job-actions"><label class="field"><span>Save as</span><select data-pending-type="${escapeHtml(job.id)}" aria-label="Media type for ${escapeHtml(titleFor(job))}"><option value="auto" ${choice === "auto" ? "selected" : ""}>${job.media_type === "tv" ? "Auto · TV show" : "Auto · Detect from disc"}</option><option value="movie" ${choice === "movie" ? "selected" : ""}>Movie</option><option value="tv" ${choice === "tv" ? "selected" : ""}>TV show</option></select></label><button class="button button-primary" data-action="start-pending" data-job="${escapeHtml(job.id)}">Start</button><button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Remove</button></div></article>`;
 }
 
 document.addEventListener("change", (event) => {
@@ -541,8 +610,113 @@ document.addEventListener("change", (event) => {
   }
 });
 
+$("#completed-list").addEventListener(
+  "error",
+  (event) => {
+    const img = event.target;
+    if (img instanceof HTMLImageElement && img.dataset.artworkJob) {
+      appState.missingArtwork.add(img.dataset.artworkJob);
+      img.hidden = true;
+    }
+  },
+  true,
+);
+
+function syncClearFailedButtons(data) {
+  const disabled =
+    !data.runtime?.queue_controls_supported || !data.totals?.failed;
+  $$("[data-action='clear-failed']").forEach(
+    (button) => (button.disabled = disabled),
+  );
+}
+
+function jobNoteCopy(job, progress, encoding, data) {
+  if (!data.runtime && job.status === "scanning") {
+    return "Waiting for capacity or reading the disc. This service version cannot distinguish the two.";
+  }
+  if (encoding) {
+    return `Encoding title ${job.telemetry.title_number} of ${job.telemetry.title_count} · ${Math.round((job.telemetry.encode_progress || 0) * 100)}%`;
+  }
+  return statusCopy(job, progress);
+}
+
+function patchJobRow(row, job, data) {
+  const progress = Math.max(0, Math.min(100, (job.progress || 0) * 100));
+  const f = jobFeedback(job);
+  const isRip = job.status === "ripping";
+  const encoding = job.telemetry?.phase === "encoding";
+  const badgeStatus = encoding ? "encoding" : job.status;
+  const pill = $(".status-pill", row);
+  if (pill) {
+    pill.className = `status-pill ${badgeStatus}`;
+    pill.textContent = humanStatus(badgeStatus);
+  }
+  const titleEl = $("[data-job-title]", row);
+  if (titleEl) titleEl.textContent = titleFor(job);
+  const subtitleEl = $("[data-job-subtitle]", row);
+  if (subtitleEl) {
+    subtitleEl.textContent = `Drive ${driveLabel(job)}${job.telemetry?.title_count ? ` · Title ${job.telemetry.title_number} of ${job.telemetry.title_count}` : ""}`;
+  }
+  const percentEl = $("[data-job-percent]", row);
+  if (percentEl) {
+    const percentText = progress.toFixed(1);
+    if (percentEl.firstChild?.nodeType === Node.TEXT_NODE) {
+      percentEl.firstChild.nodeValue = percentText;
+    } else {
+      percentEl.innerHTML = `${percentText}<small>%</small>`;
+    }
+  }
+  const track = $(".progress-track", row);
+  if (track) {
+    const indeterminate = job.status === "scanning" || Boolean(f.phase);
+    track.classList.toggle("indeterminate", indeterminate);
+    track.style.setProperty("--progress", String(progress / 100));
+    track.setAttribute("aria-label", titleFor(job));
+    if (isRip && !f.phase) {
+      track.setAttribute("aria-valuenow", progress.toFixed(1));
+      track.setAttribute("aria-valuemin", "0");
+      track.setAttribute("aria-valuemax", "100");
+      track.removeAttribute("aria-valuetext");
+    } else {
+      track.setAttribute("aria-valuetext", f.phase?.label || "Reading disc");
+      track.removeAttribute("aria-valuenow");
+      track.removeAttribute("aria-valuemin");
+      track.removeAttribute("aria-valuemax");
+    }
+  }
+  const loc = $(".rip-location", row);
+  if (loc) {
+    const nextLoc = ripLocationInner(job);
+    if (row._lastLocationHtml !== nextLoc) {
+      loc.innerHTML = nextLoc;
+      row._lastLocationHtml = nextLoc;
+    }
+  }
+  if (isRip) {
+    const bytesEl = $("[data-job-bytes]", row);
+    if (bytesEl) bytesEl.textContent = f.bytes;
+    const bytesLabel = $("[data-job-bytes-label]", row);
+    if (bytesLabel) {
+      bytesLabel.textContent =
+        job.telemetry?.bytes_written != null ? "Copied" : "Time ripping";
+    }
+    const speedEl = $("[data-job-speed]", row);
+    if (speedEl) speedEl.textContent = f.speed;
+    const etaEl = $("[data-job-eta]", row);
+    if (etaEl) etaEl.textContent = f.eta;
+  } else {
+    const noteEl = $("[data-job-note]", row);
+    if (noteEl) noteEl.textContent = jobNoteCopy(job, progress, encoding, data);
+  }
+  const warnEl = $("[data-read-warning]", row);
+  if (warnEl) {
+    warnEl.textContent = f.warning;
+    warnEl.hidden = !f.warning;
+  }
+}
+
 function renderQueue(data) {
-  $$("[data-action='clear-failed']").forEach(button => button.disabled = !data.runtime?.queue_controls_supported || !data.totals.failed);
+  syncClearFailedButtons(data);
   $("#service-notice").hidden = Boolean(data.runtime?.queue_controls_supported);
   const sorted = [...data.active_jobs].sort(
     (a, b) => utcDate(a.created_at) - utcDate(b.created_at),
@@ -550,51 +724,138 @@ function renderQueue(data) {
   const waiting = sorted.filter((j) => j.status === "queued");
   const pending = sorted.filter((j) => j.status === "awaiting_start");
   const matching = sorted.filter(needsEpisodeMatching);
-  const working = sorted.filter((j) => !["queued", "awaiting_start"].includes(j.status) && !needsEpisodeMatching(j));
+  const working = sorted.filter(
+    (j) =>
+      !["queued", "awaiting_start"].includes(j.status) &&
+      !needsEpisodeMatching(j),
+  );
   const detail = (job) =>
     `<button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}" aria-label="Details for ${escapeHtml(titleFor(job))}">Details</button>`;
-  $("#queue").innerHTML = !sorted.length
-    ? `<div class="empty-state"><strong>Ready for the next disc</strong><p>${appState.preferences?.auto_rip === false ? "Automatic ripping is off. Loaded discs appear here with a Start button." : "Insert a DVD or Blu-ray. Its scan and rip will appear here automatically."}</p></div>`
-    : `${matching.length ? `<div class="group-heading matching-heading"><strong>Needs episode matching</strong><span>${matching.length} ${matching.length === 1 ? "rip" : "rips"} held outside the TV folder</span></div><div class="waiting-list">${matching.map(job => `<article class="pending-row matching-row"><div><h3>${escapeHtml(titleFor(job))}</h3><p>Ripping finished. Match each file before it enters your TV library.</p>${job.error ? `<p class="form-error">${escapeHtml(problemCopy(job.error)[0])}</p>` : ""}</div><div class="job-actions">${detail(job)}<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">Match episodes</button></div></article>`).join("")}</div>` : ""}${pending.length ? `<div class="group-heading"><strong>Ready to start</strong><span>Media type is detected automatically</span></div><div class="waiting-list">${pending.map(pendingDiscMarkup).join("")}</div>` : ""}${
-        working.length
-          ? `<div class="group-heading"><strong>In progress</strong><span>${working.length} jobs</span></div><div class="running-list">${working
-              .map((job) => {
-                const progress = Math.max(
-                  0,
-                  Math.min(100, (job.progress || 0) * 100),
-                );
-                const f = jobFeedback(job);
-                const isRip = job.status === "ripping";
-                const encoding = job.telemetry?.phase === "encoding";
-                const estimates = f.phase ? "" : `<div><strong data-live-estimate>${escapeHtml(f.speed)}</strong>Write speed</div><div><strong data-live-estimate>${escapeHtml(f.eta)}</strong>Estimated remaining</div>`;
+  const prefs = appState.preferences || {};
+  const phaseCategory = (job) =>
+    job.telemetry?.phase === "encoding"
+      ? "encoding"
+      : job.status === "ripping" && transferPhase(job.telemetry?.phase)
+        ? "phase"
+        : "normal";
+  const layoutKey = !sorted.length
+    ? `empty:${prefs.auto_rip === false}`
+    : JSON.stringify({
+        slotOverride: Boolean(data.runtime?.slot_override_supported),
+        hasRuntime: Boolean(data.runtime),
+        matching: matching.map((j) => [j.id, titleFor(j), j.error || ""]),
+        pending: pending.map((j) => [
+          j.id,
+          titleFor(j),
+          j.media_type || "",
+          driveLabel(j),
+          prefs.movie_root || "",
+          prefs.tv_root || "",
+          prefs.drive_paths?.[j.drive_id] || "",
+        ]),
+        working: working.map((j) => [
+          j.id,
+          j.status,
+          phaseCategory(j),
+          driveLabel(j),
+        ]),
+        waiting: waiting.map((j) => [j.id, titleFor(j), driveLabel(j)]),
+      });
 
-                return `<article class="job-row" data-job="${escapeHtml(job.id)}"><div class="job-top"><div class="job-title">${badge(encoding ? "encoding" : job.status)}<h3>${escapeHtml(titleFor(job))}</h3><p>Drive ${escapeHtml(driveLabel(job))}${job.telemetry?.title_count ? ` · Title ${job.telemetry.title_number} of ${job.telemetry.title_count}` : ""}</p></div>${isRip && !f.phase ? `<div class="job-percent">${progress.toFixed(1)}<small>%</small></div>` : ""}</div>${isRip || job.status === "scanning" ? `<div class="progress-track ${job.status === "scanning" || f.phase ? "indeterminate" : ""}" role="progressbar" aria-label="${escapeHtml(titleFor(job))}" ${isRip && !f.phase ? `aria-valuenow="${progress.toFixed(1)}" aria-valuemin="0" aria-valuemax="100"` : `aria-valuetext="${f.phase?.label || "Reading disc"}"`} style="--progress:${progress / 100}"><span></span></div>` : ""}${transferMarkup(job)}${ripLocation(job)}<div class="job-bottom">${isRip ? `<div class="job-measures"><div><strong>${escapeHtml(f.bytes)}</strong>${job.telemetry?.bytes_written != null ? "Copied" : "Time ripping"}</div>${estimates}</div>` : `<p class="job-note">${escapeHtml(!data.runtime && job.status === "scanning" ? "Waiting for capacity or reading the disc. This service version cannot distinguish the two." : encoding ? `Encoding title ${job.telemetry.title_number} of ${job.telemetry.title_count} · ${Math.round((job.telemetry.encode_progress || 0) * 100)}%` : statusCopy(job, progress))}</p>`}<div class="job-actions">${detail(job)}${job.status === "needs_review" ? `<button class="mini-button" data-action="review" data-job="${escapeHtml(job.id)}">${reviewAction(job)}</button>` : `<button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel</button>`}</div></div>${readWarningMarkup(f)}</article>`;
-              })
-              .join("")}</div>`
-          : ""
-      }${waiting.length ? `<div class="group-heading"><strong>Waiting</strong><span>Starts as slots open</span></div><div class="waiting-list">${waiting.map((job, index) => `<article class="waiting-row"><span class="queue-position">${index + 1}</span><div><h3>${escapeHtml(titleFor(job))}</h3><p>Drive ${escapeHtml(driveLabel(job))} · Waiting for a free slot</p></div><div class="job-actions">${startNowButton(job)}${detail(job)}<button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Remove</button></div></article>`).join("")}</div>` : ""}`;
+  let patchedInPlace = false;
+  if (layoutKey === appState.queueLayoutKey) {
+    patchedInPlace = true;
+    for (const job of working) {
+      const row = $(`#queue .job-row[data-job="${CSS.escape(job.id)}"]`);
+      if (!row) {
+        patchedInPlace = false;
+        break;
+      }
+      patchJobRow(row, job, data);
+    }
+  }
+
+  if (!patchedInPlace) {
+    appState.queueLayoutKey = layoutKey;
+    $("#queue").innerHTML = !sorted.length
+      ? `<div class="empty-state"><strong>Ready for the next disc</strong><p>${prefs.auto_rip === false ? "Automatic ripping is off. Loaded discs appear here with a Start button." : "Insert a DVD or Blu-ray. Its scan and rip will appear here automatically."}</p></div>`
+      : `${matching.length ? `<div class="group-heading matching-heading"><strong>Needs episode matching</strong><span>${matching.length} ${matching.length === 1 ? "rip" : "rips"} held outside the TV folder</span></div><div class="waiting-list">${matching.map((job) => `<article class="pending-row matching-row"><div><h3>${escapeHtml(titleFor(job))}</h3><p>Ripping finished. Match each file before it enters your TV library.</p>${job.error ? `<p class="form-error">${escapeHtml(problemCopy(job.error)[0])}</p>` : ""}</div><div class="job-actions">${detail(job)}<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">Match episodes</button></div></article>`).join("")}</div>` : ""}${pending.length ? `<div class="group-heading"><strong>Ready to start</strong><span>Media type is detected automatically</span></div><div class="waiting-list">${pending.map(pendingDiscMarkup).join("")}</div>` : ""}${
+          working.length
+            ? `<div class="group-heading"><strong>In progress</strong><span>${working.length} jobs</span></div><div class="running-list">${working
+                .map((job) => {
+                  const progress = Math.max(
+                    0,
+                    Math.min(100, (job.progress || 0) * 100),
+                  );
+                  const f = jobFeedback(job);
+                  const isRip = job.status === "ripping";
+                  const encoding = job.telemetry?.phase === "encoding";
+                  const estimates = f.phase
+                    ? ""
+                    : `<div><strong data-live-estimate data-job-speed>${escapeHtml(f.speed)}</strong>Write speed</div><div><strong data-live-estimate data-job-eta>${escapeHtml(f.eta)}</strong>Estimated remaining</div>`;
+
+                  return `<article class="job-row" data-job="${escapeHtml(job.id)}"><div class="job-top"><div class="job-title">${badge(encoding ? "encoding" : job.status)}<h3 data-job-title>${escapeHtml(titleFor(job))}</h3><p data-job-subtitle>Drive ${escapeHtml(driveLabel(job))}${job.telemetry?.title_count ? ` · Title ${job.telemetry.title_number} of ${job.telemetry.title_count}` : ""}</p></div>${isRip && !f.phase ? `<div class="job-percent" data-job-percent>${progress.toFixed(1)}<small>%</small></div>` : ""}</div>${isRip || job.status === "scanning" ? `<div class="progress-track ${job.status === "scanning" || f.phase ? "indeterminate" : ""}" role="progressbar" aria-label="${escapeHtml(titleFor(job))}" ${isRip && !f.phase ? `aria-valuenow="${progress.toFixed(1)}" aria-valuemin="0" aria-valuemax="100"` : `aria-valuetext="${escapeHtml(f.phase?.label || "Reading disc")}"`} style="--progress:${progress / 100}"><span></span></div>` : ""}${transferMarkup(job)}${ripLocation(job)}<div class="job-bottom">${isRip ? `<div class="job-measures"><div><strong data-job-bytes>${escapeHtml(f.bytes)}</strong><span data-job-bytes-label>${job.telemetry?.bytes_written != null ? "Copied" : "Time ripping"}</span></div>${estimates}</div>` : `<p class="job-note" data-job-note>${escapeHtml(jobNoteCopy(job, progress, encoding, data))}</p>`}<div class="job-actions">${detail(job)}${job.status === "needs_review" ? `<button class="mini-button" data-action="review" data-job="${escapeHtml(job.id)}">${reviewAction(job)}</button>` : `<button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel</button>`}</div></div><p class="job-note warning" data-read-warning${f.warning ? "" : " hidden"}>${escapeHtml(f.warning)}</p></article>`;
+                })
+                .join("")}</div>`
+            : ""
+        }${waiting.length ? `<div class="group-heading"><strong>Waiting</strong><span>Starts as slots open</span></div><div class="waiting-list">${waiting.map((job, index) => `<article class="waiting-row"><span class="queue-position">${index + 1}</span><div><h3>${escapeHtml(titleFor(job))}</h3><p>Drive ${escapeHtml(driveLabel(job))} · Waiting for a free slot</p></div><div class="job-actions">${startNowButton(job)}${detail(job)}<button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Remove</button></div></article>`).join("")}</div>` : ""}`;
+    for (const job of working) {
+      const row = $(`#queue .job-row[data-job="${CSS.escape(job.id)}"]`);
+      if (row) row._lastLocationHtml = ripLocationInner(job);
+    }
+  }
 
   const failures = data.history
     .filter((j) => j.status === "failed")
     .slice(0, 2);
   $("#attention-section").hidden = !failures.length;
-  $("#attention-list").innerHTML = failures
-    .map(
-      (job) =>
-        `<article class="result-row"><div>${badge("failed")}<h3>${escapeHtml(titleFor(job))}</h3><p>${escapeHtml(problemCopy(job.error)[0])} · ${escapeHtml(relativeTime(job.completed_at))}</p></div><div class="job-actions">${detail(job)}<button class="text-button" data-action="dismiss-failed" ${data.runtime?.queue_controls_supported ? "" : "disabled"} data-job="${escapeHtml(job.id)}" aria-label="Clear failure for ${escapeHtml(titleFor(job))}">Clear</button></div></article>`,
-    )
-    .join("");
+  const attentionSig = JSON.stringify([
+    Boolean(data.runtime?.queue_controls_supported),
+    failures.map((j) => [
+      j.id,
+      j.title || "",
+      j.disc_name || "",
+      j.year || "",
+      j.error || "",
+      j.completed_at || "",
+    ]),
+  ]);
+  if (attentionSig !== appState.renderedSignatures.attention) {
+    appState.renderedSignatures.attention = attentionSig;
+    $("#attention-list").innerHTML = failures
+      .map(
+        (job) =>
+          `<article class="result-row"><div>${badge("failed")}<h3>${escapeHtml(titleFor(job))}</h3><p>${escapeHtml(problemCopy(job.error)[0])} · ${escapeHtml(relativeTime(job.completed_at))}</p></div><div class="job-actions">${detail(job)}<button class="text-button" data-action="dismiss-failed" ${data.runtime?.queue_controls_supported ? "" : "disabled"} data-job="${escapeHtml(job.id)}" aria-label="Clear failure for ${escapeHtml(titleFor(job))}">Clear</button></div></article>`,
+      )
+      .join("");
+  }
+
   const completed = data.history
     .filter((j) => j.status === "complete")
     .slice(0, 3);
-  $("#completed-list").innerHTML = completed.length
-    ? completed
-        .map(
-          (job) =>
-            `<article class="result-row">${appState.preferences?.artwork_enabled ? `<img class="poster-thumb" src="/api/jobs/${escapeHtml(job.id)}/artwork" alt="" loading="lazy" onerror="this.hidden=true">` : ""}<div>${badge("complete")}<h3>${escapeHtml(titleFor(job))}</h3><span class="path">${escapeHtml(job.final_path)}</span>${job.integration ? `<p class="field-help">${escapeHtml(job.integration.message)}</p>` : ""}</div>${detail(job)}</article>`,
-        )
-        .join("")
-    : `<p class="muted">No completed rips yet. Saved files and their locations will appear here.</p>`;
+  const artworkEnabled = Boolean(appState.preferences?.artwork_enabled);
+  const completedSig = JSON.stringify([
+    artworkEnabled,
+    completed.map((j) => [
+      j.id,
+      j.title || "",
+      j.disc_name || "",
+      j.year || "",
+      j.final_path || "",
+      j.integration?.message || "",
+    ]),
+  ]);
+  if (completedSig !== appState.renderedSignatures.completed) {
+    appState.renderedSignatures.completed = completedSig;
+    $("#completed-list").innerHTML = completed.length
+      ? completed
+          .map(
+            (job) =>
+              `<article class="result-row">${artworkEnabled && !appState.missingArtwork.has(job.id) ? `<img class="poster-thumb" src="/api/jobs/${escapeHtml(job.id)}/artwork" data-artwork-job="${escapeHtml(job.id)}" alt="" loading="lazy">` : ""}<div>${badge("complete")}<h3>${escapeHtml(titleFor(job))}</h3><span class="path">${escapeHtml(job.final_path)}</span>${job.integration ? `<p class="field-help">${escapeHtml(job.integration.message)}</p>` : ""}</div>${detail(job)}</article>`,
+          )
+          .join("")
+      : `<p class="muted">No completed rips yet. Saved files and their locations will appear here.</p>`;
+  }
 }
 
 function renderActivity() {
@@ -635,36 +896,48 @@ function renderActivity() {
 
 async function hydrateActivity() {
   appState.activityTimer = null;
+  if (appState.destroyed) return;
+  if (appState.view !== "activity" && !appState.detailJobId) return;
   if (appState.activityInFlight) {
     appState.activityPending = true;
     return;
   }
   appState.activityInFlight = true;
   appState.lastActivityHydration = Date.now();
-  const jobs = [
-    ...appState.overview.active_jobs,
-    ...appState.overview.history.slice(0, 8),
-    ...appState.overview.history.filter(
-      (job) => job.id === appState.detailJobId,
-    ),
-  ].filter(
-    (job, index, all) => all.findIndex((item) => item.id === job.id) === index,
-  );
   try {
-    const details = await Promise.all(
-      jobs.map((job) =>
-        api(`/api/jobs/${job.id}`).catch(
-          () => appState.activityJobs.get(job.id) || null,
+    if (appState.view === "activity") {
+      const jobs = [
+        ...appState.overview.active_jobs,
+        ...appState.overview.history.slice(0, 8),
+        ...appState.overview.history.filter(
+          (job) => job.id === appState.detailJobId,
         ),
-      ),
-    );
-    appState.activityJobs = new Map(
-      details.filter(Boolean).map((detail) => [detail.id, detail]),
-    );
-    renderActivity();
-    if (appState.detailJobId) {
-      const detail = appState.activityJobs.get(appState.detailJobId);
-      if (detail) renderJobDetail(detail);
+      ].filter(
+        (job, index, all) =>
+          all.findIndex((item) => item.id === job.id) === index,
+      );
+      const details = await Promise.all(
+        jobs.map((job) =>
+          api(`/api/jobs/${job.id}`).catch(
+            () => appState.activityJobs.get(job.id) || null,
+          ),
+        ),
+      );
+      appState.activityJobs = new Map(
+        details.filter(Boolean).map((detail) => [detail.id, detail]),
+      );
+      renderActivity();
+      if (appState.detailJobId) {
+        const detail = appState.activityJobs.get(appState.detailJobId);
+        if (detail) renderJobDetail(detail);
+      }
+    } else if (appState.detailJobId) {
+      const detailId = appState.detailJobId;
+      const detail = await api(`/api/jobs/${detailId}`).catch(() => null);
+      if (detail) {
+        appState.activityJobs.set(detail.id, detail);
+        if (appState.detailJobId === detailId) renderJobDetail(detail);
+      }
     }
   } finally {
     appState.activityInFlight = false;
@@ -677,6 +950,7 @@ async function hydrateActivity() {
 
 function scheduleActivityHydration() {
   if (appState.activityTimer || appState.destroyed) return;
+  if (appState.view !== "activity" && !appState.detailJobId) return;
   const delay = Math.max(
     250,
     2000 - (Date.now() - appState.lastActivityHydration),
@@ -685,6 +959,7 @@ function scheduleActivityHydration() {
 }
 
 function renderHistory(data) {
+  if (appState.view !== "history") return;
   const filter = $("#history-filter").value,
     query = $("#history-search").value.toLowerCase();
   const jobs = data.history.filter(
@@ -692,25 +967,119 @@ function renderHistory(data) {
       (filter === "all" || j.status === filter) &&
       `${titleFor(j)} ${j.disc_name}`.toLowerCase().includes(query),
   );
+  const signature = JSON.stringify([
+    filter,
+    query,
+    jobs.map((j) => [
+      j.id,
+      j.title || "",
+      j.disc_name || "",
+      j.year || "",
+      j.status,
+      needsEpisodeMatching(j),
+      j.final_path || "",
+      j.error || "",
+      j.completed_at || "",
+      j.created_at || "",
+      j.integration?.message || "",
+    ]),
+  ]);
+  if (signature === appState.renderedSignatures.history) return;
+  appState.renderedSignatures.history = signature;
   $("#history-body").innerHTML = jobs.length
     ? jobs
         .map(
           (job) =>
-            `<tr><td><strong>${escapeHtml(titleFor(job))}</strong><small>${escapeHtml(job.disc_name)}</small></td><td>${needsEpisodeMatching(job) ? '<span class="state-pill needs_review">Needs episode matching</span>' : badge(job.status)}${job.integration ? `<small>${escapeHtml(job.integration.message)}</small>` : ""}</td><td>${job.status === "complete" ? `<span class="path">${escapeHtml(job.final_path)}</span>` : escapeHtml(job.status === "failed" ? problemCopy(job.error)[0] : job.status === "cancelled" ? "Stopped · any partial files remain in staging" : "Awaiting review")}</td><td>${escapeHtml(relativeTime(job.completed_at || job.created_at))}</td><td><button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}">Details</button></td></tr>`,
+            `<tr><td><strong>${escapeHtml(titleFor(job))}</strong><small>${escapeHtml(job.disc_name)}</small></td><td>${needsEpisodeMatching(job) ? '<span class="status-pill needs_review">Needs episode matching</span>' : badge(job.status)}${job.integration ? `<small>${escapeHtml(job.integration.message)}</small>` : ""}</td><td>${job.status === "complete" ? `<span class="path">${escapeHtml(job.final_path)}</span>` : escapeHtml(job.status === "failed" ? problemCopy(job.error)[0] : job.status === "cancelled" ? "Stopped by user" : "Awaiting review")}</td><td>${escapeHtml(relativeTime(job.completed_at || job.created_at))}</td><td><button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}">Details</button></td></tr>`,
         )
         .join("")
     : '<tr><td colspan="5">No matching jobs.</td></tr>';
 }
 
+function structuralSnapshotKey(data) {
+  const active = (data.active_jobs || [])
+    .map((j) => `${j.id}:${j.status}`)
+    .sort()
+    .join("|");
+  const history = (data.history || [])
+    .slice(0, 5)
+    .map((j) => `${j.id}:${j.status}`)
+    .join("|");
+  const drives = (data.drives || [])
+    .map((d) => `${d.id}:${d.online !== false}:${d.disc_name || ""}`)
+    .join("|");
+  return `${active}##${history}##${drives}`;
+}
+
+function flushScheduledRender() {
+  appState.renderFrame = null;
+  if (appState.renderTimer) {
+    clearTimeout(appState.renderTimer);
+    appState.renderTimer = null;
+  }
+  const snapshot = appState.pendingSnapshot;
+  if (!snapshot || appState.destroyed) return;
+  appState.pendingSnapshot = null;
+  render(snapshot);
+}
+
+function scheduleRender(data) {
+  if (appState.destroyed) return;
+  appState.pendingSnapshot = data;
+  const structural = structuralSnapshotKey(data) !== appState.lastStructuralKey;
+  const elapsed = Date.now() - appState.lastRenderAt;
+  if (structural || elapsed >= RENDER_THROTTLE_MS) {
+    if (appState.renderTimer) {
+      clearTimeout(appState.renderTimer);
+      appState.renderTimer = null;
+    }
+    if (!appState.renderFrame) {
+      appState.renderFrame = requestAnimationFrame(flushScheduledRender);
+    }
+    return;
+  }
+  if (!appState.renderTimer && !appState.renderFrame) {
+    appState.renderTimer = setTimeout(() => {
+      appState.renderTimer = null;
+      if (
+        !appState.renderFrame &&
+        appState.pendingSnapshot &&
+        !appState.destroyed
+      ) {
+        appState.renderFrame = requestAnimationFrame(flushScheduledRender);
+      }
+    }, RENDER_THROTTLE_MS - elapsed);
+  }
+}
+
 function render(data) {
-  appState.lastSnapshotAt = Date.now();
+  if (appState.renderTimer) {
+    clearTimeout(appState.renderTimer);
+    appState.renderTimer = null;
+  }
+  if (appState.renderFrame) {
+    cancelAnimationFrame(appState.renderFrame);
+    appState.renderFrame = null;
+  }
+  appState.pendingSnapshot = null;
 
-  const ids = new Set(data.active_jobs.map((job) => job.id));
+  const now = Date.now();
+  appState.lastSnapshotAt = now;
+  appState.lastRenderAt = now;
+  appState.lastStructuralKey = structuralSnapshotKey(data);
 
-  for (const id of appState.writeObservations.keys())
-    if (!ids.has(id)) appState.writeObservations.delete(id);
+  const rippingIds = new Set(
+    data.active_jobs
+      .filter((job) => job.status === "ripping")
+      .map((job) => job.id),
+  );
+
+  for (const id of appState.writeObservations.keys()) {
+    if (!rippingIds.has(id)) appState.writeObservations.delete(id);
+  }
 
   for (const job of data.active_jobs) {
+    if (job.status !== "ripping") continue;
     const telemetry = job.telemetry || {};
 
     const observed = observeWrite(
@@ -742,9 +1111,6 @@ function render(data) {
           drive: focused.dataset.drive,
         }
       : null;
-  const expandedDrives = [
-    ...document.querySelectorAll("#drive-grid details[open]"),
-  ].map((el) => el.closest(".drive-row")?.dataset.drive);
   const connected = connectedOverview(data);
   notifyChanges(connected);
   appState.overview = connected;
@@ -754,12 +1120,12 @@ function render(data) {
 
   updateTransferFeedback();
 
-  renderHistory(connected);
-  expandedDrives.forEach((id) =>
-    document
-      .querySelector(`#drive-grid [data-drive="${CSS.escape(id)}"] details`)
-      ?.setAttribute("open", ""),
-  );
+  if (appState.view === "history") {
+    renderHistory(connected);
+  }
+  if (appState.view === "settings") {
+    updateSettingsLockState(connected);
+  }
   if (restore && !focused.isConnected) {
     const selector = `[data-action="${CSS.escape(restore.action)}"]${restore.job ? `[data-job="${CSS.escape(restore.job)}"]` : `[data-drive="${CSS.escape(restore.drive)}"]`}`;
     document.querySelector(selector)?.focus({ preventScroll: true });
@@ -777,7 +1143,12 @@ async function api(path, options = {}) {
     try {
       const payload = await response.json();
       message = Array.isArray(payload.detail)
-        ? payload.detail.map((item) => item.msg).join("; ")
+        ? payload.detail
+            .map((item) => {
+              const field = item.loc?.at(-1);
+              return field ? `${field}: ${item.msg}` : item.msg;
+            })
+            .join("; ")
         : payload.detail || message;
     } catch {}
     throw new Error(message);
@@ -815,7 +1186,9 @@ function connect() {
   socket.addEventListener("message", (event) => {
     if (generation !== appState.socketGeneration) return;
     try {
-      render(JSON.parse(event.data));
+      const snapshot = JSON.parse(event.data);
+      appState.lastSnapshotAt = Date.now();
+      scheduleRender(snapshot);
       setConnection(
         "online",
         "Live",
@@ -863,6 +1236,12 @@ function toast(message, type = "") {
 
 async function refresh() {
   const overview = await api("/api/overview");
+  if (!appState.preferences) {
+    try {
+      const preferences = await api("/api/settings");
+      renderPreferences(preferences);
+    } catch {}
+  }
   render(overview);
 
   if (appState.socket?.readyState === WebSocket.OPEN)
@@ -877,17 +1256,56 @@ async function refresh() {
   }
 }
 
+async function syncAfterAction() {
+  if (appState.socket?.readyState !== WebSocket.OPEN) {
+    await refresh();
+  }
+}
+
 function renderJobDetail(job) {
-  if (document.querySelector("#job-dialog-body details[open]")) return;
-  const f = jobFeedback(job),
+  const body = $("#job-dialog-body");
+  const sameJob = body.dataset.jobId === job.id;
+  const openSections = sameJob
+    ? new Set(
+        $$("details[open][data-detail-section]", body).map(
+          (el) => el.dataset.detailSection,
+        ),
+      )
+    : new Set();
+  body.dataset.jobId = job.id;
+
+  const liveJob = appState.overview.active_jobs.find((j) => j.id === job.id);
+  const telemetry = job.telemetry || liveJob?.telemetry || {};
+  const mergedJob =
+    liveJob?.telemetry && !job.telemetry
+      ? { ...job, telemetry: liveJob.telemetry }
+      : job;
+  const f = jobFeedback(mergedJob),
     problem = problemCopy(job.error);
   const selected = (job.titles || []).filter((t) => t.selected);
-  const liveJob = appState.overview.active_jobs.find(j => j.id === job.id);
-  const destination = job.final_path || finalFolder({...liveJob, ...job, destination_folder: job.destination_folder || liveJob?.destination_folder});
-  const estimates = f.phase ? "" : `<div><span>Write speed</span><strong>${escapeHtml(f.speed)}</strong></div><div><span>Estimated remaining</span><strong>${escapeHtml(f.eta)}</strong></div>`;
+  const encoding = telemetry.phase === "encoding";
+  const destination =
+    job.final_path ||
+    finalFolder({
+      ...liveJob,
+      ...job,
+      destination_folder: job.destination_folder || liveJob?.destination_folder,
+    });
+  const estimates = f.phase
+    ? ""
+    : `<div><span>Write speed</span><strong>${escapeHtml(f.speed)}</strong></div><div><span>Estimated remaining</span><strong>${escapeHtml(f.eta)}</strong></div>`;
+  const progressText =
+    job.status === "queued"
+      ? "Waiting for a slot"
+      : job.status === "scanning"
+        ? "Reading disc"
+        : encoding
+          ? `Encoding${telemetry.title_count ? ` title ${telemetry.title_number} of ${telemetry.title_count}` : ""} · ${Math.round((telemetry.encode_progress || 0) * 100)}%`
+          : f.phase?.label || `${((job.progress || 0) * 100).toFixed(1)}%`;
+
   $("#job-dialog-title").textContent = titleFor(job);
-  $("#job-dialog-body").innerHTML =
-    `${needsEpisodeMatching(job) ? '<span class="state-pill needs_review">Needs episode matching</span>' : badge(job.status)}<div class="detail-stats"><div><span>Drive</span><strong>${escapeHtml(driveLabel(job))}</strong></div><div><span>Progress</span><strong>${job.status === "queued" ? "Waiting for a slot" : job.status === "scanning" ? "Reading disc" : f.phase?.label || `${((job.progress || 0) * 100).toFixed(1)}%`}</strong></div><div><span>${needsEpisodeMatching(job) ? "Library status" : job.completed_at ? "Finished" : "Time ripping"}</span><strong>${escapeHtml(needsEpisodeMatching(job) ? "Not published" : job.completed_at ? relativeTime(job.completed_at) : elapsedTime(job.started_at))}</strong></div></div>${job.error ? `<div class="error-summary"><strong>${escapeHtml(problem[0])}</strong><p>${escapeHtml(problem[1])}</p></div>` : ""}${f.phase ? `<p class="job-note">${escapeHtml(f.phase.detail)}</p>` : ""}${job.status === "ripping" ? `<div class="detail-stats">${estimates}<div><span>Written</span><strong>${escapeHtml(f.bytes)}</strong></div></div>` : ""}<section class="detail-block"><h3>${job.final_path ? "Saved location" : "Final destination"}</h3><p class="path">${escapeHtml(destination || "Determined after the disc scan")}</p>${job.stage_path && !job.final_path ? `<details><summary>Temporary staging location</summary><p class="path">${escapeHtml(job.stage_path)}</p></details>` : ""}</section>${readWarningMarkup(f)}<section class="detail-block"><h3>Selected titles · ${selected.length}</h3><div class="detail-list">${selected.length ? selected.map((t) => `<div><strong>${escapeHtml(t.name || `Title ${t.title_index}`)}</strong><small>Title ${t.title_index} · ${escapeHtml(t.playlist || "Source unavailable")} · ${escapeHtml(formatDuration(t.duration_seconds))} · ${escapeHtml(formatBytes(t.size_bytes))}${t.ripped_path ? " · saved" : ""}</small></div>`).join("") : `<p class="detail-empty">${job.status === "queued" ? "Title selection begins when a slot opens." : job.status === "failed" ? "The disc scan did not return usable titles." : "Titles appear after the disc scan finishes."}</p>`}</div></section>${typeof integrationSummary === "function" ? integrationSummary(job) : ""}<section class="detail-block"><h3>Recent events</h3><div class="detail-list">${(
+  body.innerHTML =
+    `${needsEpisodeMatching(job) ? '<span class="status-pill needs_review">Needs episode matching</span>' : badge(encoding ? "encoding" : job.status)}<div class="detail-stats"><div><span>Drive</span><strong>${escapeHtml(driveLabel(job))}</strong></div><div><span>Progress</span><strong>${escapeHtml(progressText)}</strong></div><div><span>${needsEpisodeMatching(job) ? "Library status" : job.completed_at ? "Finished" : "Time ripping"}</span><strong>${escapeHtml(needsEpisodeMatching(job) ? "Not published" : job.completed_at ? relativeTime(job.completed_at) : elapsedTime(job.started_at))}</strong></div></div>${job.error ? `<div class="error-summary"><strong>${escapeHtml(problem[0])}</strong><p>${escapeHtml(problem[1])}</p></div>` : ""}${f.phase ? `<p class="job-note">${escapeHtml(f.phase.detail)}</p>` : ""}${job.status === "ripping" ? `<div class="detail-stats">${estimates}<div><span>Written</span><strong>${escapeHtml(f.bytes)}</strong></div></div>` : ""}<section class="detail-block"><h3>${job.final_path ? "Saved location" : "Final destination"}</h3><p class="path">${escapeHtml(destination || "Determined after the disc scan")}</p>${job.stage_path && !job.final_path && job.stage_path !== destination ? `<details data-detail-section="staging"${openSections.has("staging") ? " open" : ""}><summary>Temporary staging location</summary><p class="path">${escapeHtml(job.stage_path)}</p></details>` : ""}</section>${readWarningMarkup(f)}<section class="detail-block"><h3>Selected titles · ${selected.length}</h3><div class="detail-list">${selected.length ? selected.map((t) => `<div><strong>${escapeHtml(t.name || `Title ${t.title_index}`)}</strong><small>Title ${t.title_index} · ${escapeHtml(t.playlist || "Source unavailable")} · ${escapeHtml(formatDuration(t.duration_seconds))} · ${escapeHtml(formatBytes(t.size_bytes))}${t.ripped_path ? " · saved" : ""}</small></div>`).join("") : `<p class="detail-empty">${job.status === "queued" ? "Title selection begins when a slot opens." : job.status === "failed" ? "The disc scan did not return usable titles." : "Titles appear after the disc scan finishes."}</p>`}</div></section>${typeof integrationSummary === "function" ? integrationSummary(job) : ""}<section class="detail-block"><h3>Recent events</h3><div class="detail-list">${(
       job.events || []
     )
       .slice(0, 8)
@@ -897,21 +1315,31 @@ function renderJobDetail(job) {
       )
       .join(
         "",
-      )}</div></section>${job.error ? `<details class="detail-block"><summary>Full diagnostic output</summary><pre class="diagnostics">${escapeHtml(job.error)}</pre></details>` : ""}<div class="dialog-actions">${["failed", "cancelled"].includes(job.status) ? `<button class="button" data-action="retry" data-job="${escapeHtml(job.id)}">Retry with original disc</button>` : job.status === "needs_review" ? `<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">${reviewAction(job)}</button>` : ["ripping", "scanning", "queued"].includes(job.status) ? `<button class="button button-danger" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel rip</button>` : ""}<button class="button" data-action="close-job">Close</button></div>`;
+      )}</div></section>${job.error ? `<details class="detail-block" data-detail-section="diagnostics"${openSections.has("diagnostics") ? " open" : ""}><summary>Full diagnostic output</summary><pre class="diagnostics">${escapeHtml(job.error)}</pre></details>` : ""}<div class="dialog-actions">${["failed", "cancelled"].includes(job.status) ? `<button class="button" data-action="retry" data-job="${escapeHtml(job.id)}">Retry with original disc</button>` : job.status === "needs_review" ? `<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">${reviewAction(job)}</button>` : ["ripping", "scanning", "queued"].includes(job.status) ? `<button class="button button-danger" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel rip</button>` : ""}<button class="button" data-action="close-job">Close</button></div>`;
 }
 
 async function openJobDetail(jobId) {
   appState.detailJobId = jobId;
   const request = ++appState.detailRequest;
   $("#job-dialog-title").textContent = "Loading…";
+  $("#job-dialog-body").dataset.jobId = "";
   $("#job-dialog-body").innerHTML = `<p class="dialog-copy">Loading job…</p>`;
   const dialog = $("#job-dialog");
   if (!dialog.open) dialog.showModal();
-  const job = await api(`/api/jobs/${jobId}`);
-  if (request !== appState.detailRequest || appState.detailJobId !== jobId)
-    return;
-  appState.activityJobs.set(job.id, job);
-  renderJobDetail(job);
+  try {
+    const job = await api(`/api/jobs/${jobId}`);
+    if (request !== appState.detailRequest || appState.detailJobId !== jobId)
+      return;
+    appState.activityJobs.set(job.id, job);
+    renderJobDetail(job);
+  } catch (error) {
+    if (request !== appState.detailRequest || appState.detailJobId !== jobId)
+      return;
+    appState.detailJobId = null;
+    $("#job-dialog-title").textContent = "Job details";
+    $("#job-dialog-body").innerHTML =
+      `<div class="error-summary"><strong>Could not load job details</strong><p>${escapeHtml(error.message || "Unexpected error")}</p></div><div class="dialog-actions"><button class="button" data-action="close-job">Close</button></div>`;
+  }
 }
 
 async function openReview(jobId) {
@@ -920,15 +1348,6 @@ async function openReview(jobId) {
   appState.reviewBeforeRip = beforeRip;
   appState.reviewJob = job;
   $("#publish-button").disabled = false;
-  $("#review-heading").textContent = beforeRip
-    ? "Preview this rip"
-    : "Name this rip";
-  $("#review-description").textContent = beforeRip
-    ? "Choose which titles to copy and check the name. No video has been ripped yet."
-    : "The rip is safe in staging. Confirm its name and selected titles to publish it.";
-  $("#publish-button").textContent = beforeRip
-    ? "Start selected titles"
-    : "Publish to library";
   $("#review-job-id").value = job.id;
   $("#review-title").value = job.title || "";
   $("#review-year").value = job.year || "";
@@ -961,13 +1380,16 @@ async function performAction(action, target) {
     await api(`/api/jobs/${job.id}/start`, {method: "POST", body: JSON.stringify({media_type: appState.pendingTypes.get(job.id) || "auto"})});
     appState.pendingTypes.delete(job.id);
     toast("Started. This disc will rip when a slot is available.");
-    await refresh(); return;
+    await syncAfterAction(); return;
   }
   if (action === "clear-failed" || action === "dismiss-failed") {
     const url = action === "clear-failed" ? "/api/jobs/failed/clear" : `/api/jobs/${target.dataset.job}/dismiss`;
     const result = await api(url, {method: "POST"});
-    toast(`${result.cleared} failed ${result.cleared === 1 ? "entry" : "entries"} cleared. Partial files kept.`);
-    await refresh(); return;
+    if (action === "clear-failed" && appState.overview.totals) {
+      appState.overview.totals.failed = 0;
+    }
+    toast(`${result.cleared} failed ${result.cleared === 1 ? "entry" : "entries"} cleared.`);
+    await syncAfterAction(); return;
   }
   if (action === "check-names") {
     await api(`/api/jobs/${target.dataset.job}/integration/check`, {
@@ -1028,20 +1450,11 @@ async function performAction(action, target) {
     });
     toast("Cancelling…");
   }
-  await refresh();
+  await syncAfterAction();
 }
 
 document.addEventListener("click", async (event) => {
-  const target =
-    event.target.closest("[data-action]") ||
-    (event.target.closest(".job-card[data-job]")
-      ? {
-          dataset: {
-            action: "job-detail",
-            job: event.target.closest(".job-card[data-job]").dataset.job,
-          },
-        }
-      : null);
+  const target = event.target.closest("[data-action]");
   if (!target) return;
   target.disabled = true;
   try {
@@ -1049,7 +1462,13 @@ document.addEventListener("click", async (event) => {
   } catch (error) {
     toast(error.message, "error");
   } finally {
-    target.disabled = false;
+    if (target.dataset.action === "clear-failed") {
+      syncClearFailedButtons(appState.overview);
+    } else if (target.dataset.action === "dismiss-failed") {
+      target.disabled = !appState.overview.runtime?.queue_controls_supported;
+    } else {
+      target.disabled = false;
+    }
   }
 });
 
@@ -1105,9 +1524,7 @@ $("#review-form").addEventListener("submit", async (event) => {
   if (!payload.selected_title_ids.length) {
     $("#review-error").textContent = "Select at least one title to publish.";
     button.disabled = false;
-    button.textContent = appState.reviewBeforeRip
-      ? "Start selected titles"
-      : "Publish to library";
+    updateEpisodeReview();
     return;
   }
   try {
@@ -1124,7 +1541,7 @@ $("#review-form").addEventListener("submit", async (event) => {
         ? "Approved titles queued for ripping."
         : "Published to your library.",
     );
-    await refresh();
+    await syncAfterAction();
   } catch (error) {
     $("#review-error").textContent = error.message;
   } finally {
@@ -1154,7 +1571,10 @@ async function boot() {
   appState.feedbackTimer = setInterval(updateTransferFeedback, 1000);
 
   appState.pollTimer = setInterval(() => {
-    if (document.visibilityState === "visible") {
+    if (
+      document.visibilityState === "visible" &&
+      appState.socket?.readyState !== WebSocket.OPEN
+    ) {
       refresh().catch(() => {
         if (!appState.socket || appState.socket.readyState !== WebSocket.OPEN) {
           setConnection("offline", "Offline", "Can’t reach OpenRipper");
@@ -1165,12 +1585,14 @@ async function boot() {
 }
 
 document.addEventListener("visibilitychange", () => {
-  updateTransferFeedback();
-
-  if (document.visibilityState !== "visible") return;
-  refresh().catch(() => {});
-  if (!appState.socket || appState.socket.readyState >= WebSocket.CLOSING)
+  if (document.visibilityState !== "visible") {
+    updateTransferFeedback();
+    return;
+  }
+  if (!appState.socket || appState.socket.readyState >= WebSocket.CLOSING) {
     connect();
+  }
+  refresh().catch(() => updateTransferFeedback());
 });
 
 window.addEventListener("online", connect);
@@ -1183,6 +1605,8 @@ window.addEventListener("pagehide", () => {
   appState.destroyed = true;
   clearTimeout(appState.reconnectTimer);
   clearTimeout(appState.activityTimer);
+  clearTimeout(appState.renderTimer);
+  if (appState.renderFrame) cancelAnimationFrame(appState.renderFrame);
   clearInterval(appState.pollTimer);
 
   clearInterval(appState.feedbackTimer);
@@ -1197,8 +1621,51 @@ $("#job-dialog").addEventListener("close", () => {
 
 boot();
 
+function derivedMediaRoot(libraryRoot, subfolder) {
+  const trimmed = String(libraryRoot || "").replace(/[\\/]+$/, "");
+  if (!trimmed) return "";
+  const sep = trimmed.includes("\\") ? "\\" : "/";
+  return `${trimmed}${sep}${subfolder}`;
+}
+
+function syncSettingsRoots(p) {
+  const baseRoot = String(p.library_root || "").replace(/[\\/]+$/, "");
+  const movieRoot = String(p.movie_root || "").replace(/[\\/]+$/, "");
+  const tvRoot = String(p.tv_root || "").replace(/[\\/]+$/, "");
+  appState.settingsBaseline = {
+    library_root: baseRoot,
+    movie_root: movieRoot,
+    tv_root: tvRoot,
+    movie_root_default: movieRoot === derivedMediaRoot(baseRoot, "Movies"),
+    tv_root_default: tvRoot === derivedMediaRoot(baseRoot, "TV"),
+  };
+  $("#settings-destination").value = p.library_root || "";
+  $("#cfg-movie_root").value = p.movie_root || "";
+  $("#cfg-tv_root").value = p.tv_root || "";
+}
+
+function updateSettingsLockState(data = appState.overview) {
+  const p = appState.preferences;
+  if (!p) return;
+  const busy = data.active_jobs.some((j) =>
+    ["queued", "ripping", "scanning", "publishing", "needs_review"].includes(
+      j.status,
+    ),
+  );
+  const supported = p.disc_folder_template != null;
+  $("#settings-protected").disabled = busy;
+  $("#settings-lock-note").textContent = busy
+    ? "Locked while jobs are active. Queue limits and automatic ripping can still change."
+    : "These settings apply to new jobs.";
+  $("#settings-slots").disabled = p.max_concurrent_rips == null;
+  $("#settings-save").disabled = busy && p.max_concurrent_rips == null;
+  $$(".advanced-protected").forEach((el) => (el.disabled = busy || !supported));
+}
+
 function renderPreferences(preferences) {
   appState.preferences = preferences;
+  appState.queueLayoutKey = "";
+  appState.renderedSignatures.completed = "";
   $("#destination-path").textContent = preferences.movie_root || preferences.library_root;
   $("#destination-tv-path").textContent = preferences.tv_root || "Configure a TV destination";
   $("#automation-status").textContent = preferences.auto_rip
@@ -1223,31 +1690,30 @@ async function showView(view) {
     else el.removeAttribute("aria-current");
   });
   document.title = `OpenRipper · ${view === "queue" ? "Rip queue" : view.charAt(0).toUpperCase() + view.slice(1)}`;
+  if (view === "history") {
+    appState.renderedSignatures.history = "";
+    renderHistory(appState.overview);
+  }
+  if (view === "activity") {
+    clearTimeout(appState.activityTimer);
+    appState.activityTimer = null;
+    await hydrateActivity();
+  }
   if (view === "settings") await loadSettings();
 }
 async function loadSettings() {
   const p = await api("/api/settings");
   renderPreferences(p);
-  $("#settings-destination").value = p.library_root;
   $("#settings-auto").checked = p.auto_rip;
   $("#settings-eject").checked = p.eject_on_success;
   $("#settings-output").value = p.output_mode;
   $("#settings-selection").value = p.rip_mode;
   $("#settings-slots").value = p.max_concurrent_rips ?? 2;
-  const busy = appState.overview.active_jobs.some((j) =>
-    ["queued", "ripping", "scanning", "publishing", "needs_review"].includes(
-      j.status,
-    ),
-  );
-  $("#settings-protected").disabled = busy;
-  $("#settings-lock-note").textContent = busy
-    ? "Locked while jobs are active. Queue limits and automatic ripping can still change."
-    : "These settings apply to new jobs.";
-  $("#settings-slots").disabled = p.max_concurrent_rips == null;
-  $("#settings-save").disabled = busy && p.max_concurrent_rips == null;
   $("#settings-error").textContent = "";
   $("#settings-feedback").textContent = "";
-  if (typeof loadAdvancedSettings === "function") loadAdvancedSettings(p, busy);
+  if (typeof loadAdvancedSettings === "function") loadAdvancedSettings(p);
+  syncSettingsRoots(p);
+  updateSettingsLockState();
   await loadIntegrationSettings();
 }
 document.addEventListener("click", (e) => {
@@ -1274,22 +1740,42 @@ $("#settings-form").addEventListener("submit", async (e) => {
       output_mode: $("#settings-output").value,
       rip_mode: $("#settings-selection").value,
     };
-    if (appState.preferences.max_concurrent_rips != null)
+    if (appState.preferences?.max_concurrent_rips != null)
       values.max_concurrent_rips = Number($("#settings-slots").value);
     if (typeof advancedValues === "function")
       Object.assign(values, advancedValues());
+    const normalizedRoot = values.library_root.replace(/[\\/]+$/, "");
+    if (normalizedRoot !== appState.settingsBaseline.library_root) {
+      if (
+        appState.settingsBaseline.movie_root_default &&
+        typeof values.movie_root === "string" &&
+        values.movie_root.replace(/[\\/]+$/, "") ===
+          appState.settingsBaseline.movie_root
+      ) {
+        delete values.movie_root;
+      }
+      if (
+        appState.settingsBaseline.tv_root_default &&
+        typeof values.tv_root === "string" &&
+        values.tv_root.replace(/[\\/]+$/, "") ===
+          appState.settingsBaseline.tv_root
+      ) {
+        delete values.tv_root;
+      }
+    }
     const p = await api("/api/settings", {
       method: "PUT",
       body: JSON.stringify(values),
     });
     renderPreferences(p);
+    syncSettingsRoots(p);
     $("#settings-feedback").textContent = "Settings saved.";
-    await refresh();
+    await syncAfterAction();
   } catch (err) {
     $("#settings-error").textContent = err.message;
   } finally {
-    b.disabled = false;
     b.textContent = "Save settings";
+    updateSettingsLockState();
   }
 });
 function confirmCancel() {
@@ -1310,6 +1796,9 @@ function notifyChanges(data) {
       prior !== job.status &&
       ["complete", "failed", "needs_review"].includes(job.status)
     ) {
+      if (job.status === "complete") {
+        appState.missingArtwork.delete(job.id);
+      }
       const mode = localStorage.getItem("openripper-alerts") || "muted";
       if (mode !== "off")
         toast(
@@ -1338,10 +1827,12 @@ function playDing() {
 }
 
 async function loadHandbrakePresets() {
+  const request = ++appState.presetRequest;
   const status = $("#preset-status");
   status.textContent = "Loading presets…";
   try {
     const result = await api("/api/handbrake/presets");
+    if (request !== appState.presetRequest) return;
     if (!result.available) { status.textContent = result.message; return; }
     const select = $("#cfg-handbrake_preset");
     const selected = select.value || appState.preferences?.handbrake_preset || "Fast 1080p30";
@@ -1355,23 +1846,26 @@ async function loadHandbrakePresets() {
     select.value = selected;
     status.textContent = result.message;
   } catch {
+    if (request !== appState.presetRequest) return;
     status.textContent = "Presets unavailable. Check the saved CLI path. If the service was updated, restart it after active rips finish. Your saved preset is unchanged.";
   }
 }
 
-function loadAdvancedSettings(p, busy) {
+function loadAdvancedSettings(p) {
   const preset = $("#cfg-handbrake_preset");
-  if (![...preset.options].some(o => o.value === p.handbrake_preset)) preset.add(new Option(p.handbrake_preset || "Fast 1080p30", p.handbrake_preset || "Fast 1080p30"));
+  const savedPreset = p.handbrake_preset || "Fast 1080p30";
+  if (![...preset.options].some((o) => o.value === savedPreset)) {
+    preset.add(new Option(savedPreset, savedPreset));
+  }
   loadHandbrakePresets();
-  const supported = p.disc_folder_template != null;
   $$("[data-setting]").forEach((input) => {
     let value = p[input.dataset.setting];
     if (input.dataset.setting === "min_title_seconds")
       value = (value ?? 1200) / 60;
+    if (input.dataset.setting === "handbrake_preset") value = savedPreset;
     if (input.type === "checkbox") input.checked = Boolean(value);
     else input.value = value ?? "";
   });
-  $$(".advanced-protected").forEach((el) => (el.disabled = busy || !supported));
   const known = new Map(
     appState.overview.drives.map((d) => [
       d.id,
@@ -1408,7 +1902,7 @@ function loadAdvancedSettings(p, busy) {
   updateNamingPreview();
 }
 function advancedValues() {
-  if (appState.preferences.disc_folder_template == null) return {};
+  if (appState.preferences?.disc_folder_template == null) return {};
   const result = {};
   $$("[data-setting]").forEach((input) => {
     result[input.dataset.setting] =
@@ -1447,7 +1941,10 @@ $("#cfg-movie_name_template").addEventListener("input", updateNamingPreview);
 $("#alert-mode").addEventListener("change", async () => {
   const mode = $("#alert-mode").value;
   localStorage.setItem("openripper-alerts", mode);
-  if (mode === "ding") await enableAudio();
+  if (mode === "ding") {
+    const ready = await enableAudio();
+    if (!ready) return;
+  }
   $("#alert-feedback").textContent = "Alert preference saved on this device.";
 });
 async function enableAudio() {
@@ -1455,13 +1952,15 @@ async function enableAudio() {
   if (!Audio) {
     $("#alert-feedback").textContent =
       "This browser does not support audio alerts.";
-    return;
+    return false;
   }
   appState.audioContext ??= new Audio();
   await appState.audioContext.resume();
+  return appState.audioContext.state === "running";
 }
 $("#test-alert").addEventListener("click", async () => {
-  await enableAudio();
+  const ready = await enableAudio();
+  if (!ready) return;
   playDing();
   $("#alert-feedback").textContent =
     "Test sound played. Keep this dashboard open to receive alerts.";

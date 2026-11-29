@@ -44,14 +44,17 @@ function updateEpisodeReview() {
     $('[data-episode-include]', row).checked = selected;
     for (const input of $$('input:not([data-episode-include]), select', row)) input.disabled = !matching || !selected;
     $('.episode-fields', row).hidden = !selected;
+    $('.episode-catalog-field', row).hidden = !selected || !episodeCatalog.length;
     for (const input of $$('[data-episode-season], [data-episode-number]', row)) input.required = matching && selected;
     const season = $('[data-episode-season]', row).value;
     const episode = $('[data-episode-number]', row).value;
     const end = $('[data-episode-end]', row).value;
     const title = $('#review-title').value.trim();
-    $('[data-episode-preview]', row).textContent = season !== "" && episode !== ""
-      ? `Assigned to ${title || "Show"} · S${season.padStart(2, "0")}E${episode.padStart(2, "0")}${end ? `–E${end.padStart(2, "0")}` : ""}. Your TV filename template applies when publishing.`
-      : "Needs an episode assignment. Track order may differ from episode order.";
+    $('[data-episode-preview]', row).textContent = !selected
+      ? "Excluded from publishing."
+      : season !== "" && episode !== ""
+        ? `Assigned to ${title || "Show"} · S${season.padStart(2, "0")}E${episode.padStart(2, "0")}${end ? `–E${end.padStart(2, "0")}` : ""}. Your TV filename template applies when publishing.`
+        : "Needs an episode assignment. Track order may differ from episode order.";
   }
 }
 
@@ -76,6 +79,13 @@ $("#review-form").addEventListener("input", event => {
   updateEpisodeReview();
 });
 
+$("#episode-query").addEventListener("keydown", event => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    $("#episode-search-button").click();
+  }
+});
+
 $("#episode-search-button").addEventListener("click", async () => {
   const generation = ++episodeLookupGeneration;
   const status = $("#episode-lookup-status");
@@ -87,7 +97,7 @@ $("#episode-search-button").addEventListener("click", async () => {
     const shows = await api(`/api/integrations/sonarr/library?query=${encodeURIComponent($("#episode-query").value.trim())}`);
     if (generation !== episodeLookupGeneration) return;
     episodeShows = shows;
-    $("#episode-show").innerHTML = '<option value="">Choose a show</option>' + shows.map(show => `<option value="${show.id}">${escapeHtml(show.title)}${show.year ? ` (${show.year})` : ""}</option>`).join("");
+    $("#episode-show").innerHTML = '<option value="">Choose a show</option>' + shows.map(show => `<option value="${escapeHtml(show.id)}">${escapeHtml(show.title)}${show.year ? ` (${escapeHtml(show.year)})` : ""}</option>`).join("");
     $("#episode-show-field").hidden = !shows.length;
     status.textContent = shows.length ? "Choose the correct show, then assign an episode to each file." : "No matching shows in Sonarr. Try another name or enter details manually.";
   } catch (error) {
@@ -103,7 +113,7 @@ $("#episode-show").addEventListener("change", async event => {
   if (!show) return;
   $("#episode-lookup-status").textContent = "Loading episodes…";
   try {
-    const episodes = await api(`/api/integrations/sonarr/episodes/${show.id}`);
+    const episodes = await api(`/api/integrations/sonarr/episodes/${encodeURIComponent(show.id)}`);
     if (generation !== episodeLookupGeneration) return;
     episodeCatalog = episodes.sort((a,b) => a.seasonNumber - b.seasonNumber || a.episodeNumber - b.episodeNumber);
     for (const row of $$("[data-episode-file]")) {
@@ -111,7 +121,7 @@ $("#episode-show").addEventListener("change", async event => {
     }
     $("#review-title").value = show.title;
     $("#review-year").value = show.year || "";
-    const options = '<option value="">Choose an episode</option>' + episodeCatalog.map(ep => `<option value="${ep.id}">S${String(ep.seasonNumber).padStart(2,"0")}E${String(ep.episodeNumber).padStart(2,"0")} · ${escapeHtml(ep.title)}</option>`).join("");
+    const options = '<option value="">Choose an episode</option>' + episodeCatalog.map(ep => `<option value="${escapeHtml(ep.id)}">S${escapeHtml(String(ep.seasonNumber).padStart(2,"0"))}E${escapeHtml(String(ep.episodeNumber).padStart(2,"0"))} · ${escapeHtml(ep.title)}</option>`).join("");
     for (const select of $$("[data-episode-catalog]")) { select.innerHTML = options; select.closest("label").hidden = !episodes.length; }
     $("#episode-lookup-status").textContent = episodes.length ? "Episode list loaded. Confirm which episode is in each file." : "No episodes found. Enter their details manually.";
     updateEpisodeReview();

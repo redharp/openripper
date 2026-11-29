@@ -85,3 +85,25 @@ const withWarning = {
 assert.equal(context.jobFeedback(withWarning).warning, warning);
 assert.equal(context.jobFeedback(stopped).warning.length > 0, true);
 console.log("Opening and verification display their phase and retain real read warnings");
+
+// Regression: non-ripping jobs must not inherit or emit the slow-write read-retry warning.
+const nonRippingJobs = [
+  { status: "publishing", telemetry: { bytes_written: 15000, seconds_since_write: 120 } },
+  {
+    status: "publishing",
+    telemetry: { phase: "encoding", bytes_written: 15000, seconds_since_write: 180 },
+  },
+  { status: "needs_review", telemetry: { bytes_written: 15000, seconds_since_write: 300 } },
+];
+for (const nonRip of nonRippingJobs) {
+  const feedback = context.jobFeedback(nonRip);
+  assert.equal(
+    feedback.warning,
+    "",
+    `Non-ripping job (${nonRip.status}/${nonRip.telemetry.phase || "none"}) must not show slow-write warning`,
+  );
+  assert.notEqual(feedback.eta, "Waiting for data");
+}
+assert.equal(transferActivity(nonRippingJobs[1], 2).label, "Encoding");
+assert.equal(transferActivity(nonRippingJobs[0], 2).label, "Finishing files");
+console.log("Non-ripping jobs suppress slow-write read-retry warnings");
