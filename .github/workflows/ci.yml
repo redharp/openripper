@@ -35,6 +35,7 @@ jobs:
       - run: node --check src/openripper/static/integrations.js
       - run: node tests/test_queue_paths.cjs
       - run: node tests/test_live_feedback.cjs
+      - run: node tests/test_dom_patch_telemetry.cjs
 
   compose:
     runs-on: ubuntu-latest
