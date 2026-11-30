@@ -21,6 +21,7 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
+ACTIVE_TELEMETRY_STATUSES = ("scanning", "queued", "ripping", "publishing")
 ACTIVE_JOB_STATUS_SQL = "status IN ('scanning','queued','ripping','publishing')"
 
 
@@ -358,6 +359,18 @@ class Database:
                     created_at=now_iso(),
                 )
             )
+
+    def active_job_telemetry_rows(self) -> list[dict[str, Any]]:
+        with Session(self.engine) as session:
+            rows = session.execute(
+                select(Job.id, Job.status, Job.progress)
+                .where(Job.status.in_(ACTIVE_TELEMETRY_STATUSES))
+                .order_by(Job.created_at.desc())
+            ).all()
+            return [
+                {"id": row.id, "status": row.status, "progress": row.progress}
+                for row in rows
+            ]
 
     def overview(self) -> dict[str, Any]:
         with Session(self.engine) as session:

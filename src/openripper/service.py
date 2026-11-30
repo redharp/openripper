@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import errno
 import os
 import shutil
@@ -124,6 +125,7 @@ class RipperService:
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._semaphore = RipSlots(settings.max_concurrent_rips)
         self._telemetry: dict[str, dict] = {}
+        self._last_telemetry_jobs: list[dict[str, Any]] | None = None
         self._poll_lock = asyncio.Lock()
         self._drive_locks: dict[str, asyncio.Lock] = {}
         self.handoffs = Handoffs(settings, database, self.broadcast)
@@ -330,16 +332,17 @@ class RipperService:
         await self.broadcast()
         return self.database.fetchone("SELECT * FROM drives WHERE id=?", (drive_id,)) or {}
 
-    def _mark_drive_uhd_ready(self, drive_id: str) -> None:
+    def _mark_drive_uhd_ready(self, drive_id: str) -> bool:
         row = self.database.fetchone("SELECT uhd_status FROM drives WHERE id=?", (drive_id,))
         if not row or row["uhd_status"] == "ready":
-            return
+            return False
         self.database.update_drive(
             drive_id,
             uhd_status="ready",
             firmware_message="Rips 4K UHD, Blu-ray and DVD",
         )
         self._compatibility_checked.add(drive_id)
+        return True
 
     def media_root(self, drive_id: str, media_type: str) -> Path:
         override = self.settings.drive_paths.get(drive_id)
@@ -686,7 +689,7 @@ class RipperService:
                             self.database.add_event(message, job_id=job_id, level="warning")
                         telemetry["read_warning"] = message
                         if broadcast:
-                            await self.broadcast()
+                            await self.broadcast_telemetry()
                         return
                     measured = max(0.0, min(1.0, value))
                     if measured <= reported_value:
@@ -698,7 +701,7 @@ class RipperService:
                         overall = (current + reported_value) / len(selected_titles)
                     self.database.update_job(job_id, progress=round(min(1.0, overall), 4))
                     if broadcast:
-                        await self.broadcast()
+                        await self.broadcast_telemetry()
 
                 before_mkvs = set(work_dir.glob("*.mkv"))
                 baseline_bytes = stage_bytes(work_dir)
@@ -727,6 +730,7 @@ class RipperService:
                                 time.monotonic(), baseline_bytes + attempt_bytes, expected_bytes
                             )
                         )
+                        drive_promoted = False
                         if attempt_bytes > previous_attempt_bytes:
                             telemetry.pop("phase", None)
                             telemetry.pop("read_warning", None)
@@ -734,7 +738,7 @@ class RipperService:
                             # disc proves LibreDrive/UHD reading works on this drive.
                             if expected_bytes > 50_100_000_000 and not uhd_verified:
                                 uhd_verified = True
-                                self._mark_drive_uhd_ready(drive.id)
+                                drive_promoted = self._mark_drive_uhd_ready(drive.id)
                         previous_attempt_bytes = attempt_bytes
                         if title.size_bytes > 0:
                             await report(
@@ -742,7 +746,10 @@ class RipperService:
                                 "Ripping title",
                                 broadcast=False,
                             )
-                        await self.broadcast()
+                        if drive_promoted:
+                            await self.broadcast()
+                        else:
+                            await self.broadcast_telemetry()
                     output = await rip_task
                     if (
                         output.parent != work_dir
@@ -1169,7 +1176,7 @@ class RipperService:
 
             async def report(progress: float) -> None:
                 self._telemetry[job_id]["encode_progress"] = progress
-                await self.broadcast()
+                await self.broadcast_telemetry()
 
             await self.broadcast()
             if self.settings.simulate:
@@ -1193,7 +1200,7 @@ class RipperService:
             try:
                 if telemetry is not None:
                     telemetry["phase"] = "verifying_video"
-                    await self.broadcast()
+                    await self.broadcast_telemetry()
                 await verify_video(ffmpeg, video)
             finally:
                 if telemetry is not None:
@@ -1473,21 +1480,75 @@ class RipperService:
         self.database.add_event(f"Opened tray for {drive['name']}")
         await self.broadcast()
 
+    def _publish_to_subscribers(self, payload: dict[str, Any]) -> None:
+        is_telemetry = payload.get("type") == "telemetry"
+        for queue in list(self._subscribers):
+            if not is_telemetry:
+                while not queue.empty():
+                    with suppress(asyncio.QueueEmpty):
+                        queue.get_nowait()
+                queue.put_nowait(payload)
+                continue
+            # Keep an unread full overview ahead of newer telemetry ticks so
+            # progress updates never drop structural state changes.
+            pending_overview: dict[str, Any] | None = None
+            while not queue.empty():
+                with suppress(asyncio.QueueEmpty):
+                    item = queue.get_nowait()
+                    if item.get("type") != "telemetry":
+                        pending_overview = item
+            if pending_overview is not None:
+                queue.put_nowait(pending_overview)
+            queue.put_nowait(payload)
+
+    def telemetry_snapshot(
+        self, telemetry_by_job: dict[str, dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        source = self._telemetry if telemetry_by_job is None else telemetry_by_job
+        rows = self.database.active_job_telemetry_rows()
+        jobs = [
+            {
+                "id": row["id"],
+                "status": row["status"],
+                "progress": row["progress"],
+                "telemetry": copy.deepcopy(source.get(row["id"], {})),
+            }
+            for row in rows
+        ]
+        return {
+            "type": "telemetry",
+            "server_time": now_iso().isoformat(),
+            "jobs": jobs,
+        }
+
     async def broadcast(self) -> None:
         if not self._subscribers:
             return
-        snapshot = self.overview()
-        for queue in list(self._subscribers):
-            if queue.full():
-                with suppress(asyncio.QueueEmpty):
-                    queue.get_nowait()
-            queue.put_nowait(snapshot)
+        snapshot = await asyncio.to_thread(self.overview)
+        self._last_telemetry_jobs = None
+        self._publish_to_subscribers(snapshot)
+
+    async def broadcast_telemetry(self) -> bool:
+        if "broadcast" in self.__dict__:
+            await self.broadcast()
+            return True
+        if not self._subscribers:
+            return False
+        telemetry_copy = {
+            job_id: copy.deepcopy(values) for job_id, values in self._telemetry.items()
+        }
+        payload = await asyncio.to_thread(self.telemetry_snapshot, telemetry_copy)
+        if payload["jobs"] == self._last_telemetry_jobs:
+            return False
+        self._last_telemetry_jobs = copy.deepcopy(payload["jobs"])
+        self._publish_to_subscribers(payload)
+        return True
 
     async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1)
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2)
         self._subscribers.add(queue)
         try:
-            yield self.overview()
+            yield await asyncio.to_thread(self.overview)
             while True:
                 yield await queue.get()
         finally:
@@ -1500,10 +1561,11 @@ class RipperService:
             key=lambda job: job["created_at"],
         )
         positions = {job["id"]: index + 1 for index, job in enumerate(queued)}
+        overrides = set(self._semaphore.active_overrides)
         for job in snapshot["active_jobs"]:
-            job["telemetry"] = self._telemetry.get(job["id"], {})
+            job["telemetry"] = copy.deepcopy(self._telemetry.get(job["id"], {}))
             job["queue_position"] = positions.get(job["id"])
-            job["slot_override"] = job["id"] in self._semaphore.active_overrides
+            job["slot_override"] = job["id"] in overrides
             if job["stage_path"] and (job["title"] or self.settings.output_mode == "disc"):
                 job["destination_folder"] = str(self.destination_folder(job))
         snapshot["runtime"] = {
@@ -1511,7 +1573,7 @@ class RipperService:
             "slots_in_use": self._semaphore.active,
             "slot_override_supported": True,
             "queue_controls_supported": True,
-            "slot_overrides_active": len(self._semaphore.active_overrides),
+            "slot_overrides_active": len(overrides),
             "auto_rip": self.settings.auto_rip,
             "updated_at": now_iso(),
         }

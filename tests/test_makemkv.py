@@ -106,6 +106,7 @@ def test_successful_title_scan_requires_completion_and_title_data() -> None:
 def test_rip_uses_same_unfiltered_title_indexes_as_scan(tmp_path) -> None:
     arguments = rip_arguments("/dev/sr0", 20, tmp_path)
     assert "--minlength=0" in arguments
+    assert "--progress=-same" in arguments
     assert arguments[-4:] == ("mkv", "dev:/dev/sr0", "20", str(tmp_path))
 
 
@@ -279,3 +280,45 @@ async def test_read_errors_are_reported_while_process_is_still_running(tmp_path,
         await MakeMKVBackend().rip_title("/dev/sr0", 0, tmp_path, report) == tmp_path / "test.mkv"
     )
     assert reports[0] == (0.1, "Ripping title")
+
+
+@pytest.mark.asyncio
+async def test_rip_title_uses_prgv_total_over_max_without_premature_latch(
+    tmp_path, monkeypatch
+) -> None:
+    # Regression: PRGV lines from pre-save phases (opening/scanning), completed subtasks
+    # (current == max while total < max), zero max, or backwards totals must not latch
+    # title rip progress to 100% or regress backwards.
+    stream = asyncio.StreamReader()
+    stream.feed_data(
+        b'PRGT:5018,0,"Opening Blu-ray disc"\n'
+        b"PRGV:65536,65536,65536\n"
+        b'PRGT:5024,0,"Saving to MKV file"\n'
+        b'PRGC:5024,0,"Saving 1 titles into directory /tmp"\n'
+        b"PRGV:65536,0,65536\n"
+        b"PRGV:65536,16384,65536\n"
+        b"PRGV:100,100,0\n"
+        b"PRGV:10000,8192,65536\n"
+        b"PRGV:32768,49152,65536\n"
+        b"PRGV:65536,70000,65536\n"
+    )
+    stream.feed_eof()
+    values: list[float] = []
+
+    class Process:
+        stdout = stream
+
+        async def wait(self):
+            (tmp_path / "title.mkv").write_bytes(b"video")
+            return 0
+
+    async def spawn(*args, **kwargs):
+        return Process()
+
+    async def report(value, _message):
+        values.append(value)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    created = await MakeMKVBackend().rip_title("/dev/sr0", 0, tmp_path, report)
+    assert created == tmp_path / "title.mkv"
+    assert values == [0.25, 0.75, 1.0]

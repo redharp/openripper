@@ -1,4 +1,7 @@
 import asyncio
+import json
+import threading
+from contextlib import aclosing
 from pathlib import Path
 
 import pytest
@@ -266,3 +269,111 @@ async def test_multititle_progress_is_weighted_by_size_and_promotes_active_uhd_d
     assert updated_drive["uhd_status"] == "ready"
     # Poll loop must not double-broadcast per tick (<= ~5 ticks in 50ms at 10ms timeout).
     assert broadcast_during_tick <= 6
+
+
+@pytest.mark.asyncio
+async def test_telemetry_broadcast_is_slim_deduplicated_and_skips_history_queries(
+    tmp_path: Path, monkeypatch
+) -> None:
+    service = make_service(tmp_path)
+    drive_id = "drive-demo-pioneer"
+    service.database.upsert_drive(
+        {
+            "id": drive_id,
+            "disc_index": 0,
+            "name": "Pioneer",
+            "device": "/dev/sr0",
+            "disc_name": "ACTIVE_DISC",
+            "state": "ripping",
+            "status_text": "Ripping",
+        }
+    )
+    for index in range(20):
+        service.database.create_job(
+            {
+                "id": f"history-{index}",
+                "drive_id": drive_id,
+                "disc_name": f"DONE_DISC_{index}",
+                "fingerprint": f"fp-{index}",
+                "title": f"Completed Movie {index}",
+                "status": "complete",
+            }
+        )
+    service.database.create_job(
+        {
+            "id": "job-review",
+            "drive_id": drive_id,
+            "disc_name": "REVIEW_DISC",
+            "fingerprint": "fp-review",
+            "title": "Waiting Review",
+            "status": "needs_review",
+        }
+    )
+    service.database.create_job(
+        {
+            "id": "job-ripping",
+            "drive_id": drive_id,
+            "disc_name": "ACTIVE_DISC",
+            "fingerprint": "fp-active",
+            "title": "Active Movie",
+            "status": "ripping",
+        }
+    )
+    service.database.update_job("job-ripping", progress=0.42)
+    service._telemetry["job-ripping"] = {"bytes_written": 1024, "bytes_expected": 4096}
+
+    main_thread = threading.current_thread()
+    overview_threads: list[threading.Thread] = []
+    real_overview = service.database.overview
+    fail_on_overview = False
+
+    def tracked_overview():
+        if fail_on_overview:
+            raise AssertionError("Telemetry tick must not query full overview/history")
+        overview_threads.append(threading.current_thread())
+        return real_overview()
+
+    monkeypatch.setattr(service.database, "overview", tracked_overview)
+
+    async with aclosing(service.subscribe()) as stream:
+        initial = await stream.__anext__()
+        assert len(initial["history"]) == 21
+        assert overview_threads[-1] is not main_thread
+
+        fail_on_overview = True
+        assert await service.broadcast_telemetry() is True
+        first_frame = await stream.__anext__()
+        assert set(first_frame) == {"type", "server_time", "jobs"}
+        assert first_frame["type"] == "telemetry"
+        assert isinstance(first_frame["server_time"], str)
+        assert first_frame["jobs"] == [
+            {
+                "id": "job-ripping",
+                "status": "ripping",
+                "progress": 0.42,
+                "telemetry": {"bytes_written": 1024, "bytes_expected": 4096},
+            }
+        ]
+        assert len(json.dumps(first_frame)) < len(json.dumps(initial, default=str)) // 4
+
+        # Unchanged consecutive telemetry ticks must be deduplicated.
+        assert await service.broadcast_telemetry() is False
+
+        # Mutating telemetry in place must emit a new frame without altering the earlier snapshot.
+        service._telemetry["job-ripping"]["bytes_written"] = 2048
+        assert await service.broadcast_telemetry() is True
+        second_frame = await stream.__anext__()
+        assert first_frame["jobs"][0]["telemetry"]["bytes_written"] == 1024
+        assert second_frame["jobs"][0]["telemetry"]["bytes_written"] == 2048
+
+        # A subsequent telemetry tick must not evict an unread full overview frame.
+        fail_on_overview = False
+        await service.broadcast()
+        assert overview_threads[-1] is not main_thread
+        service._telemetry["job-ripping"]["bytes_written"] = 3072
+        assert await service.broadcast_telemetry() is True
+        queued_overview = await stream.__anext__()
+        queued_telemetry = await stream.__anext__()
+        assert "history" in queued_overview
+        assert queued_telemetry["type"] == "telemetry"
+        assert queued_telemetry["jobs"][0]["telemetry"]["bytes_written"] == 3072

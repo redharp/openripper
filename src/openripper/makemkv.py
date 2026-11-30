@@ -184,9 +184,54 @@ def successful_title_scan(output: str) -> bool:
     return "Operation successfully completed" in output and bool(parse_titles(output))
 
 
+PRGT_PATTERN = re.compile(r'^PRGT:(\d+),\d+,"([^"]*)"')
+PRGC_PATTERN = re.compile(r'^PRGC:(\d+),\d+,"([^"]*)"')
+PRGV_PATTERN = re.compile(r"^PRGV:(-?\d+),(-?\d+),(-?\d+)")
+SAVING_PROGRESS_CODES = {5024}
+
+
+class MakeMKVProgressParser:
+    """Track monotonic MakeMKV rip progress without latching on pre-save subtasks."""
+
+    def __init__(self, *, min_step: float = 0.001) -> None:
+        self.min_step = min_step
+        self.seen_phase = False
+        self.in_saving_phase = False
+        self.last_progress = 0.0
+
+    def feed(self, line: str) -> float | None:
+        if match := PRGT_PATTERN.match(line):
+            code, label = int(match.group(1)), match.group(2).strip().lower()
+            self.seen_phase = True
+            self.in_saving_phase = code in SAVING_PROGRESS_CODES or "saving" in label
+            return None
+        if match := PRGC_PATTERN.match(line):
+            code, label = int(match.group(1)), match.group(2).strip().lower()
+            self.seen_phase = True
+            if code in SAVING_PROGRESS_CODES or "saving" in label:
+                self.in_saving_phase = True
+            return None
+        match = PRGV_PATTERN.match(line)
+        if not match:
+            return None
+        if self.seen_phase and not self.in_saving_phase:
+            return None
+        _current, total, maximum = (int(value) for value in match.groups())
+        if maximum <= 0 or total < 0:
+            return None
+        ratio = max(0.0, min(1.0, total / maximum))
+        if ratio <= self.last_progress:
+            return None
+        if ratio < 1.0 and ratio - self.last_progress < self.min_step:
+            return None
+        self.last_progress = ratio
+        return ratio
+
+
 def rip_arguments(device: str, title_index: int, destination: Path) -> tuple[str, ...]:
     return (
         "--robot",
+        "--progress=-same",
         "--cache=1024",
         "--decrypt",
         "--minlength=0",
@@ -451,7 +496,7 @@ class MakeMKVBackend:
         assert process.stdout
         messages: list[str] = []
         log_path = destination / "makemkv.log"
-        progress_pattern = re.compile(r"^PRGV:(\d+),(\d+),(\d+)")
+        progress_parser = MakeMKVProgressParser()
         succeeded = False
         try:
             with log_path.open("w", encoding="utf-8", buffering=1) as output_log:
@@ -462,11 +507,8 @@ class MakeMKVBackend:
                     messages = messages[-30:]
                     if line.startswith("MSG:2003,"):
                         await progress(0, "Disc read error; MakeMKV is retrying")
-                    match = progress_pattern.match(line)
-                    if match:
-                        current, total, maximum = (int(value) for value in match.groups())
-                        denominator = maximum or total or 1
-                        await progress(min(1.0, current / denominator), "Ripping title")
+                    if (value := progress_parser.feed(line)) is not None:
+                        await progress(value, "Ripping title")
             return_code = await process.wait()
             if return_code:
                 raise MakeMKVError(makemkv_failure(messages, "MakeMKV rip failed"))
