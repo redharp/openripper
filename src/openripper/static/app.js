@@ -20,16 +20,35 @@ const appState = {
   failedArtworkIds: new Set(),
   detailJobId: null,
   detailRequest: 0,
+  detailStatus: null,
   destroyed: false,
   preferences: null,
   view: "queue",
   knownStatuses: new Map(),
   pendingTypes: new Map(),
   alertReady: false,
+  syncInFlight: false,
+  renderedKeys: {
+    queue: null,
+    attention: null,
+    completed: null,
+    drives: null,
+    history: null,
+  },
 };
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+
+function setText(el, value) {
+  if (!el) return;
+  const text = String(value ?? "");
+  if (el.childNodes.length === 1 && el.firstChild.nodeType === 3) {
+    if (el.firstChild.nodeValue !== text) el.firstChild.nodeValue = text;
+  } else if (el.textContent !== text) {
+    el.textContent = text;
+  }
+}
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -155,17 +174,11 @@ function finalFolder(job) {
   return `${job.stage_path.replace(suffix, "")}${separator}${disc.slice(0, 100)} - ${job.id}`;
 }
 function ripLocation(job) {
-  const title = job.telemetry?.title_name;
+  const title = job.telemetry?.title_name || "";
   const phase = job.telemetry?.phase;
   const label = phase === "encoding" ? "Encoding" : transferPhase(phase) ? "Title" : "Copying";
-  const copying = title
-    ? `<div><dt>${label}</dt><dd>${escapeHtml(title)}</dd></div>`
-    : "";
   const folder = finalFolder(job);
-  const destination = folder
-    ? `<div><dt>Final folder</dt><dd class="path">${escapeHtml(folder)}</dd></div>`
-    : `<div><dt>Final folder</dt><dd>Determined after title selection</dd></div>`;
-  return `<dl class="rip-location">${copying}${destination}</dl>`;
+  return `<dl class="rip-location"><div data-location-title-row${title ? "" : " hidden"}><dt data-location-title-label>${label}</dt><dd data-location-title-value>${escapeHtml(title)}</dd></div><div><dt>Final folder</dt><dd data-location-folder class="${folder ? "path" : ""}">${escapeHtml(folder || "Determined after title selection")}</dd></div></dl>`;
 }
 function driveLabel(job) {
   return driveFor(job)?.device || "Disconnected drive";
@@ -413,24 +426,28 @@ function updateTransferFeedback() {
 
     const activity = transferActivity(job, age);
 
-    row.dataset.activity = activity.kind;
+    if (row.dataset.activity !== activity.kind) {
+      row.dataset.activity = activity.kind;
+    }
 
-    label.textContent = activity.label;
+    setText(label, activity.label);
 
-    $("[data-transfer-detail]", row).textContent = activity.detail;
+    setText($("[data-transfer-detail]", row), activity.detail);
 
     const bounds = row.getBoundingClientRect();
-
-    row.dataset.animating = String(
+    const animating = String(
       activity.kind === "writing" &&
         document.visibilityState === "visible" &&
         bounds.bottom > 0 &&
         bounds.top < innerHeight,
     );
+    if (row.dataset.animating !== animating) {
+      row.dataset.animating = animating;
+    }
 
     if (activity.kind === "stale") {
       for (const metric of $$("[data-live-estimate]", row))
-        metric.textContent = "Awaiting update";
+        setText(metric, "Awaiting update");
     }
   }
 
@@ -468,9 +485,17 @@ function badge(status) {
 }
 
 function connectedOverview(data) {
+  const activeJobs = Array.isArray(data.active_jobs)
+    ? data.active_jobs
+    : Array.isArray(data.jobs)
+      ? data.jobs
+      : [];
   return {
     ...data,
-    drives: data.drives.filter((drive) => drive.online !== false),
+    active_jobs: activeJobs,
+    drives: (data.drives || []).filter((drive) => drive.online !== false),
+    history: data.history || [],
+    totals: data.totals || {},
   };
 }
 
@@ -504,31 +529,103 @@ function renderMetrics(data) {
       : `Up to ${limit} ${limit === 1 ? "job" : "jobs"} at once`
     : "Detailed queue states need a service restart";
 }
+function driveJobFor(data, drive) {
+  return (
+    data.active_jobs.find((j) => j.drive_id === drive.id && j.status !== "needs_review") ||
+    data.active_jobs.find((j) => j.drive_id === drive.id && j.disc_name === drive.disc_name) ||
+    null
+  );
+}
+
+function isDriveJobActive(job) {
+  return Boolean(
+    job &&
+      [
+        "awaiting_start",
+        "queued",
+        "scanning",
+        "ripping",
+        "publishing",
+        "needs_review",
+      ].includes(job.status),
+  );
+}
+
+function driveActionsMarkup(drive, job, active) {
+  return `${job?.status === "queued" ? startNowButton(job) : ""}${!active ? `${drive.disc_name ? `<button class="text-button" data-action="rip" data-drive="${escapeHtml(drive.id)}">Rip now</button>` : ""}<button class="text-button" data-action="eject" data-drive="${escapeHtml(drive.id)}">Open tray</button>` : ""}`;
+}
+
 function renderDrives(data) {
   $("#drive-count").textContent = data.drives.length;
   $("#drive-summary").textContent = data.drives.length
     ? `${data.drives.filter((d) => !d.disc_name).length} empty · ${data.drives.filter((d) => d.disc_name).length} with a disc`
     : "No drives detected";
-  $("#drive-grid").innerHTML = data.drives.length
+  const grid = $("#drive-grid");
+  const key = data.drives.length
+    ? data.drives.map((drive) => drive.id).join("\0")
+    : "__empty__";
+
+  if (appState.renderedKeys.drives === key && data.drives.length) {
+    let patchedAll = true;
+    for (const drive of data.drives) {
+      const row = grid.querySelector(`.drive-row[data-drive="${CSS.escape(drive.id)}"]`);
+      if (!row) {
+        patchedAll = false;
+        break;
+      }
+      const job = driveJobFor(data, drive);
+      const active = isDriveJobActive(job);
+      setText($("[data-drive-heading]", row), `Drive ${drive.device || drive.disc_index}`);
+      const pill = $("[data-drive-pill]", row);
+      if (pill) {
+        const cls = `state-pill ${job?.status || ""}`;
+        if (pill.className !== cls) pill.className = cls;
+        setText(pill, job ? jobStatus(job) : drive.disc_name ? "Disc loaded" : "Empty");
+      }
+      setText($("[data-drive-name]", row), shortDrive(drive));
+      const upgradeEl = $("[data-drive-upgrade]", row);
+      if (upgradeEl) upgradeEl.hidden = !driveUpgrade(drive, job);
+      setText($("[data-drive-full-name]", row), drive.name);
+      setText(
+        $("[data-drive-firmware]", row),
+        drive.firmware_message ||
+          COMPATIBILITY_LABELS[drive.uhd_status] ||
+          "Compatibility not checked",
+      );
+      const actionsEl = $("[data-drive-actions]", row);
+      const actionsKey = `${job?.status === "queued" ? job.id : ""}|${active ? 1 : 0}|${drive.disc_name ? 1 : 0}|${data.runtime?.slot_override_supported ? 1 : 0}`;
+      if (actionsEl && actionsEl.dataset.actionsKey !== actionsKey) {
+        actionsEl.dataset.actionsKey = actionsKey;
+        actionsEl.innerHTML = driveActionsMarkup(drive, job, active);
+      }
+    }
+    if (patchedAll) return;
+  }
+
+  const expandedDrives = [
+    ...grid.querySelectorAll("details[open]"),
+  ].map((el) => el.closest(".drive-row")?.dataset.drive);
+
+  grid.innerHTML = data.drives.length
     ? data.drives
         .map((drive) => {
-          const job = data.active_jobs.find(j => j.drive_id === drive.id && j.status !== "needs_review")
-            || data.active_jobs.find(j => j.drive_id === drive.id && j.disc_name === drive.disc_name);
-          const active =
-            job &&
-            [
-              "awaiting_start",
-              "queued",
-              "scanning",
-              "ripping",
-              "publishing",
-              "needs_review",
-            ].includes(job.status);
+          const job = driveJobFor(data, drive);
+          const active = isDriveJobActive(job);
+          const showUpgrade = Boolean(driveUpgrade(drive, job));
+          const actionsKey = `${job?.status === "queued" ? job.id : ""}|${active ? 1 : 0}|${drive.disc_name ? 1 : 0}|${data.runtime?.slot_override_supported ? 1 : 0}`;
 
-          return `<article class="drive-row" data-drive="${escapeHtml(drive.id)}"><div class="drive-heading"><strong>Drive ${escapeHtml(drive.device || drive.disc_index)}</strong><span class="state-pill ${escapeHtml(job?.status || "")}">${escapeHtml(job ? jobStatus(job) : drive.disc_name ? "Disc loaded" : "Empty")}</span></div><span class="drive-name">${escapeHtml(shortDrive(drive))}</span>${driveUpgrade(drive, job)}<details><summary>Drive details</summary><p>${escapeHtml(drive.name)}</p><p>${escapeHtml(drive.firmware_message || COMPATIBILITY_LABELS[drive.uhd_status] || "Compatibility not checked")}</p></details><div class="drive-actions">${job?.status === "queued" ? startNowButton(job) : ""}${!active ? `${drive.disc_name ? `<button class="text-button" data-action="rip" data-drive="${escapeHtml(drive.id)}">Rip now</button>` : ""}<button class="text-button" data-action="eject" data-drive="${escapeHtml(drive.id)}">Open tray</button>` : ""}</div></article>`;
+          return `<article class="drive-row" data-drive="${escapeHtml(drive.id)}"><div class="drive-heading"><strong data-drive-heading>Drive ${escapeHtml(drive.device || drive.disc_index)}</strong><span class="state-pill ${escapeHtml(job?.status || "")}" data-drive-pill>${escapeHtml(job ? jobStatus(job) : drive.disc_name ? "Disc loaded" : "Empty")}</span></div><span class="drive-name" data-drive-name>${escapeHtml(shortDrive(drive))}</span><p class="drive-upgrade" data-drive-upgrade${showUpgrade ? "" : " hidden"}>4K UHD needs firmware.<br><a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">Check flashing support at trev.bot</a></p><details><summary>Drive details</summary><p data-drive-full-name>${escapeHtml(drive.name)}</p><p data-drive-firmware>${escapeHtml(drive.firmware_message || COMPATIBILITY_LABELS[drive.uhd_status] || "Compatibility not checked")}</p></details><div class="drive-actions" data-drive-actions data-actions-key="${escapeHtml(actionsKey)}">${driveActionsMarkup(drive, job, active)}</div></article>`;
         })
         .join("")
     : `<p class="muted">Connect an optical drive, then refresh. MakeMKV must be able to see it.</p>`;
+
+  appState.renderedKeys.drives = key;
+  expandedDrives.forEach((id) => {
+    if (!id) return;
+    grid
+      .querySelector(`[data-drive="${CSS.escape(id)}"] details`)
+      ?.setAttribute("open", "");
+  });
 }
 function pendingDiscMarkup(job) {
   const choice = appState.pendingTypes.get(job.id) || "auto";
@@ -551,8 +648,139 @@ document.addEventListener("change", (event) => {
   }
 });
 
+function workingJobDisplay(job, data) {
+  const progress = Math.max(0, Math.min(100, (job.progress || 0) * 100));
+  const feedback = jobFeedback(job);
+  const isRip = job.status === "ripping";
+  const encoding = job.telemetry?.phase === "encoding";
+  const encodeProgress =
+    encoding && job.telemetry?.encode_progress != null
+      ? Math.max(0, Math.min(100, Number(job.telemetry.encode_progress) * 100))
+      : progress;
+  const displayProgress = encoding ? encodeProgress : progress;
+  const showProgressBar = isRip || job.status === "scanning" || encoding;
+  const showPercent = (isRip && !feedback.phase) || encoding;
+  const isIndeterminate = !encoding && (job.status === "scanning" || Boolean(feedback.phase));
+  const subtitle = `Drive ${driveLabel(job)}${job.telemetry?.title_count ? ` · Title ${job.telemetry.title_number} of ${job.telemetry.title_count}` : ""}`;
+  const noteText =
+    !data.runtime && job.status === "scanning"
+      ? "Waiting for capacity or reading the disc. This service version cannot distinguish the two."
+      : encoding
+        ? job.telemetry?.title_count
+          ? `Encoding title ${job.telemetry.title_number} of ${job.telemetry.title_count} · ${Math.round(displayProgress)}%`
+          : `Encoding · ${Math.round(displayProgress)}%`
+        : statusCopy(job, progress);
+  const titleName = job.telemetry?.title_name || "";
+  const titleLabel = encoding
+    ? "Encoding"
+    : transferPhase(job.telemetry?.phase)
+      ? "Title"
+      : "Copying";
+  const folder = finalFolder(job);
+  return {
+    progress,
+    displayProgress,
+    feedback,
+    isRip,
+    encoding,
+    showProgressBar,
+    showPercent,
+    isIndeterminate,
+    subtitle,
+    noteText,
+    titleName,
+    titleLabel,
+    folder,
+  };
+}
+
+function patchWorkingJobRow(row, job, data) {
+  const d = workingJobDisplay(job, data);
+  const badgeEl = $("[data-job-badge]", row);
+  if (badgeEl) {
+    const statusKey = d.encoding ? "encoding" : job.status;
+    const cls = `status-pill ${statusKey}`;
+    if (badgeEl.className !== cls) badgeEl.className = cls;
+    setText(badgeEl, humanStatus(statusKey));
+  }
+  setText($("[data-job-title]", row), titleFor(job));
+  setText($("[data-job-subtitle]", row), d.subtitle);
+  const percentEl = $("[data-job-percent-value]", row);
+  if (percentEl && d.showPercent) {
+    setText(percentEl, d.displayProgress.toFixed(1));
+  }
+  const trackEl = $("[data-job-progress]", row);
+  if (trackEl && d.showProgressBar) {
+    const cls = `progress-track${d.isIndeterminate ? " indeterminate" : ""}`;
+    if (trackEl.className !== cls) trackEl.className = cls;
+    const label = titleFor(job);
+    if (trackEl.getAttribute("aria-label") !== label) {
+      trackEl.setAttribute("aria-label", label);
+    }
+    const progressRatio = String(d.displayProgress / 100);
+    if (trackEl.style.getPropertyValue("--progress") !== progressRatio) {
+      trackEl.style.setProperty("--progress", progressRatio);
+    }
+    if (d.isIndeterminate) {
+      trackEl.removeAttribute("aria-valuenow");
+      trackEl.removeAttribute("aria-valuemin");
+      trackEl.removeAttribute("aria-valuemax");
+      const valueText = d.feedback.phase?.label || "Reading disc";
+      if (trackEl.getAttribute("aria-valuetext") !== valueText) {
+        trackEl.setAttribute("aria-valuetext", valueText);
+      }
+    } else {
+      trackEl.removeAttribute("aria-valuetext");
+      const valueNow = d.displayProgress.toFixed(1);
+      if (trackEl.getAttribute("aria-valuenow") !== valueNow) {
+        trackEl.setAttribute("aria-valuenow", valueNow);
+      }
+      if (trackEl.getAttribute("aria-valuemin") !== "0") {
+        trackEl.setAttribute("aria-valuemin", "0");
+      }
+      if (trackEl.getAttribute("aria-valuemax") !== "100") {
+        trackEl.setAttribute("aria-valuemax", "100");
+      }
+    }
+  }
+  const locTitleRow = $("[data-location-title-row]", row);
+  if (locTitleRow) {
+    locTitleRow.hidden = !d.titleName;
+    setText($("[data-location-title-label]", locTitleRow), d.titleLabel);
+    setText($("[data-location-title-value]", locTitleRow), d.titleName);
+  }
+  const locFolder = $("[data-location-folder]", row);
+  if (locFolder) {
+    const cls = d.folder ? "path" : "";
+    if (locFolder.className !== cls) locFolder.className = cls;
+    setText(locFolder, d.folder || "Determined after title selection");
+  }
+  if (d.isRip) {
+    setText($("[data-job-bytes]", row), d.feedback.bytes);
+    setText(
+      $("[data-job-bytes-label]", row),
+      job.telemetry?.bytes_written != null ? "Copied" : "Time ripping",
+    );
+    if (!d.feedback.phase) {
+      setText($("[data-job-speed]", row), d.feedback.speed);
+      setText($("[data-job-eta]", row), d.feedback.eta);
+    }
+  } else {
+    setText($("[data-job-note]", row), d.noteText);
+  }
+  const warningEl = $("[data-job-warning]", row);
+  if (warningEl) {
+    warningEl.hidden = !d.feedback.warning;
+    setText(warningEl, d.feedback.warning || "");
+  }
+}
+
 function renderQueue(data) {
-  $$("[data-action='clear-failed']").forEach(button => button.disabled = !data.runtime?.queue_controls_supported || !data.totals.failed);
+  $$("[data-action='clear-failed']").forEach(
+    (button) =>
+      (button.disabled =
+        !data.runtime?.queue_controls_supported || !data.totals?.failed),
+  );
   $("#service-notice").hidden = Boolean(data.runtime?.queue_controls_supported);
   const sorted = [...data.active_jobs].sort(
     (a, b) => utcDate(a.created_at) - utcDate(b.created_at),
@@ -560,57 +788,150 @@ function renderQueue(data) {
   const waiting = sorted.filter((j) => j.status === "queued");
   const pending = sorted.filter((j) => j.status === "awaiting_start");
   const matching = sorted.filter(needsEpisodeMatching);
-  const working = sorted.filter((j) => !["queued", "awaiting_start"].includes(j.status) && !needsEpisodeMatching(j));
+  const working = sorted.filter(
+    (j) =>
+      !["queued", "awaiting_start"].includes(j.status) &&
+      !needsEpisodeMatching(j),
+  );
   const detail = (job) =>
     `<button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}" aria-label="Details for ${escapeHtml(titleFor(job))}">Details</button>`;
-  $("#queue").innerHTML = !sorted.length
+
+  const queueKey = !sorted.length
+    ? `empty:${appState.preferences?.auto_rip === false ? 1 : 0}`
+    : JSON.stringify({
+        matching: matching.map((j) => [j.id, j.status, titleFor(j), j.error || ""]),
+        pending: pending.map((j) => [
+          j.id,
+          j.status,
+          titleFor(j),
+          j.media_type,
+          driveLabel(j),
+        ]),
+        working: working.map((j) => {
+          const d = workingJobDisplay(j, data);
+          return [
+            j.id,
+            j.status,
+            d.encoding ? 1 : 0,
+            d.showProgressBar ? 1 : 0,
+            d.showPercent ? 1 : 0,
+            d.feedback.phase ? 1 : 0,
+            Boolean(data.runtime),
+          ];
+        }),
+        waiting: waiting.map((j, index) => [
+          index,
+          j.id,
+          j.status,
+          titleFor(j),
+          driveLabel(j),
+          Boolean(data.runtime?.slot_override_supported),
+        ]),
+      });
+
+  const queueEl = $("#queue");
+  if (appState.renderedKeys.queue === queueKey && working.length) {
+    let patchedAll = true;
+    for (const job of working) {
+      const row = queueEl.querySelector(`.job-row[data-job="${CSS.escape(job.id)}"]`);
+      if (!row) {
+        patchedAll = false;
+        break;
+      }
+      patchWorkingJobRow(row, job, data);
+    }
+    if (patchedAll) {
+      renderQueueLists(data, detail);
+      return;
+    }
+  } else if (appState.renderedKeys.queue === queueKey && !working.length) {
+    renderQueueLists(data, detail);
+    return;
+  }
+
+  queueEl.innerHTML = !sorted.length
     ? `<div class="empty-state"><strong>Ready for the next disc</strong><p>${appState.preferences?.auto_rip === false ? "Automatic ripping is off. Loaded discs appear here with a Start button." : "Insert a DVD or Blu-ray. Its scan and rip will appear here automatically."}</p></div>`
-    : `${matching.length ? `<div class="group-heading matching-heading"><strong>Needs episode matching</strong><span>${matching.length} ${matching.length === 1 ? "rip" : "rips"} held outside the TV folder</span></div><div class="waiting-list">${matching.map(job => `<article class="pending-row matching-row"><div><h3>${escapeHtml(titleFor(job))}</h3><p>Ripping finished. Match each file before it enters your TV library.</p>${job.error ? `<p class="form-error">${escapeHtml(problemCopy(job.error)[0])}</p>` : ""}</div><div class="job-actions">${detail(job)}<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">Match episodes</button></div></article>`).join("")}</div>` : ""}${pending.length ? `<div class="group-heading"><strong>Ready to start</strong><span>Media type is detected automatically</span></div><div class="waiting-list">${pending.map(pendingDiscMarkup).join("")}</div>` : ""}${
+    : `${matching.length ? `<div class="group-heading matching-heading"><strong>Needs episode matching</strong><span>${matching.length} ${matching.length === 1 ? "rip" : "rips"} held outside the TV folder</span></div><div class="waiting-list">${matching.map((job) => `<article class="pending-row matching-row"><div><h3>${escapeHtml(titleFor(job))}</h3><p>Ripping finished. Match each file before it enters your TV library.</p>${job.error ? `<p class="form-error">${escapeHtml(problemCopy(job.error)[0])}</p>` : ""}</div><div class="job-actions">${detail(job)}<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">Match episodes</button></div></article>`).join("")}</div>` : ""}${pending.length ? `<div class="group-heading"><strong>Ready to start</strong><span>Media type is detected automatically</span></div><div class="waiting-list">${pending.map(pendingDiscMarkup).join("")}</div>` : ""}${
         working.length
           ? `<div class="group-heading"><strong>In progress</strong><span>${working.length} ${working.length === 1 ? "job" : "jobs"}</span></div><div class="running-list">${working
               .map((job) => {
-                const progress = Math.max(
-                  0,
-                  Math.min(100, (job.progress || 0) * 100),
-                );
-                const f = jobFeedback(job);
-                const isRip = job.status === "ripping";
-                const encoding = job.telemetry?.phase === "encoding";
-                const estimates = f.phase ? "" : `<div><strong data-live-estimate>${escapeHtml(f.speed)}</strong>Write speed</div><div><strong data-live-estimate>${escapeHtml(f.eta)}</strong>Estimated remaining</div>`;
+                const d = workingJobDisplay(job, data);
+                const statusKey = d.encoding ? "encoding" : job.status;
+                const estimates = d.feedback.phase
+                  ? ""
+                  : `<div><strong data-live-estimate data-job-speed>${escapeHtml(d.feedback.speed)}</strong>Write speed</div><div><strong data-live-estimate data-job-eta>${escapeHtml(d.feedback.eta)}</strong>Estimated remaining</div>`;
 
-                return `<article class="job-row" data-job="${escapeHtml(job.id)}"><div class="job-top"><div class="job-title">${badge(encoding ? "encoding" : job.status)}<h3>${escapeHtml(titleFor(job))}</h3><p>Drive ${escapeHtml(driveLabel(job))}${job.telemetry?.title_count ? ` · Title ${job.telemetry.title_number} of ${job.telemetry.title_count}` : ""}</p></div>${isRip && !f.phase ? `<div class="job-percent">${progress.toFixed(1)}<small>%</small></div>` : ""}</div>${isRip || job.status === "scanning" ? `<div class="progress-track ${job.status === "scanning" || f.phase ? "indeterminate" : ""}" role="progressbar" aria-label="${escapeHtml(titleFor(job))}" ${isRip && !f.phase ? `aria-valuenow="${progress.toFixed(1)}" aria-valuemin="0" aria-valuemax="100"` : `aria-valuetext="${f.phase?.label || "Reading disc"}"`} style="--progress:${progress / 100}"><span></span></div>` : ""}${transferMarkup(job)}${ripLocation(job)}<div class="job-bottom">${isRip ? `<div class="job-measures"><div><strong>${escapeHtml(f.bytes)}</strong>${job.telemetry?.bytes_written != null ? "Copied" : "Time ripping"}</div>${estimates}</div>` : `<p class="job-note">${escapeHtml(!data.runtime && job.status === "scanning" ? "Waiting for capacity or reading the disc. This service version cannot distinguish the two." : encoding ? `Encoding title ${job.telemetry.title_number} of ${job.telemetry.title_count} · ${Math.round((job.telemetry.encode_progress || 0) * 100)}%` : statusCopy(job, progress))}</p>`}<div class="job-actions">${detail(job)}${job.status === "needs_review" ? `<button class="mini-button" data-action="review" data-job="${escapeHtml(job.id)}">${reviewAction(job)}</button>` : `<button class="mini-button button-danger" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel</button>`}</div></div>${readWarningMarkup(f)}</article>`;
+                return `<article class="job-row" data-job="${escapeHtml(job.id)}"><div class="job-top"><div class="job-title"><span class="status-pill ${escapeHtml(statusKey)}" data-job-badge>${escapeHtml(humanStatus(statusKey))}</span><h3 data-job-title>${escapeHtml(titleFor(job))}</h3><p data-job-subtitle>${escapeHtml(d.subtitle)}</p></div>${d.showPercent ? `<div class="job-percent" data-job-percent><span data-job-percent-value>${d.displayProgress.toFixed(1)}</span><small>%</small></div>` : ""}</div>${d.showProgressBar ? `<div class="progress-track${d.isIndeterminate ? " indeterminate" : ""}" data-job-progress role="progressbar" aria-label="${escapeHtml(titleFor(job))}" ${d.isIndeterminate ? `aria-valuetext="${escapeHtml(d.feedback.phase?.label || "Reading disc")}"` : `aria-valuenow="${d.displayProgress.toFixed(1)}" aria-valuemin="0" aria-valuemax="100"`} style="--progress:${d.displayProgress / 100}"><span></span></div>` : ""}${transferMarkup(job)}${ripLocation(job)}<div class="job-bottom">${d.isRip ? `<div class="job-measures"><div><strong data-job-bytes>${escapeHtml(d.feedback.bytes)}</strong><span data-job-bytes-label>${job.telemetry?.bytes_written != null ? "Copied" : "Time ripping"}</span></div>${estimates}</div>` : `<p class="job-note" data-job-note>${escapeHtml(d.noteText)}</p>`}<div class="job-actions">${detail(job)}${job.status === "needs_review" ? `<button class="mini-button" data-action="review" data-job="${escapeHtml(job.id)}">${reviewAction(job)}</button>` : `<button class="mini-button button-danger" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel</button>`}</div></div><p class="job-note warning" data-job-warning${d.feedback.warning ? "" : " hidden"}>${escapeHtml(d.feedback.warning)}</p></article>`;
               })
               .join("")}</div>`
           : ""
       }${waiting.length ? `<div class="group-heading"><strong>Waiting</strong><span>Starts as slots open</span></div><div class="waiting-list">${waiting.map((job, index) => `<article class="waiting-row"><span class="queue-position">${index + 1}</span><div><h3>${escapeHtml(titleFor(job))}</h3><p>Drive ${escapeHtml(driveLabel(job))} · Waiting for a free slot</p></div><div class="job-actions">${startNowButton(job)}${detail(job)}<button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Remove</button></div></article>`).join("")}</div>` : ""}`;
+  appState.renderedKeys.queue = queueKey;
+  renderQueueLists(data, detail);
+}
 
-  const failures = data.history
+function renderQueueLists(data, detail) {
+  const failures = (data.history || [])
     .filter((j) => j.status === "failed")
     .slice(0, 2);
   $("#attention-section").hidden = !failures.length;
-  $("#attention-list").innerHTML = failures
-    .map(
-      (job) =>
-        `<article class="result-row"><div>${badge("failed")}<h3>${escapeHtml(titleFor(job))}</h3><p>${escapeHtml(problemCopy(job.error)[0])} · ${escapeHtml(relativeTime(job.completed_at))}</p></div><div class="job-actions">${detail(job)}<button class="text-button" data-action="dismiss-failed" ${data.runtime?.queue_controls_supported ? "" : "disabled"} data-job="${escapeHtml(job.id)}" aria-label="Clear failure for ${escapeHtml(titleFor(job))}">Clear</button></div></article>`,
-    )
-    .join("");
-  const completed = data.history
+  const attentionKey = JSON.stringify(
+    failures.map((j) => [
+      j.id,
+      titleFor(j),
+      j.error || "",
+      Boolean(data.runtime?.queue_controls_supported),
+    ]),
+  );
+  const attentionList = $("#attention-list");
+  if (appState.renderedKeys.attention === attentionKey) {
+    failures.forEach((job) => {
+      const meta = attentionList.querySelector(
+        `[data-attention-meta="${CSS.escape(job.id)}"]`,
+      );
+      if (meta) {
+        meta.textContent = `${problemCopy(job.error)[0]} · ${relativeTime(job.completed_at)}`;
+      }
+    });
+  } else {
+    attentionList.innerHTML = failures
+      .map(
+        (job) =>
+          `<article class="result-row"><div>${badge("failed")}<h3>${escapeHtml(titleFor(job))}</h3><p data-attention-meta="${escapeHtml(job.id)}">${escapeHtml(problemCopy(job.error)[0])} · ${escapeHtml(relativeTime(job.completed_at))}</p></div><div class="job-actions">${detail(job)}<button class="text-button" data-action="dismiss-failed" ${data.runtime?.queue_controls_supported ? "" : "disabled"} data-job="${escapeHtml(job.id)}" aria-label="Clear failure for ${escapeHtml(titleFor(job))}">Clear</button></div></article>`,
+      )
+      .join("");
+    appState.renderedKeys.attention = attentionKey;
+  }
+
+  const completed = (data.history || [])
     .filter((j) => j.status === "complete")
     .slice(0, 3);
-  $("#completed-list").innerHTML = completed.length
-    ? completed
-        .map(
-          (job) =>
-            `<article class="result-row">${
-              appState.preferences?.artwork_enabled
-                ? appState.failedArtworkIds.has(job.id)
-                  ? `<span class="poster-thumb missing" aria-hidden="true"></span>`
-                  : `<img class="poster-thumb" data-artwork-job="${escapeHtml(job.id)}" src="/api/jobs/${escapeHtml(job.id)}/artwork" alt="" loading="lazy">`
-                : ""
-            }<div>${badge("complete")}<h3>${escapeHtml(titleFor(job))}</h3><span class="path">${escapeHtml(job.final_path)}</span>${job.integration ? `<p class="field-help">${escapeHtml(job.integration.message)}</p>` : ""}</div>${detail(job)}</article>`,
-        )
-        .join("")
-    : `<p class="muted">No completed rips yet. Saved files and their locations will appear here.</p>`;
+  const completedKey = JSON.stringify(
+    completed.map((j) => [
+      j.id,
+      titleFor(j),
+      j.final_path || "",
+      j.integration?.message || "",
+      Boolean(appState.preferences?.artwork_enabled),
+    ]),
+  );
+  if (appState.renderedKeys.completed !== completedKey) {
+    $("#completed-list").innerHTML = completed.length
+      ? completed
+          .map(
+            (job) =>
+              `<article class="result-row">${
+                appState.preferences?.artwork_enabled
+                  ? appState.failedArtworkIds.has(job.id)
+                    ? `<span class="poster-thumb missing" aria-hidden="true"></span>`
+                    : `<img class="poster-thumb" data-artwork-job="${escapeHtml(job.id)}" src="/api/jobs/${escapeHtml(job.id)}/artwork" alt="" loading="lazy">`
+                  : ""
+              }<div>${badge("complete")}<h3>${escapeHtml(titleFor(job))}</h3><span class="path">${escapeHtml(job.final_path)}</span>${job.integration ? `<p class="field-help">${escapeHtml(job.integration.message)}</p>` : ""}</div>${detail(job)}</article>`,
+          )
+          .join("")
+      : `<p class="muted">No completed rips yet. Saved files and their locations will appear here.</p>`;
+    appState.renderedKeys.completed = completedKey;
+  }
 }
 
 function renderActivity() {
@@ -730,53 +1051,189 @@ function scheduleActivityHydration() {
 }
 
 function renderHistory(data) {
+  if (appState.view !== "history") return;
   const filter = $("#history-filter").value,
     query = $("#history-search").value.toLowerCase();
-  const jobs = data.history.filter(
+  const jobs = (data.history || []).filter(
     (j) =>
       (filter === "all" || j.status === filter) &&
       `${titleFor(j)} ${j.disc_name}`.toLowerCase().includes(query),
   );
-  $("#history-body").innerHTML = jobs.length
+  const key = JSON.stringify([
+    filter,
+    query,
+    jobs.map((job) => [
+      job.id,
+      job.status,
+      titleFor(job),
+      job.disc_name || "",
+      job.final_path || "",
+      job.error || "",
+      job.integration?.message || "",
+      needsEpisodeMatching(job) ? 1 : 0,
+    ]),
+  ]);
+  const tbody = $("#history-body");
+  if (appState.renderedKeys.history === key) {
+    for (const job of jobs) {
+      const cell = tbody.querySelector(
+        `[data-history-time="${CSS.escape(job.id)}"]`,
+      );
+      if (cell) {
+        cell.textContent = relativeTime(job.completed_at || job.created_at);
+      }
+    }
+    return;
+  }
+  tbody.innerHTML = jobs.length
     ? jobs
         .map(
           (job) =>
-            `<tr><td><strong>${escapeHtml(titleFor(job))}</strong><small>${escapeHtml(job.disc_name)}</small></td><td>${needsEpisodeMatching(job) ? '<span class="state-pill needs_review">Needs episode matching</span>' : badge(job.status)}${job.integration ? `<small>${escapeHtml(job.integration.message)}</small>` : ""}</td><td>${job.status === "complete" ? `<span class="path">${escapeHtml(job.final_path)}</span>` : escapeHtml(job.status === "failed" ? problemCopy(job.error)[0] : job.status === "cancelled" ? "Stopped · any partial files remain in staging" : "Awaiting review")}</td><td>${escapeHtml(relativeTime(job.completed_at || job.created_at))}</td><td><button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}">Details</button></td></tr>`,
+            `<tr data-history-job="${escapeHtml(job.id)}"><td><strong>${escapeHtml(titleFor(job))}</strong><small>${escapeHtml(job.disc_name)}</small></td><td>${needsEpisodeMatching(job) ? '<span class="state-pill needs_review">Needs episode matching</span>' : badge(job.status)}${job.integration ? `<small>${escapeHtml(job.integration.message)}</small>` : ""}</td><td>${job.status === "complete" ? `<span class="path">${escapeHtml(job.final_path)}</span>` : escapeHtml(job.status === "failed" ? problemCopy(job.error)[0] : job.status === "cancelled" ? "Stopped · any partial files remain in staging" : "Awaiting review")}</td><td data-history-time="${escapeHtml(job.id)}">${escapeHtml(relativeTime(job.completed_at || job.created_at))}</td><td><button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}">Details</button></td></tr>`,
         )
         .join("")
     : '<tr><td colspan="5">No matching jobs.</td></tr>';
+  appState.renderedKeys.history = key;
 }
 
-function render(data) {
-  appState.lastSnapshotAt = Date.now();
-
-  const ids = new Set(data.active_jobs.map((job) => job.id));
-
-  for (const id of appState.writeObservations.keys())
-    if (!ids.has(id)) appState.writeObservations.delete(id);
-
-  for (const job of data.active_jobs) {
+function recordWriteObservations(jobs, now, prune = true) {
+  if (prune) {
+    const ids = new Set(jobs.map((job) => job.id));
+    for (const id of appState.writeObservations.keys()) {
+      if (!ids.has(id)) appState.writeObservations.delete(id);
+    }
+  }
+  for (const job of jobs) {
     const telemetry = job.telemetry || {};
-
     const observed = observeWrite(
       appState.writeObservations.get(job.id),
       telemetry,
-      appState.lastSnapshotAt,
+      now,
     );
-
     if (observed) {
       appState.writeObservations.set(job.id, observed);
-
-      if (observed.at != null)
+      if (observed.at != null) {
         job.telemetry = {
           ...telemetry,
           seconds_since_write: Math.max(
             telemetry.seconds_since_write || 0,
-            (appState.lastSnapshotAt - observed.at) / 1000,
+            (now - observed.at) / 1000,
           ),
         };
+      }
     }
   }
+}
+
+function mergeTelemetryPayload(overview, frame) {
+  const incoming = Array.isArray(frame?.jobs) ? frame.jobs : [];
+  const activeJobs = Array.isArray(overview?.active_jobs)
+    ? overview.active_jobs
+    : [];
+  const byId = new Map(activeJobs.map((job) => [job.id, job]));
+  const missingIds = [];
+  for (const patch of incoming) {
+    if (!patch || !byId.has(patch.id)) {
+      missingIds.push(patch?.id);
+    }
+  }
+  if (missingIds.length) {
+    return { matched: false, missingIds, updatedJobs: [], statusChanged: false };
+  }
+  if (frame.server_time) {
+    overview.server_time = frame.server_time;
+  }
+  const updatedJobs = [];
+  let statusChanged = false;
+  for (const patch of incoming) {
+    const existing = byId.get(patch.id);
+    if (patch.status !== undefined && patch.status !== existing.status) {
+      statusChanged = true;
+    }
+    if (patch.status !== undefined) existing.status = patch.status;
+    if (patch.progress !== undefined) existing.progress = patch.progress;
+    if (patch.telemetry !== undefined) {
+      existing.telemetry = {
+        ...(existing.telemetry || {}),
+        ...(patch.telemetry || {}),
+      };
+    }
+    for (const [key, value] of Object.entries(patch)) {
+      if (
+        key !== "id" &&
+        key !== "status" &&
+        key !== "progress" &&
+        key !== "telemetry" &&
+        value !== undefined
+      ) {
+        existing[key] = value;
+      }
+    }
+    updatedJobs.push(existing);
+  }
+  return { matched: true, missingIds: [], updatedJobs, statusChanged };
+}
+
+function applyTelemetryFrame(frame) {
+  const now = Date.now();
+  appState.lastSnapshotAt = now;
+  const result = mergeTelemetryPayload(appState.overview, frame);
+  if (!result.matched) {
+    if (!appState.syncInFlight) {
+      appState.syncInFlight = true;
+      refresh()
+        .catch(() => {})
+        .finally(() => {
+          appState.syncInFlight = false;
+        });
+    }
+    return result;
+  }
+  recordWriteObservations(result.updatedJobs, now, false);
+  notifyChanges(appState.overview);
+  renderMetrics(appState.overview);
+  if (appState.view === "queue") {
+    if (result.statusChanged) {
+      renderDrives(appState.overview);
+    }
+    renderQueue(appState.overview);
+    updateTransferFeedback();
+  }
+  if (appState.detailJobId) {
+    const updated = result.updatedJobs.find(
+      (job) => job.id === appState.detailJobId,
+    );
+    if (updated) {
+      const cached = appState.activityJobs.get(updated.id);
+      const merged = cached
+        ? {
+            ...cached,
+            status: updated.status,
+            progress: updated.progress,
+            telemetry: updated.telemetry,
+          }
+        : updated;
+      if (cached) appState.activityJobs.set(updated.id, merged);
+      if (!patchJobDetail(merged)) {
+        renderJobDetail(merged);
+      }
+    }
+  }
+  return result;
+}
+
+function handleSocketMessage(payload) {
+  if (payload?.type === "telemetry") {
+    return applyTelemetryFrame(payload);
+  }
+  render(payload);
+  return { matched: true, fullOverview: true };
+}
+
+function render(data) {
+  appState.lastSnapshotAt = Date.now();
+  const connected = connectedOverview(data);
+  recordWriteObservations(connected.active_jobs, appState.lastSnapshotAt, true);
 
   const focused = document.activeElement;
   const restore =
@@ -787,24 +1244,17 @@ function render(data) {
           drive: focused.dataset.drive,
         }
       : null;
-  const expandedDrives = [
-    ...document.querySelectorAll("#drive-grid details[open]"),
-  ].map((el) => el.closest(".drive-row")?.dataset.drive);
-  const connected = connectedOverview(data);
+
   notifyChanges(connected);
   appState.overview = connected;
   renderMetrics(connected);
-  renderDrives(connected);
-  renderQueue(connected);
-
-  updateTransferFeedback();
-
-  renderHistory(connected);
-  expandedDrives.forEach((id) =>
-    document
-      .querySelector(`#drive-grid [data-drive="${CSS.escape(id)}"] details`)
-      ?.setAttribute("open", ""),
-  );
+  if (appState.view === "queue") {
+    renderDrives(connected);
+    renderQueue(connected);
+    updateTransferFeedback();
+  } else if (appState.view === "history") {
+    renderHistory(connected);
+  }
   if (restore && !focused.isConnected) {
     const selector = `[data-action="${CSS.escape(restore.action)}"]${restore.job ? `[data-job="${CSS.escape(restore.job)}"]` : `[data-drive="${CSS.escape(restore.drive)}"]`}`;
     document.querySelector(selector)?.focus({ preventScroll: true });
@@ -860,7 +1310,7 @@ function connect() {
   socket.addEventListener("message", (event) => {
     if (generation !== appState.socketGeneration) return;
     try {
-      render(JSON.parse(event.data));
+      handleSocketMessage(JSON.parse(event.data));
       setConnection(
         "online",
         "Live",
@@ -922,6 +1372,51 @@ async function refresh() {
   }
 }
 
+function detailProgressText(job, feedback) {
+  if (job.status === "queued") return "Waiting for a slot";
+  if (job.status === "scanning") return "Reading disc";
+  if (job.telemetry?.phase === "encoding") {
+    const pct =
+      job.telemetry.encode_progress != null
+        ? Math.max(0, Math.min(100, Number(job.telemetry.encode_progress) * 100))
+        : Math.max(0, Math.min(100, (job.progress || 0) * 100));
+    return `Encoding · ${pct.toFixed(1)}%`;
+  }
+  return feedback.phase?.label || `${((job.progress || 0) * 100).toFixed(1)}%`;
+}
+
+function patchJobDetail(job) {
+  const body = $("#job-dialog-body");
+  if (
+    !body ||
+    body.dataset.detailJob !== job.id ||
+    appState.detailStatus !== `${job.status}|${job.telemetry?.phase || ""}`
+  ) {
+    return false;
+  }
+  const f = jobFeedback(job);
+  setText($("[data-detail-progress]", body), detailProgressText(job, f));
+  setText(
+    $("[data-detail-elapsed]", body),
+    needsEpisodeMatching(job)
+      ? "Not published"
+      : job.completed_at
+        ? relativeTime(job.completed_at)
+        : elapsedTime(job.started_at),
+  );
+  if (!f.phase) {
+    setText($("[data-detail-speed]", body), f.speed);
+    setText($("[data-detail-eta]", body), f.eta);
+  }
+  setText($("[data-detail-written]", body), f.bytes);
+  const warningEl = $("[data-detail-warning]", body);
+  if (warningEl) {
+    warningEl.hidden = !f.warning;
+    setText(warningEl, f.warning || "");
+  }
+  return true;
+}
+
 function renderJobDetail(job) {
   const body = $("#job-dialog-body");
   const openSummaries = new Set(
@@ -932,12 +1427,22 @@ function renderJobDetail(job) {
   const f = jobFeedback(job),
     problem = problemCopy(job.error);
   const selected = (job.titles || []).filter((t) => t.selected);
-  const liveJob = appState.overview.active_jobs.find(j => j.id === job.id);
-  const destination = job.final_path || finalFolder({...liveJob, ...job, destination_folder: job.destination_folder || liveJob?.destination_folder});
-  const estimates = f.phase ? "" : `<div><span>Write speed</span><strong>${escapeHtml(f.speed)}</strong></div><div><span>Estimated remaining</span><strong>${escapeHtml(f.eta)}</strong></div>`;
+  const liveJob = appState.overview.active_jobs.find((j) => j.id === job.id);
+  const destination =
+    job.final_path ||
+    finalFolder({
+      ...liveJob,
+      ...job,
+      destination_folder: job.destination_folder || liveJob?.destination_folder,
+    });
+  const estimates = f.phase
+    ? ""
+    : `<div><span>Write speed</span><strong data-detail-speed>${escapeHtml(f.speed)}</strong></div><div><span>Estimated remaining</span><strong data-detail-eta>${escapeHtml(f.eta)}</strong></div>`;
   $("#job-dialog-title").textContent = titleFor(job);
+  body.dataset.detailJob = job.id;
+  appState.detailStatus = `${job.status}|${job.telemetry?.phase || ""}`;
   body.innerHTML =
-    `${needsEpisodeMatching(job) ? '<span class="state-pill needs_review">Needs episode matching</span>' : badge(job.status)}<div class="detail-stats"><div><span>Drive</span><strong>${escapeHtml(driveLabel(job))}</strong></div><div><span>Progress</span><strong>${job.status === "queued" ? "Waiting for a slot" : job.status === "scanning" ? "Reading disc" : f.phase?.label || `${((job.progress || 0) * 100).toFixed(1)}%`}</strong></div><div><span>${needsEpisodeMatching(job) ? "Library status" : job.completed_at ? "Finished" : "Time ripping"}</span><strong>${escapeHtml(needsEpisodeMatching(job) ? "Not published" : job.completed_at ? relativeTime(job.completed_at) : elapsedTime(job.started_at))}</strong></div></div>${job.error ? `<div class="error-summary"><strong>${escapeHtml(problem[0])}</strong><p>${escapeHtml(problem[1])}</p></div>` : ""}${f.phase ? `<p class="job-note">${escapeHtml(f.phase.detail)}</p>` : ""}${job.status === "ripping" ? `<div class="detail-stats">${estimates}<div><span>Written</span><strong>${escapeHtml(f.bytes)}</strong></div></div>` : ""}<section class="detail-block"><h3>${job.final_path ? "Saved location" : "Final destination"}</h3><p class="path">${escapeHtml(destination || "Determined after the disc scan")}</p>${job.stage_path && !job.final_path ? `<details><summary>Temporary staging location</summary><p class="path">${escapeHtml(job.stage_path)}</p></details>` : ""}</section>${readWarningMarkup(f)}<section class="detail-block"><h3>Selected titles · ${selected.length}</h3><div class="detail-list">${selected.length ? selected.map((t) => `<div><strong>${escapeHtml(t.name || `Title ${t.title_index}`)}</strong><small>Title ${t.title_index} · ${escapeHtml(t.playlist || "Source unavailable")} · ${escapeHtml(formatDuration(t.duration_seconds))} · ${escapeHtml(formatBytes(t.size_bytes))}${t.ripped_path ? " · saved" : ""}</small></div>`).join("") : `<p class="detail-empty">${job.status === "queued" ? "Title selection begins when a slot opens." : job.status === "failed" ? "The disc scan did not return usable titles." : "Titles appear after the disc scan finishes."}</p>`}</div></section>${typeof integrationSummary === "function" ? integrationSummary(job) : ""}<section class="detail-block"><h3>Recent events</h3><div class="detail-list">${(
+    `${needsEpisodeMatching(job) ? '<span class="state-pill needs_review">Needs episode matching</span>' : badge(job.telemetry?.phase === "encoding" ? "encoding" : job.status)}<div class="detail-stats"><div><span>Drive</span><strong>${escapeHtml(driveLabel(job))}</strong></div><div><span>Progress</span><strong data-detail-progress>${escapeHtml(detailProgressText(job, f))}</strong></div><div><span>${needsEpisodeMatching(job) ? "Library status" : job.completed_at ? "Finished" : "Time ripping"}</span><strong data-detail-elapsed>${escapeHtml(needsEpisodeMatching(job) ? "Not published" : job.completed_at ? relativeTime(job.completed_at) : elapsedTime(job.started_at))}</strong></div></div>${job.error ? `<div class="error-summary"><strong>${escapeHtml(problem[0])}</strong><p>${escapeHtml(problem[1])}</p></div>` : ""}${f.phase ? `<p class="job-note">${escapeHtml(f.phase.detail)}</p>` : ""}${job.status === "ripping" ? `<div class="detail-stats">${estimates}<div><span>Written</span><strong data-detail-written>${escapeHtml(f.bytes)}</strong></div></div>` : ""}<section class="detail-block"><h3>${job.final_path ? "Saved location" : "Final destination"}</h3><p class="path">${escapeHtml(destination || "Determined after the disc scan")}</p>${job.stage_path && !job.final_path ? `<details><summary>Temporary staging location</summary><p class="path">${escapeHtml(job.stage_path)}</p></details>` : ""}</section><p class="job-note warning" data-detail-warning${f.warning ? "" : " hidden"}>${escapeHtml(f.warning)}</p><section class="detail-block"><h3>Selected titles · ${selected.length}</h3><div class="detail-list">${selected.length ? selected.map((t) => `<div><strong>${escapeHtml(t.name || `Title ${t.title_index}`)}</strong><small>Title ${t.title_index} · ${escapeHtml(t.playlist || "Source unavailable")} · ${escapeHtml(formatDuration(t.duration_seconds))} · ${escapeHtml(formatBytes(t.size_bytes))}${t.ripped_path ? " · saved" : ""}</small></div>`).join("") : `<p class="detail-empty">${job.status === "queued" ? "Title selection begins when a slot opens." : job.status === "failed" ? "The disc scan did not return usable titles." : "Titles appear after the disc scan finishes."}</p>`}</div></section>${typeof integrationSummary === "function" ? integrationSummary(job) : ""}<section class="detail-block"><h3>Recent events</h3><div class="detail-list">${(
       job.events || []
     )
       .slice(0, 8)
@@ -958,9 +1463,12 @@ function renderJobDetail(job) {
 
 async function openJobDetail(jobId) {
   appState.detailJobId = jobId;
+  appState.detailStatus = null;
   const request = ++appState.detailRequest;
   $("#job-dialog-title").textContent = "Loading…";
-  $("#job-dialog-body").innerHTML = `<p class="dialog-copy">Loading job…</p>`;
+  const body = $("#job-dialog-body");
+  body.dataset.detailJob = "";
+  body.innerHTML = `<p class="dialog-copy">Loading job…</p>`;
   const dialog = $("#job-dialog");
   if (!dialog.open) dialog.showModal();
   const job = await api(`/api/jobs/${jobId}`);
@@ -1305,6 +1813,12 @@ async function showView(view) {
     else el.removeAttribute("aria-current");
   });
   document.title = `OpenRipper · ${view === "queue" ? "Rip queue" : view.charAt(0).toUpperCase() + view.slice(1)}`;
+  if (view === "queue") {
+    renderDrives(appState.overview);
+    renderQueue(appState.overview);
+    updateTransferFeedback();
+  }
+  if (view === "history") renderHistory(appState.overview);
   if (view === "activity") hydrateActivity();
   if (view === "settings") await loadSettings();
 }
