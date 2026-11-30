@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
 
-from .compatibility import CompatibilityInfo, parse_compatibility_info
+from .compatibility import CompatibilityInfo, is_uhd_capable, parse_compatibility_info
 
 ProgressCallback = Callable[[float, str], Awaitable[None]]
 
@@ -334,6 +334,14 @@ class MakeMKVBackend:
         self.binary = binary
         self.sdf_path = sdf_path
         self.settings = settings
+        self._libredrive_devices: set[str] = set()
+
+    def libredrive_confirmed(self, device: str) -> bool:
+        return device in self._libredrive_devices
+
+    def _record_libredrive_output(self, device: str, text: str) -> None:
+        if device and "using libredrive mode" in text.casefold():
+            self._libredrive_devices.add(device)
 
     async def _capture(
         self,
@@ -407,6 +415,7 @@ class MakeMKVBackend:
             timeout=DISC_SCAN_TIMEOUT,
             accept_successful_title_scan=True,
         )
+        self._record_libredrive_output(device, output)
         titles = parse_titles(output)
         if not titles:
             messages = [line for line in output.splitlines() if line.startswith("MSG:")]
@@ -471,6 +480,7 @@ class MakeMKVBackend:
                 async for raw_line in process.stdout:
                     line = raw_line.decode(errors="replace").rstrip()
                     output_log.write(f"{line}\n")
+                    self._record_libredrive_output(device, line)
                     messages.append(line)
                     messages = messages[-30:]
                     if line.startswith("MSG:2003,"):
@@ -539,6 +549,18 @@ class MakeMKVBackend:
         if return_code:
             raise MakeMKVError(f"Unable to open the tray for {device}")
 
+    def _resolve_sdf_path(self) -> Path | None:
+        candidates: list[Path] = []
+        if self.sdf_path and self.sdf_path.is_file():
+            candidates.append(self.sdf_path)
+        user_dir = Path.home() / ".MakeMKV"
+        if user_dir.is_dir():
+            for pattern in ("sdf.bin", "sdf_*.bin"):
+                candidates.extend(path for path in user_dir.glob(pattern) if path.is_file())
+        if not candidates:
+            return None
+        return max(candidates, key=lambda path: path.stat().st_mtime)
+
     async def compatibility_info(
         self, device: str, product_hint: str = ""
     ) -> CompatibilityInfo:
@@ -546,8 +568,9 @@ class MakeMKVBackend:
             raise MakeMKVError("No optical device path is available for compatibility check")
         arguments = ["f"]
         # Windows MakeMKV locates its own SDF; only pass one that exists.
-        if self.sdf_path and self.sdf_path.is_file():
-            arguments.extend(["-f", str(self.sdf_path)])
+        sdf = self._resolve_sdf_path()
+        if sdf is not None:
+            arguments.extend(["-f", str(sdf)])
         arguments.extend(["-d", device, "--info"])
         output = await self._capture(
             *arguments, operation="drive compatibility check", timeout=COMPATIBILITY_TIMEOUT
@@ -560,12 +583,21 @@ class MakeMKVBackend:
             except OSError:
                 return ""
 
-        return parse_compatibility_info(
+        info = parse_compatibility_info(
             output,
             manufacturer=read_identity("vendor"),
             product=read_identity("model") or product_hint,
             revision=read_identity("rev"),
         )
+        if (
+            self.libredrive_confirmed(device)
+            and info.status in ("needs_firmware", "unknown")
+            and is_uhd_capable(info.product or product_hint, info.platform)
+        ):
+            info.libredrive_status = info.libredrive_status or "Enabled"
+            info.status = "ready"
+            info.message = "Rips 4K UHD, Blu-ray and DVD"
+        return info
 
 
 class SimulationBackend:

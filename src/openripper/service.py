@@ -22,6 +22,7 @@ from .artwork import (
     save_thumbnail,
     verify_video,
 )
+from .compatibility import is_uhd_capable
 from .config import Settings
 from .db import Database, now_iso
 from .discovery import optical_hotplug_events, optical_media_labels
@@ -590,6 +591,22 @@ class RipperService:
                 await self.broadcast()
             raise
 
+    def _confirm_libredrive_if_observed(self, drive: DriveInfo) -> None:
+        check = getattr(self.backend, "libredrive_confirmed", None)
+        if not callable(check) or not check(drive.device):
+            return
+        if not is_uhd_capable(drive.name):
+            return
+        row = self.database.fetchone("SELECT uhd_status FROM drives WHERE id=?", (drive.id,))
+        if row and row["uhd_status"] == "ready":
+            return
+        self.database.update_drive(
+            drive.id,
+            libredrive_status="Enabled",
+            uhd_status="ready",
+            firmware_message="Rips 4K UHD, Blu-ray and DVD",
+        )
+
     async def _process_job(
         self, job_id: str, drive: DriveInfo, *, media_type: str | None = None
     ) -> None:
@@ -597,6 +614,7 @@ class RipperService:
             self.database.update_job(job_id, status="scanning")
             await self.broadcast()
             titles = await self.backend.scan_disc(drive.device)
+            self._confirm_libredrive_if_observed(drive)
             if not titles:
                 raise MakeMKVError("MakeMKV found no usable titles on the disc")
             fingerprint = fingerprint_disc(drive.disc_name, titles)
@@ -1610,6 +1628,7 @@ class RipperService:
                 self.database.update_job(job_id, status="scanning")
                 await self.broadcast()
                 titles = await self.backend.scan_disc(drive.device)
+                self._confirm_libredrive_if_observed(drive)
                 if not titles or fingerprint_disc(drive.disc_name, titles) != job["fingerprint"]:
                     raise ValueError(
                         "Insert the original disc before retrying. The scanned titles differ "

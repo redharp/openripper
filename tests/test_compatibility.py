@@ -170,3 +170,98 @@ def test_sdf_parser_merges_identification_and_drive_sections_and_normalizes_plat
     assert info.platform == "mt1959"
     assert info.firmware_version == "1.04"
     assert info.status == "ready"
+
+
+WH16NS60_PATCHED_IDLE_SDF = """
+SDF.bin version: 0x00A6
+Drive Tool SDF present
+Drive Specific SDF present
+[Drive Specific SDF] Embedded Info Strings:
+8000:LibreDrive Information
+8013:Status
+8102:Possible, not yet enabled
+8001:Drive platform
+:MT1959
+8002:Firmware type
+8107:Patched (microcode access re-enabled)
+8003:Firmware version
+:1.02
+8006:BD raw data read
+8102:Possible
+[Drive Specific SDF] Embedded Status Message:
+8099:Using LibreDrive mode (v%1 id=%2)
+"""
+
+WH16NS60_STOCK_ENCRYPTED_INFO = """
+Drive Information
+OS device name: /dev/sr0
+Manufacturer: HL-DT-ST
+Product: BD-RE WH16NS60
+Revision: 1.03
+
+LibreDrive Information
+Status: Possible (with patched firmware)
+Drive platform: MT1959
+Hardware support: Yes
+Firmware support: No
+Firmware type: Original (patched version available)
+Firmware version: 1.03
+BD raw data read: Possible (with patched firmware)
+"""
+
+
+def test_wh16ns60_patched_firmware_not_yet_enabled_is_ready() -> None:
+    """Flashed WH16NS60 reporting Possible, not yet enabled must not show needs_firmware."""
+    info = parse_compatibility_info(
+        WH16NS60_PATCHED_IDLE_SDF,
+        manufacturer="HL-DT-ST",
+        product="BD-RE WH16NS60",
+        revision="1.02",
+    )
+    assert info.firmware_version == "1.02"
+    assert info.status == "ready"
+    assert "4K UHD" in info.message
+
+
+def test_wh16ns60_without_libredrive_output_is_unknown_not_needs_firmware() -> None:
+    """Missing SDF entry for WH16NS60 must report unknown rather than false needs_firmware."""
+    info = parse_compatibility_info(
+        "SDF.bin version: 0x00A6\nDrive Specific SDF not present\n",
+        manufacturer="HL-DT-ST",
+        product="BD-RE WH16NS60",
+        revision="1.02",
+    )
+    assert info.status == "unknown"
+
+
+def test_wh16ns60_stock_unpatched_firmware_still_needs_firmware() -> None:
+    """Stock encrypted WH16NS60 with Firmware support: No must still report needs_firmware."""
+    info = parse_compatibility_info(WH16NS60_STOCK_ENCRYPTED_INFO)
+    assert info.status == "needs_firmware"
+
+
+async def test_makemkv_runtime_libredrive_promotes_wh16ns60_to_ready(monkeypatch) -> None:
+    """Regression: a WH16NS60 actively using LibreDrive during disc scan must classify as ready."""
+    from openripper.makemkv import MakeMKVBackend
+
+    backend = MakeMKVBackend(binary="makemkvcon", sdf_path=None)
+
+    async def fake_capture(*args, **kwargs) -> str:
+        if "info" in args:
+            return (
+                'MSG:1011,0,1,"Using LibreDrive mode (v06.3 id=7FA2657C7667)","%1",'
+                '"Using LibreDrive mode (v06.3 id=7FA2657C7667)"\n'
+                'TINFO:0,9,0,"0:58:12"\n'
+                'TINFO:0,11,0,"25000000000"\n'
+                'TINFO:0,27,0,"Gotuhd_t00.mkv"\n'
+            )
+        return "SDF.bin version: 0x00A6\nDrive Specific SDF not present\n"
+
+    monkeypatch.setattr(backend, "_capture", fake_capture)
+    titles = await backend.scan_disc("/dev/sr0")
+    assert len(titles) == 1
+    assert backend.libredrive_confirmed("/dev/sr0") is True
+
+    info = await backend.compatibility_info("/dev/sr0", product_hint="HL-DT-ST BD-RE WH16NS60")
+    assert info.status == "ready"
+    assert info.libredrive_status == "Enabled"
