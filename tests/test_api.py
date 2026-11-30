@@ -261,3 +261,63 @@ def test_settings_busy_check_normalizes_paths_before_rejecting(tmp_path) -> None
         # A genuinely different destination path is still blocked while ripping.
         values["library_root"] = str(tmp_path / "other")
         assert client.put("/api/settings", json=values).status_code == 409
+
+
+def test_index_sets_no_cache_and_ws_accepts_forwarded_host(tmp_path) -> None:
+    import pytest
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from openripper import __version__
+    from openripper.api import _origin_allowed, create_app
+    from openripper.config import Settings
+
+    # Reverse-proxied dashboards match X-Forwarded-Host rather than container Host.
+    assert _origin_allowed(
+        "https://ripper.example.test",
+        "openripper:8080",
+        "ripper.example.test",
+    )
+    assert _origin_allowed(
+        "https://ripper.example.test",
+        "openripper:8080",
+        "ripper.example.test, internal-proxy:8080",
+    )
+    assert _origin_allowed("http://127.0.0.1:8080", "openripper:8080", None)
+    assert not _origin_allowed(
+        "https://evil.example.test",
+        "openripper:8080",
+        "ripper.example.test",
+    )
+
+    settings = Settings(
+        library_root=tmp_path / "library",
+        movie_root=tmp_path / "Movies",
+        tv_root=tmp_path / "TV",
+        database_url=f"sqlite:///{tmp_path / 'ws.db'}",
+        poll_interval=999,
+        auto_rip=False,
+        compatibility_check=False,
+        udev_discovery=False,
+        simulate=True,
+    )
+    with TestClient(create_app(settings)) as client:
+        index = client.get("/")
+        assert index.status_code == 200
+        assert "no-cache" in index.headers.get("cache-control", "")
+
+        overview = client.get("/api/overview").json()
+        assert overview["runtime"]["version"] == __version__
+
+        with (
+            pytest.raises(WebSocketDisconnect),
+            client.websocket_connect(
+                "/api/ws",
+                headers={
+                    "host": "openripper:8080",
+                    "x-forwarded-host": "ripper.example.test",
+                    "origin": "https://evil.example.test",
+                },
+            ) as ws,
+        ):
+            ws.receive_json()

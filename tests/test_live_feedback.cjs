@@ -107,3 +107,31 @@ for (const nonRip of nonRippingJobs) {
 assert.equal(transferActivity(nonRippingJobs[1], 2).label, "Encoding");
 assert.equal(transferActivity(nonRippingJobs[0], 2).label, "Finishing files");
 console.log("Non-ripping jobs suppress slow-write read-retry warnings");
+
+// Regression: completed rows without confirmed artwork must start with hidden <img>
+// so 404 artwork never flashes a 42x62 box and jumps the row horizontally.
+const rowCtx = {
+  appState: { missingArtwork: new Set(), loadedArtwork: new Set() },
+  escapeHtml: (v) => String(v ?? ""),
+  badge: (s) => `<span>${s}</span>`,
+  titleFor: (j) => j.title,
+};
+vm.createContext(rowCtx);
+vm.runInContext(
+  source.slice(
+    source.indexOf("function completedRowMarkup("),
+    source.indexOf("function renderCompletedList("),
+  ),
+  rowCtx,
+);
+const completedJob = { id: "job-404", title: "Ballerina", final_path: "/movies/Ballerina" };
+const firstHtml = rowCtx.completedRowMarkup(completedJob, true, () => "<button>Details</button>");
+assert.match(firstHtml, /<img class="poster-thumb"[^>]* hidden>/);
+rowCtx.appState.loadedArtwork.add("job-404");
+const loadedHtml = rowCtx.completedRowMarkup(completedJob, true, () => "<button>Details</button>");
+assert.doesNotMatch(loadedHtml, /<img class="poster-thumb"[^>]* hidden>/);
+rowCtx.appState.loadedArtwork.delete("job-404");
+rowCtx.appState.missingArtwork.add("job-404");
+const missingHtml = rowCtx.completedRowMarkup(completedJob, true, () => "<button>Details</button>");
+assert.doesNotMatch(missingHtml, /<img class="poster-thumb"/);
+console.log("Completed-row artwork stays hidden until loaded");

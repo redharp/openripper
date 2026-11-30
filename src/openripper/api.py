@@ -47,7 +47,11 @@ def _coerce_int(value: Any, *, allow_none: bool = False) -> int | None:
     return int(value)
 
 
-def _origin_allowed(origin_header: str | None, host_header: str | None) -> bool:
+def _origin_allowed(
+    origin_header: str | None,
+    host_header: str | None,
+    forwarded_host_header: str | None = None,
+) -> bool:
     if not origin_header:
         return True
     parsed = urlsplit(origin_header)
@@ -55,9 +59,15 @@ def _origin_allowed(origin_header: str | None, host_header: str | None) -> bool:
         return False
     if parsed.hostname.lower() in LOOPBACK_HOSTS:
         return True
-    if not host_header:
-        return False
-    return parsed.netloc.lower() == host_header.strip().lower()
+    origin_netloc = parsed.netloc.lower()
+    allowed_hosts = {
+        value.strip().lower()
+        for raw in (host_header, forwarded_host_header)
+        if raw
+        for value in raw.split(",")
+        if value.strip()
+    }
+    return origin_netloc in allowed_hosts
 
 
 class IntegrationUpdate(BaseModel):
@@ -202,7 +212,10 @@ def create_app(
 
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:
-        return FileResponse(static_root / "index.html")
+        return FileResponse(
+            static_root / "index.html",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @app.get("/healthz")
     async def health() -> JSONResponse:
@@ -679,7 +692,9 @@ def create_app(
     @app.websocket("/api/ws")
     async def websocket(websocket: WebSocket) -> None:
         if not _origin_allowed(
-            websocket.headers.get("origin"), websocket.headers.get("host")
+            websocket.headers.get("origin"),
+            websocket.headers.get("host"),
+            websocket.headers.get("x-forwarded-host"),
         ):
             await websocket.close(code=1008)
             return

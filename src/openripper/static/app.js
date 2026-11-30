@@ -19,6 +19,8 @@ const appState = {
 
   writeObservations: new Map(),
   missingArtwork: new Set(),
+  loadedArtwork: new Set(),
+  serverVersion: null,
   renderedSignatures: {
     drives: "",
     attention: "",
@@ -611,10 +613,24 @@ document.addEventListener("change", (event) => {
 });
 
 $("#completed-list").addEventListener(
+  "load",
+  (event) => {
+    const img = event.target;
+    if (img instanceof HTMLImageElement && img.dataset.artworkJob) {
+      appState.missingArtwork.delete(img.dataset.artworkJob);
+      appState.loadedArtwork.add(img.dataset.artworkJob);
+      img.hidden = false;
+    }
+  },
+  true,
+);
+
+$("#completed-list").addEventListener(
   "error",
   (event) => {
     const img = event.target;
     if (img instanceof HTMLImageElement && img.dataset.artworkJob) {
+      appState.loadedArtwork.delete(img.dataset.artworkJob);
       appState.missingArtwork.add(img.dataset.artworkJob);
       img.hidden = true;
     }
@@ -710,8 +726,17 @@ function patchJobRow(row, job, data) {
   }
   const warnEl = $("[data-read-warning]", row);
   if (warnEl) {
-    warnEl.textContent = f.warning;
-    warnEl.hidden = !f.warning;
+    if (f.warning) {
+      warnEl.textContent = f.warning;
+      warnEl.hidden = false;
+      row._warningShownAt = Date.now();
+    } else if (
+      !warnEl.hidden &&
+      Date.now() - (row._warningShownAt || 0) >= 8000
+    ) {
+      warnEl.textContent = "";
+      warnEl.hidden = true;
+    }
   }
 }
 
@@ -847,15 +872,73 @@ function renderQueue(data) {
   ]);
   if (completedSig !== appState.renderedSignatures.completed) {
     appState.renderedSignatures.completed = completedSig;
-    $("#completed-list").innerHTML = completed.length
-      ? completed
-          .map(
-            (job) =>
-              `<article class="result-row">${artworkEnabled && !appState.missingArtwork.has(job.id) ? `<img class="poster-thumb" src="/api/jobs/${escapeHtml(job.id)}/artwork" data-artwork-job="${escapeHtml(job.id)}" alt="" loading="lazy">` : ""}<div>${badge("complete")}<h3>${escapeHtml(titleFor(job))}</h3><span class="path">${escapeHtml(job.final_path)}</span>${job.integration ? `<p class="field-help">${escapeHtml(job.integration.message)}</p>` : ""}</div>${detail(job)}</article>`,
-          )
-          .join("")
-      : `<p class="muted">No completed rips yet. Saved files and their locations will appear here.</p>`;
+    renderCompletedList(completed, artworkEnabled, detail);
   }
+}
+
+function completedRowMarkup(job, artworkEnabled, detail) {
+  const showImg = artworkEnabled && !appState.missingArtwork.has(job.id);
+  const hiddenAttr = appState.loadedArtwork.has(job.id) ? "" : " hidden";
+  const img = showImg
+    ? `<img class="poster-thumb" src="/api/jobs/${escapeHtml(job.id)}/artwork" data-artwork-job="${escapeHtml(job.id)}" alt="" loading="lazy"${hiddenAttr}>`
+    : "";
+  const integrationMessage = job.integration?.message || "";
+  return `<article class="result-row" data-completed-job="${escapeHtml(job.id)}">${img}<div>${badge("complete")}<h3 data-completed-title>${escapeHtml(titleFor(job))}</h3><span class="path" data-completed-path>${escapeHtml(job.final_path)}</span><p class="field-help" data-completed-integration${integrationMessage ? "" : " hidden"}>${escapeHtml(integrationMessage)}</p></div>${detail(job)}</article>`;
+}
+
+function renderCompletedList(completed, artworkEnabled, detail) {
+  const list = $("#completed-list");
+  if (!completed.length) {
+    list.innerHTML = `<p class="muted">No completed rips yet. Saved files and their locations will appear here.</p>`;
+    return;
+  }
+  const existingRows = new Map(
+    $$("[data-completed-job]", list).map((row) => [
+      row.dataset.completedJob,
+      row,
+    ]),
+  );
+  const nextIds = new Set(completed.map((job) => job.id));
+  for (const child of [...list.children]) {
+    const id = child.dataset?.completedJob;
+    if (!id || !nextIds.has(id)) child.remove();
+  }
+  completed.forEach((job, index) => {
+    let row = existingRows.get(job.id);
+    if (!row) {
+      const template = document.createElement("template");
+      template.innerHTML = completedRowMarkup(job, artworkEnabled, detail);
+      row = template.content.firstElementChild;
+    } else {
+      const titleEl = $("[data-completed-title]", row);
+      if (titleEl) titleEl.textContent = titleFor(job);
+      const pathEl = $("[data-completed-path]", row);
+      if (pathEl) pathEl.textContent = job.final_path || "";
+      const integrationEl = $("[data-completed-integration]", row);
+      if (integrationEl) {
+        const message = job.integration?.message || "";
+        integrationEl.textContent = message;
+        integrationEl.hidden = !message;
+      }
+      const img = $("img.poster-thumb", row);
+      if (!artworkEnabled || appState.missingArtwork.has(job.id)) {
+        if (img) img.hidden = true;
+      } else if (!img) {
+        const nextImg = document.createElement("img");
+        nextImg.className = "poster-thumb";
+        nextImg.src = `/api/jobs/${encodeURIComponent(job.id)}/artwork`;
+        nextImg.dataset.artworkJob = job.id;
+        nextImg.alt = "";
+        nextImg.loading = "lazy";
+        nextImg.hidden = !appState.loadedArtwork.has(job.id);
+        row.prepend(nextImg);
+      }
+    }
+    const anchor = list.children[index] || null;
+    if (anchor !== row) {
+      list.insertBefore(row, anchor);
+    }
+  });
 }
 
 function renderActivity() {
@@ -1062,6 +1145,20 @@ function render(data) {
     appState.renderFrame = null;
   }
   appState.pendingSnapshot = null;
+
+  const incomingVersion = data.runtime?.version;
+  if (incomingVersion) {
+    if (
+      appState.serverVersion &&
+      appState.serverVersion !== incomingVersion &&
+      appState.view !== "settings" &&
+      !document.querySelector("dialog[open]")
+    ) {
+      location.reload();
+      return;
+    }
+    appState.serverVersion ??= incomingVersion;
+  }
 
   const now = Date.now();
   appState.lastSnapshotAt = now;
@@ -1557,6 +1654,7 @@ async function boot() {
       api("/api/overview"),
       api("/api/settings"),
     ]);
+    appState.serverVersion = health.version || appState.serverVersion;
     renderPreferences(preferences);
     $("#simulation-notice").hidden = !health.simulation;
     $("#footer-library").textContent = health.simulation
