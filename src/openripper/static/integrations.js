@@ -147,7 +147,7 @@ async function loadNamingFiles() {
       .filter((t) => t.ripped_path)
       .map(
         (t, i) =>
-          `<div class="naming-file"><label class="check-field"><input type="${tv ? "checkbox" : "radio"}" name="naming-file" value="${escapeHtml(t.id)}" ${!tv && i === 0 ? "checked" : ""}>${escapeHtml(t.name || `Title ${t.title_index}`)} · ${escapeHtml(formatDuration(t.duration_seconds))}</label>${tv ? `<label class="field"><span>Episode(s) in this file</span><select multiple size="4" data-episodes="${escapeHtml(t.id)}">${episodes.map((ep) => `<option value="${escapeHtml(ep.id)}">S${escapeHtml(String(ep.seasonNumber).padStart(2, "0"))}E${escapeHtml(String(ep.episodeNumber).padStart(2, "0"))} · ${escapeHtml(ep.title || "")}</option>`).join("")}</select></label>` : ""}</div>`,
+          `<div class="naming-file"><label class="check-field"><input type="${tv ? "checkbox" : "radio"}" name="naming-file" value="${escapeHtml(t.id)}" ${!tv && i === 0 ? "checked" : ""}>${escapeHtml(t.name || `Title ${t.title_index}`)} · ${escapeHtml(formatDuration(t.duration_seconds))}</label>${tv ? `<label class="field"><span>Episode(s) in this file</span><select multiple size="4" data-episodes="${escapeHtml(t.id)}">${episodes.map((ep) => `<option value="${escapeHtml(ep.id)}">S${escapeHtml(String(ep.seasonNumber).padStart(2, "0"))}E${escapeHtml(String(ep.episodeNumber).padStart(2, "0"))} · ${escapeHtml(ep.title || "")}</option>`).join("")}</select><span class="field-help">Hold Ctrl/Cmd to select multiple episodes.</span></label>` : ""}</div>`,
       )
       .join("");
     $("#naming-submit").disabled = false;

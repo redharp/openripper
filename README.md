@@ -9,6 +9,7 @@ Uncertain matches wait for review.
 - Audio, subtitles, extras and optional HandBrake presets
 - Sonarr/Radarr imports and naming for existing library titles
 - Windows desktop companion or Linux Docker deployment
+- Automatic 4K UHD / LibreDrive readiness detection (read-only; never flashes firmware — see compatible drives and flashing support at [trev.bot](https://trev.bot/))
 
 [![OpenRipper demo queue showing active rips, transfer speeds, destinations and waiting discs](docs/screenshots/rip-queue.jpg)](docs/SCREENSHOTS.md)
 
@@ -78,7 +79,7 @@ For the desktop companion, see [app packaging](docs/DESKTOP.md).
 
 - [Settings, naming integrations and troubleshooting](docs/USAGE.md)
 - [Deployment](docs/DEPLOYMENT.md) and [security](SECURITY.md)
-- [Contributing](CONTRIBUTING.md) and [roadmap](docs/ROADMAP.md)
+- [Contributing](CONTRIBUTING.md), [design system](docs/DESIGN-SYSTEM.md) and [roadmap](docs/ROADMAP.md)
 
 Alpha software. Use only with media you are permitted to copy. OpenRipper is
 [MIT licensed](LICENSE); MakeMKV has its own license. See [third-party notices](THIRD_PARTY_NOTICES.md).

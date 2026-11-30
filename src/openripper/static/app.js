@@ -82,8 +82,31 @@ function jobStatus(job) {
   return needsEpisodeMatching(job) ? "Needs episode matching" : humanStatus(job.status);
 }
 function humanStatus(status) {
-  if (status === "awaiting_start") return "Ready to start";
-  return String(status || "unknown").replaceAll("_", " ");
+  const labels = {
+    awaiting_start: "Ready to start",
+    queued: "Queued",
+    scanning: "Scanning",
+    ripping: "Ripping",
+    encoding: "Encoding",
+    publishing: "Publishing",
+    needs_review: "Needs review",
+    complete: "Complete",
+    failed: "Failed",
+    cancelled: "Cancelled",
+  };
+  const key = String(status || "unknown");
+  if (labels[key]) return labels[key];
+  const text = key.replaceAll("_", " ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function exactTime(value) {
+  if (!value) return "";
+  try {
+    return utcDate(value).toLocaleString();
+  } catch {
+    return String(value);
+  }
 }
 
 function formatDuration(seconds) {
@@ -197,9 +220,23 @@ function ripLocationInner(job) {
 function driveLabel(job) {
   return driveFor(job)?.device || "Disconnected drive";
 }
+function driveCompatBadge(drive) {
+  if (!drive.online) return "";
+  const status = drive.uhd_status;
+  if (!status || status === "unknown" || status === "check_failed") return "";
+  const label = COMPATIBILITY_LABELS[status];
+  if (!label) return "";
+  return `<span class="compat-pill ${escapeHtml(status)}">${escapeHtml(label)}</span>`;
+}
 function driveUpgrade(drive) {
   if (!drive.online || drive.uhd_status !== "needs_firmware") return "";
-  return `<p class="drive-upgrade">4K UHD needs firmware.<br><a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">Check flashing support at trev.bot</a></p>`;
+  return `<p class="drive-upgrade">4K UHD needs LibreDrive firmware · <a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">Check flashing support at trev.bot</a></p>`;
+}
+function uhdErrorHint(job) {
+  if (!job?.error || !/LibreDrive compatible|AACS|KEY EXCHANGE/i.test(job.error))
+    return "";
+  if (driveFor(job)?.uhd_status === "ready") return "";
+  return `<p class="error-hint">Ripping a 4K UHD disc requires a LibreDrive-enabled drive. <a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">Check drive &amp; firmware compatibility at trev.bot</a>.</p>`;
 }
 function shortDrive(drive) {
   return drive.name
@@ -578,10 +615,14 @@ function renderDrives(data) {
               "needs_review",
             ].includes(job.status);
 
-          return `<article class="drive-row" data-drive="${escapeHtml(drive.id)}"><div class="drive-heading"><strong>Drive ${escapeHtml(drive.device || drive.disc_index)}</strong><span class="state-pill ${escapeHtml(job?.status || "")}">${escapeHtml(job ? jobStatus(job) : drive.disc_name ? "Disc loaded" : "Empty")}</span></div><span class="drive-name">${escapeHtml(shortDrive(drive))}</span>${driveUpgrade(drive)}<details><summary>Drive details</summary><p>${escapeHtml(drive.name)}</p><p>${escapeHtml(drive.firmware_message || COMPATIBILITY_LABELS[drive.uhd_status] || "Compatibility not checked")}</p></details><div class="drive-actions">${job?.status === "queued" ? startNowButton(job) : ""}${!hasJob && drive.disc_name ? `<button class="text-button" data-action="rip" data-drive="${escapeHtml(drive.id)}">Rip now</button>` : ""}${!driveBusy ? `<button class="text-button" data-action="eject" data-drive="${escapeHtml(drive.id)}">Open tray</button>` : ""}</div></article>`;
+          const standardHint =
+            drive.online && drive.uhd_status === "standard"
+              ? `<p class="field-help">Looking to rip 4K UHD? Browse compatible drives at <a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">trev.bot</a>.</p>`
+              : "";
+          return `<article class="drive-row" data-drive="${escapeHtml(drive.id)}"><div class="drive-heading"><strong>Drive ${escapeHtml(drive.device || drive.disc_index)}</strong><span class="state-pill ${escapeHtml(job?.status || "")}">${escapeHtml(job ? jobStatus(job) : drive.disc_name ? "Disc loaded" : "Empty")}</span></div><div class="drive-meta-row"><span class="drive-name">${escapeHtml(shortDrive(drive))}</span>${driveCompatBadge(drive)}</div>${driveUpgrade(drive)}<details><summary>Drive details</summary><p>${escapeHtml(drive.name)}</p><p>${escapeHtml(drive.firmware_message || COMPATIBILITY_LABELS[drive.uhd_status] || "Compatibility not checked")}</p>${standardHint}</details><div class="drive-actions">${job?.status === "queued" ? startNowButton(job) : ""}${!hasJob && drive.disc_name ? `<button class="text-button" data-action="rip" data-drive="${escapeHtml(drive.id)}">Rip now</button>` : ""}${!driveBusy ? `<button class="text-button" data-action="eject" data-drive="${escapeHtml(drive.id)}">Open tray</button>` : ""}</div></article>`;
         })
         .join("")
-    : `<p class="muted">Connect an optical drive, then refresh. MakeMKV must be able to see it.</p>`;
+    : `<p class="muted">Connect an optical drive, then refresh. MakeMKV must be able to see it.<br><small>Need a 4K UHD-compatible drive? See tested models at <a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">trev.bot</a>.</small></p>`;
 
   expandedDrives.forEach((id) => {
     if (id) {
@@ -803,10 +844,10 @@ function renderQueue(data) {
   if (!patchedInPlace) {
     appState.queueLayoutKey = layoutKey;
     $("#queue").innerHTML = !sorted.length
-      ? `<div class="empty-state"><strong>Ready for the next disc</strong><p>${prefs.auto_rip === false ? "Automatic ripping is off. Loaded discs appear here with a Start button." : "Insert a DVD or Blu-ray. Its scan and rip will appear here automatically."}</p></div>`
+      ? `<div class="empty-state"><strong>Ready for the next disc</strong><p>${prefs.auto_rip === false ? 'Automatic ripping is off. Loaded discs appear here with a Start button. <button class="text-button" data-view="settings">Enable in Settings</button>' : "Insert a DVD or Blu-ray. Its scan and rip will appear here automatically."}</p></div>`
       : `${matching.length ? `<div class="group-heading matching-heading"><strong>Needs episode matching</strong><span>${matching.length} ${matching.length === 1 ? "rip" : "rips"} held outside the TV folder</span></div><div class="waiting-list">${matching.map((job) => `<article class="pending-row matching-row"><div><h3>${escapeHtml(titleFor(job))}</h3><p>Ripping finished. Match each file before it enters your TV library.</p>${job.error ? `<p class="form-error">${escapeHtml(problemCopy(job.error)[0])}</p>` : ""}</div><div class="job-actions">${detail(job)}<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">Match episodes</button></div></article>`).join("")}</div>` : ""}${pending.length ? `<div class="group-heading"><strong>Ready to start</strong><span>Media type is detected automatically</span></div><div class="waiting-list">${pending.map(pendingDiscMarkup).join("")}</div>` : ""}${
           working.length
-            ? `<div class="group-heading"><strong>In progress</strong><span>${working.length} jobs</span></div><div class="running-list">${working
+            ? `<div class="group-heading"><strong>In progress</strong><span>${working.length} ${working.length === 1 ? "job" : "jobs"}</span></div><div class="running-list">${working
                 .map((job) => {
                   const progress = Math.max(
                     0,
@@ -943,8 +984,9 @@ function renderCompletedList(completed, artworkEnabled, detail) {
 
 function renderActivity() {
   const list = $("#activity-log");
+  const filter = appState.activityFilter || "all";
   const details = [...appState.activityJobs.values()];
-  const events = details
+  const allEvents = details
     .flatMap((job) =>
       (job.events || []).map((event) => ({
         ...event,
@@ -952,13 +994,17 @@ function renderActivity() {
         jobTitle: titleFor(job),
       })),
     )
-    .sort((left, right) => utcDate(right.created_at) - utcDate(left.created_at))
+    .sort((left, right) => utcDate(right.created_at) - utcDate(left.created_at));
+  const events = allEvents
+    .filter((event) => filter === "all" || (event.level || "info") === filter)
     .slice(0, 30);
   $("#activity-note").textContent = events.length
-    ? `${events.length} recent event${events.length === 1 ? "" : "s"} · select one for details`
-    : "No activity yet";
+    ? `${events.length} recent ${filter === "all" ? "" : `${filter} `}event${events.length === 1 ? "" : "s"} · select one for details`
+    : filter === "all"
+      ? "No activity yet"
+      : `No ${filter} events in recent activity`;
   if (!events.length) {
-    list.innerHTML = `<li class="activity-empty">No activity yet. Jobs show up here as they run.</li>`;
+    list.innerHTML = `<li class="activity-empty">${filter === "all" ? "No activity yet. Jobs show up here as they run." : `No ${escapeHtml(filter)} events found.`}</li>`;
     return;
   }
   list.innerHTML = events
@@ -969,7 +1015,7 @@ function renderActivity() {
             <span class="activity-dot" aria-hidden="true"></span>
             <span class="activity-copy">
               <strong>${escapeHtml(conciseEvent(event))}</strong>
-              <small>${escapeHtml(event.jobTitle)} · ${escapeHtml(relativeTime(event.created_at))}</small>
+              <small title="${escapeHtml(exactTime(event.created_at))}">${escapeHtml(event.jobTitle)} · ${escapeHtml(relativeTime(event.created_at))}</small>
             </span>
           </button>
         </li>`,
@@ -1069,12 +1115,27 @@ function renderHistory(data) {
   ]);
   if (signature === appState.renderedSignatures.history) return;
   appState.renderedSignatures.history = signature;
+  const countEl = $("#history-count");
+  if (countEl) {
+    const filtered = filter !== "all" || Boolean(query.trim());
+    countEl.textContent = filtered
+      ? `Showing ${jobs.length} of ${data.history.length} jobs`
+      : data.history.length
+        ? `${data.history.length} recent ${data.history.length === 1 ? "job" : "jobs"}`
+        : "No history yet";
+  }
   $("#history-body").innerHTML = jobs.length
     ? jobs
-        .map(
-          (job) =>
-            `<tr><td><strong>${escapeHtml(titleFor(job))}</strong><small>${escapeHtml(job.disc_name)}</small></td><td>${needsEpisodeMatching(job) ? '<span class="status-pill needs_review">Needs episode matching</span>' : badge(job.status)}${job.integration ? `<small>${escapeHtml(job.integration.message)}</small>` : ""}</td><td>${job.status === "complete" ? `<span class="path">${escapeHtml(job.final_path)}</span>` : escapeHtml(job.status === "failed" ? problemCopy(job.error)[0] : job.status === "cancelled" ? "Stopped by user" : "Awaiting review")}</td><td>${escapeHtml(relativeTime(job.completed_at || job.created_at))}</td><td><button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}">Details</button></td></tr>`,
-        )
+        .map((job) => {
+          const quickAction =
+            job.status === "needs_review"
+              ? `<button class="mini-button" data-action="review" data-job="${escapeHtml(job.id)}">${escapeHtml(reviewAction(job))}</button>`
+              : ["failed", "cancelled"].includes(job.status)
+                ? `<button class="mini-button" data-action="retry" data-job="${escapeHtml(job.id)}">Retry</button>`
+                : "";
+          const ts = job.completed_at || job.created_at;
+          return `<tr><td><strong>${escapeHtml(titleFor(job))}</strong><small>${escapeHtml(job.disc_name)}</small></td><td>${needsEpisodeMatching(job) ? '<span class="status-pill needs_review">Needs episode matching</span>' : badge(job.status)}${job.integration ? `<small>${escapeHtml(job.integration.message)}</small>` : ""}</td><td>${job.status === "complete" ? `<span class="path">${escapeHtml(job.final_path)}</span>` : escapeHtml(job.status === "failed" ? problemCopy(job.error)[0] : job.status === "cancelled" ? "Stopped by user" : "Awaiting review")}</td><td title="${escapeHtml(exactTime(ts))}">${escapeHtml(relativeTime(ts))}</td><td><div class="history-actions">${quickAction}<button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}">Details</button></div></td></tr>`;
+        })
         .join("")
     : '<tr><td colspan="5">No matching jobs.</td></tr>';
 }
@@ -1362,6 +1423,12 @@ async function syncAfterAction() {
 function renderJobDetail(job) {
   const body = $("#job-dialog-body");
   const sameJob = body.dataset.jobId === job.id;
+  if (sameJob) {
+    const sel = window.getSelection?.();
+    if (sel && !sel.isCollapsed && body.contains(sel.anchorNode)) {
+      return;
+    }
+  }
   const openSections = sameJob
     ? new Set(
         $$("details[open][data-detail-section]", body).map(
@@ -1369,6 +1436,7 @@ function renderJobDetail(job) {
         ),
       )
     : new Set();
+  const prevDiagScroll = sameJob ? $(".diagnostics", body)?.scrollTop || 0 : 0;
   body.dataset.jobId = job.id;
 
   const liveJob = appState.overview.active_jobs.find((j) => j.id === job.id);
@@ -1402,17 +1470,21 @@ function renderJobDetail(job) {
 
   $("#job-dialog-title").textContent = titleFor(job);
   body.innerHTML =
-    `${needsEpisodeMatching(job) ? '<span class="status-pill needs_review">Needs episode matching</span>' : badge(encoding ? "encoding" : job.status)}<div class="detail-stats"><div><span>Drive</span><strong>${escapeHtml(driveLabel(job))}</strong></div><div><span>Progress</span><strong>${escapeHtml(progressText)}</strong></div><div><span>${needsEpisodeMatching(job) ? "Library status" : job.completed_at ? "Finished" : "Time ripping"}</span><strong>${escapeHtml(needsEpisodeMatching(job) ? "Not published" : job.completed_at ? relativeTime(job.completed_at) : elapsedTime(job.started_at))}</strong></div></div>${job.error ? `<div class="error-summary"><strong>${escapeHtml(problem[0])}</strong><p>${escapeHtml(problem[1])}</p></div>` : ""}${f.phase ? `<p class="job-note">${escapeHtml(f.phase.detail)}</p>` : ""}${job.status === "ripping" ? `<div class="detail-stats">${estimates}<div><span>Written</span><strong>${escapeHtml(f.bytes)}</strong></div></div>` : ""}<section class="detail-block"><h3>${job.final_path ? "Saved location" : "Final destination"}</h3><p class="path">${escapeHtml(destination || "Determined after the disc scan")}</p>${job.stage_path && !job.final_path && job.stage_path !== destination ? `<details data-detail-section="staging"${openSections.has("staging") ? " open" : ""}><summary>Temporary staging location</summary><p class="path">${escapeHtml(job.stage_path)}</p></details>` : ""}</section>${readWarningMarkup(f)}<section class="detail-block"><h3>Selected titles · ${selected.length}</h3><div class="detail-list">${selected.length ? selected.map((t) => `<div><strong>${escapeHtml(t.name || `Title ${t.title_index}`)}</strong><small>Title ${t.title_index} · ${escapeHtml(t.playlist || "Source unavailable")} · ${escapeHtml(formatDuration(t.duration_seconds))} · ${escapeHtml(formatBytes(t.size_bytes))}${t.ripped_path ? " · saved" : ""}</small></div>`).join("") : `<p class="detail-empty">${job.status === "queued" ? "Title selection begins when a slot opens." : job.status === "failed" ? "The disc scan did not return usable titles." : "Titles appear after the disc scan finishes."}</p>`}</div></section>${typeof integrationSummary === "function" ? integrationSummary(job) : ""}<section class="detail-block"><h3>Recent events</h3><div class="detail-list">${(
+    `${needsEpisodeMatching(job) ? '<span class="status-pill needs_review">Needs episode matching</span>' : badge(encoding ? "encoding" : job.status)}<div class="detail-stats"><div><span>Drive</span><strong>${escapeHtml(driveLabel(job))}</strong></div><div><span>Progress</span><strong>${escapeHtml(progressText)}</strong></div><div><span>${needsEpisodeMatching(job) ? "Library status" : job.completed_at ? "Finished" : "Time ripping"}</span><strong title="${escapeHtml(exactTime(job.completed_at || job.started_at))}">${escapeHtml(needsEpisodeMatching(job) ? "Not published" : job.completed_at ? relativeTime(job.completed_at) : elapsedTime(job.started_at))}</strong></div></div>${job.error ? `<div class="error-summary"><strong>${escapeHtml(problem[0])}</strong><p>${escapeHtml(problem[1])}</p>${uhdErrorHint(job)}</div>` : ""}${f.phase ? `<p class="job-note">${escapeHtml(f.phase.detail)}</p>` : ""}${job.status === "ripping" ? `<div class="detail-stats">${estimates}<div><span>Written</span><strong>${escapeHtml(f.bytes)}</strong></div></div>` : ""}<section class="detail-block"><h3>${job.final_path ? "Saved location" : "Final destination"}</h3><p class="path">${escapeHtml(destination || "Determined after the disc scan")}</p>${job.stage_path && !job.final_path && job.stage_path !== destination ? `<details data-detail-section="staging"${openSections.has("staging") ? " open" : ""}><summary>Temporary staging location</summary><p class="path">${escapeHtml(job.stage_path)}</p></details>` : ""}</section>${readWarningMarkup(f)}<section class="detail-block"><h3>Selected titles · ${selected.length}</h3><div class="detail-list">${selected.length ? selected.map((t) => `<div><strong>${escapeHtml(t.name || `Title ${t.title_index}`)}</strong><small>Title ${t.title_index} · ${escapeHtml(t.playlist || "Source unavailable")} · ${escapeHtml(formatDuration(t.duration_seconds))} · ${escapeHtml(formatBytes(t.size_bytes))}${t.ripped_path ? " · saved" : ""}</small></div>`).join("") : `<p class="detail-empty">${job.status === "queued" ? "Title selection begins when a slot opens." : job.status === "failed" ? "The disc scan did not return usable titles." : "Titles appear after the disc scan finishes."}</p>`}</div></section>${typeof integrationSummary === "function" ? integrationSummary(job) : ""}<section class="detail-block"><h3>Recent events</h3><div class="detail-list">${(
       job.events || []
     )
       .slice(0, 8)
       .map(
         (e) =>
-          `<div><strong>${escapeHtml(conciseEvent(e))}</strong><small>${escapeHtml(relativeTime(e.created_at))}</small></div>`,
+          `<div><strong>${escapeHtml(conciseEvent(e))}</strong><small title="${escapeHtml(exactTime(e.created_at))}">${escapeHtml(relativeTime(e.created_at))}</small></div>`,
       )
       .join(
         "",
       )}</div></section>${job.error ? `<details class="detail-block" data-detail-section="diagnostics"${openSections.has("diagnostics") ? " open" : ""}><summary>Full diagnostic output</summary><pre class="diagnostics">${escapeHtml(job.error)}</pre></details>` : ""}<div class="dialog-actions">${["failed", "cancelled"].includes(job.status) ? `<button class="button" data-action="retry" data-job="${escapeHtml(job.id)}">Retry with original disc</button>` : job.status === "needs_review" ? `<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">${reviewAction(job)}</button>` : ["ripping", "scanning", "queued"].includes(job.status) ? `<button class="button button-danger" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel rip</button>` : ""}<button class="button" data-action="close-job">Close</button></div>`;
+  if (prevDiagScroll) {
+    const diag = $(".diagnostics", body);
+    if (diag) diag.scrollTop = prevDiagScroll;
+  }
 }
 
 async function openJobDetail(jobId) {
@@ -2025,17 +2097,81 @@ function updateNamingPreview() {
     year_suffix: " (2026)",
     edition_suffix: "",
     disc: "EXAMPLE_DISC",
-    job_id: "unique-job-id",
+    job_id: "a1b2c3d4",
     season: "01",
     episode: "02",
-    episode_suffix: "",
+    episode_suffix: " - Pilot",
     title_index: "00",
   };
-  const template = $("#cfg-movie_name_template").value;
-  $("#naming-preview").textContent =
-    `Example: ${template.replace(/\{([^}:]+)(?::[^}]+)?\}/g, (all, key) => values[key] ?? all)}.mkv`;
+  const renderTpl = (tpl) =>
+    String(tpl || "").replace(/\{([^}:]+)(?::[^}]+)?\}/g, (all, key) => values[key] ?? all);
+  const movieTpl = $("#cfg-movie_name_template")?.value || "";
+  const tvTpl = $("#cfg-tv_name_template")?.value || "";
+  const discTpl = $("#cfg-disc_folder_template")?.value || "";
+  const preview = $("#naming-preview");
+  if (!preview) return;
+  preview.innerHTML = [
+    `<p class="path">Movie: ${escapeHtml(renderTpl(movieTpl))}.mkv</p>`,
+    `<p class="path">TV: Season 01/${escapeHtml(renderTpl(tvTpl).replace("Example Movie", "Example Show"))}.mkv</p>`,
+    `<p class="path">Disc folder: ${escapeHtml(renderTpl(discTpl))}/</p>`,
+  ].join("");
 }
-$("#cfg-movie_name_template").addEventListener("input", updateNamingPreview);
+["#cfg-movie_name_template", "#cfg-tv_name_template", "#cfg-disc_folder_template"].forEach(
+  (selector) => $(selector)?.addEventListener("input", updateNamingPreview),
+);
+
+// Theme switcher (Auto -> Light -> Dark)
+const THEME_MODES = ["auto", "light", "dark"];
+function applyTheme(mode) {
+  const next = THEME_MODES.includes(mode) ? mode : "auto";
+  if (next === "auto") {
+    delete document.documentElement.dataset.theme;
+    localStorage.removeItem("openripper-theme");
+  } else {
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem("openripper-theme", next);
+  }
+  const btn = $("#theme-toggle");
+  if (btn) {
+    const label = next.charAt(0).toUpperCase() + next.slice(1);
+    btn.textContent = `Theme: ${label}`;
+    btn.setAttribute("aria-label", `Color theme: ${label}`);
+  }
+}
+applyTheme(localStorage.getItem("openripper-theme") || "auto");
+$("#theme-toggle")?.addEventListener("click", () => {
+  const current = localStorage.getItem("openripper-theme") || "auto";
+  const next = THEME_MODES[(THEME_MODES.indexOf(current) + 1) % THEME_MODES.length];
+  applyTheme(next);
+});
+
+// Activity severity filter
+$$("[data-activity-filter]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    appState.activityFilter = btn.dataset.activityFilter || "all";
+    $$("[data-activity-filter]").forEach((other) => {
+      const selected = other === btn;
+      other.classList.toggle("selected", selected);
+      other.setAttribute("aria-pressed", String(selected));
+    });
+    renderActivity();
+  });
+});
+
+// Backdrop click-to-close for native <dialog> elements
+$$("dialog").forEach((dialog) => {
+  dialog.addEventListener("click", (event) => {
+    if (event.target !== dialog) return;
+    if (dialog.id === "job-dialog") {
+      appState.detailJobId = null;
+      dialog.close();
+    } else if (dialog.id === "cancel-dialog") {
+      dialog.close("keep");
+    } else {
+      dialog.close("cancel");
+    }
+  });
+});
 $("#alert-mode").addEventListener("change", async () => {
   const mode = $("#alert-mode").value;
   localStorage.setItem("openripper-alerts", mode);

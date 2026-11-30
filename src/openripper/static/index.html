@@ -3,16 +3,25 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#edf1f6" />
+    <meta name="theme-color" content="#edf1f6" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0e141f" media="(prefers-color-scheme: dark)" />
     <meta
       name="description"
       content="OpenRipper — your DVD and Blu-ray rip queue."
     />
     <title>OpenRipper · Rip queue</title>
-    <link rel="stylesheet" href="/assets/styles.css?v=0.4.2" />
-    <script src="/assets/app.js?v=0.4.2" defer></script>
+    <script>
+      (function () {
+        var t = localStorage.getItem("openripper-theme");
+        if (t === "light" || t === "dark") {
+          document.documentElement.dataset.theme = t;
+        }
+      })();
+    </script>
+    <link rel="stylesheet" href="/assets/styles.css?v=0.5.0" />
+    <script src="/assets/app.js?v=0.5.0" defer></script>
     <script src="/assets/episodes.js?v=0.1.1" defer></script>
-    <script src="/assets/integrations.js?v=0.1.1" defer></script>
+    <script src="/assets/integrations.js?v=0.1.2" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">Skip to rip queue</a>
@@ -56,9 +65,20 @@
           Settings
         </button>
       </nav>
-      <span id="socket-state" class="connection"
-        ><i></i><span>Connecting</span></span
-      >
+      <div class="topbar-meta">
+        <button
+          id="theme-toggle"
+          class="theme-toggle"
+          type="button"
+          title="Switch color theme (Auto / Light / Dark)"
+          aria-label="Color theme: Auto"
+        >
+          Theme: Auto
+        </button>
+        <span id="socket-state" class="connection"
+          ><i></i><span>Connecting</span></span
+        >
+      </div>
     </header>
     <main id="main-content" tabindex="-1">
       <div id="connection-alert" class="notice warning" role="status" hidden>
@@ -94,10 +114,12 @@
             <section id="attention-section" class="attention-section" hidden>
               <div class="section-heading">
                 <h2>Needs attention</h2>
-                <button class="text-button" data-action="clear-failed" title="Clear failed entries from the list">Clear failed rips</button>
-                <button class="text-button" data-view="history">
-                  View history
-                </button>
+                <div class="section-heading-actions">
+                  <button class="text-button" data-action="clear-failed" title="Clear failed entries from the list">Clear failed rips</button>
+                  <button class="text-button" data-view="history">
+                    View history
+                  </button>
+                </div>
               </div>
               <div id="attention-list"></div>
             </section>
@@ -147,7 +169,7 @@
             <h1>Rip history</h1>
             <p>Completed outputs, failed attempts, and cancelled jobs.</p>
           </div>
-          <div class="job-actions"><span class="muted">Last 50 jobs</span><button class="mini-button" data-action="clear-failed" title="Clear failed entries from the list">Clear failed rips</button></div>
+          <div class="job-actions"><span id="history-count" class="muted">Last 50 jobs</span><button class="mini-button" data-action="clear-failed" title="Clear failed entries from the list">Clear failed rips</button></div>
         </div>
         <div class="filter-bar">
           <label class="field"
@@ -188,9 +210,14 @@
             <h1>Activity</h1>
             <p id="activity-note">Recent job events</p>
           </div>
+          <div class="activity-filters" role="group" aria-label="Filter activity severity">
+            <button class="activity-filter-btn selected" type="button" data-activity-filter="all" aria-pressed="true">All</button>
+            <button class="activity-filter-btn" type="button" data-activity-filter="warning" aria-pressed="false">Warnings</button>
+            <button class="activity-filter-btn" type="button" data-activity-filter="error" aria-pressed="false">Errors</button>
+          </div>
         </div>
         <ol id="activity-log" class="activity-log">
-          <li>No activity yet.</li>
+          <li class="activity-empty">Loading recent activity…</li>
         </ol>
       </section>
       <section id="view-settings" class="view settings-view" hidden>
@@ -350,7 +377,7 @@
                 {title}, {season:02d}, {episode:02d}, {episode_suffix}. Season
                 folders are created automatically.
               </p>
-              <p id="naming-preview" class="path"></p>
+              <div id="naming-preview" class="naming-preview-grid"></div>
             </fieldset>
           </section>
           <section class="settings-section" id="settings-drives">
@@ -359,6 +386,11 @@
               <p>
                 Give a drive its own output root. Leave blank to use the
                 default. Both modes create Movies and TV below each override.
+              </p>
+              <p class="field-help">
+                OpenRipper detects 4K UHD readiness automatically and never
+                flashes firmware. Check compatible drives and flashing guides at
+                <a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">trev.bot</a>.
               </p>
             </div>
             <fieldset
@@ -477,7 +509,7 @@
                 Posters use TMDB. Cached dashboard previews use FFmpeg.
               </p>
               <p class="field-help">
-                Set OPENRIPPER_TMDB_TOKEN for metadata lookup and posters.
+                Set <code>OPENRIPPER_TMDB_TOKEN</code> for metadata lookup and posters.
                 FFmpeg extracts cached dashboard previews locally without
                 writing thumbnails into your media library. This product uses
                 the TMDB API but is not endorsed or certified by TMDB.
@@ -741,7 +773,22 @@
       <form id="naming-form">
         <div class="dialog-head">
           <h2 id="naming-heading">Process names</h2>
-          <button id="naming-close" class="button" type="button">Close</button>
+          <button
+            id="naming-close"
+            class="icon-button"
+            type="button"
+            aria-label="Close process names dialog"
+          >
+            <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
+              <path
+                d="m5 5 10 10M15 5 5 15"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
         </div>
         <p class="dialog-copy">
           Choose the existing library title. The server checks your files,
@@ -791,7 +838,20 @@
     </dialog>
     <dialog id="cancel-dialog" aria-labelledby="cancel-title">
       <form method="dialog">
-        <h2 id="cancel-title">Cancel this rip?</h2>
+        <div class="dialog-head">
+          <h2 id="cancel-title">Cancel this rip?</h2>
+          <button class="icon-button" value="keep" aria-label="Close dialog">
+            <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
+              <path
+                d="m5 5 10 10M15 5 5 15"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+        </div>
         <p>
           The job will stop and incomplete files will be removed. You can retry
           with the same disc inserted.

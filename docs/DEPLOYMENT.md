@@ -129,8 +129,10 @@ is read-only and never changes the drive. The dashboard shows one of:
   its current firmware. Blu-ray and DVD still rip normally.
 - **Blu-ray & DVD**: any other drive.
 
-OpenRipper does not flash firmware. Set `OPENRIPPER_COMPATIBILITY_CHECK=false`
-to skip the check.
+OpenRipper does not flash firmware. Drives reported as needing firmware link to
+[trev.bot](https://trev.bot/) to check flashing support and UHD-compatible
+models (read-only referral; no drive identifiers are sent). Set
+`OPENRIPPER_COMPATIBILITY_CHECK=false` to skip the check.
 
 ## 7. Simulation mode
 
