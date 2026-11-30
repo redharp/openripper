@@ -96,3 +96,25 @@ def test_drives_show_compatibility_and_flashing_is_gone(tmp_path) -> None:
         assert rechecked.json()["uhd_status"] == "needs_firmware"
         assert client.post("/api/drives/drive-demo-lg/firmware/flash", json={}).status_code == 404
         assert client.post("/api/drives/nope/compatibility").status_code == 404
+
+
+def test_head_root_returns_200(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+
+    from openripper.api import create_app
+    from openripper.config import Settings
+
+    settings = Settings(
+        library_root=tmp_path / "library",
+        movie_root=tmp_path / "library" / "Movies",
+        tv_root=tmp_path / "library" / "TV",
+        database_url=f"sqlite:///{tmp_path / 'head.db'}",
+        poll_interval=999,
+        auto_rip=False,
+        compatibility_check=False,
+        udev_discovery=False,
+        simulate=True,
+    )
+    with TestClient(create_app(settings)) as client:
+        response = client.head("/")
+        assert response.status_code == 200

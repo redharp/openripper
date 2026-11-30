@@ -136,3 +136,25 @@ def test_not_yet_enabled_is_not_treated_as_enabled() -> None:
         LG_INFO.replace("BD raw data read: Possible", "BD raw data read: Yes")
     )
     assert info.status == "needs_firmware"
+
+
+def test_patched_firmware_with_bd_raw_read_is_ready() -> None:
+    patched_info = SDF_TOOL_INFO.replace("8105:Enabled", "8105:Possible (with patched firmware)")
+    info = parse_compatibility_info(
+        patched_info,
+        manufacturer="HL-DT-ST",
+        product="BD-RE WH16NS60",
+        revision="1.03",
+    )
+    assert info.firmware_type == "Patched (microcode access re-enabled)"
+    assert info.status == "ready"
+
+
+def test_unpatched_firmware_with_possible_patched_status_still_needs_firmware() -> None:
+    locked_info = LG_INFO.replace(
+        "Status: Possible, not yet enabled",
+        "Status: Possible (with patched firmware)",
+    )
+    info = parse_compatibility_info(locked_info)
+    assert info.firmware_type == "Original (unpatched)"
+    assert info.status == "needs_firmware"

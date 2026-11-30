@@ -196,3 +196,73 @@ async def test_queue_drive_reuses_existing_active_job(tmp_path: Path) -> None:
 
     assert service.queue_drive(drive) == "job-active"
     assert database.fetchone("SELECT COUNT(*) AS count FROM jobs") == {"count": 1}
+
+
+@pytest.mark.asyncio
+async def test_multititle_progress_is_weighted_by_size_and_promotes_active_uhd_drive(
+    tmp_path: Path, monkeypatch
+) -> None:
+    service = make_service(tmp_path, output_mode="disc", rip_mode="all")
+    service.backend.label = "GOTUHD_S7_D2_B5"
+
+    async def scan(_device):
+        return [
+            TitleInfo(index=0, duration_seconds=3600, size_bytes=10_000_000_000, name="Ep 1"),
+            TitleInfo(index=1, duration_seconds=3600, size_bytes=90_000_000_000, name="Ep 2"),
+        ]
+
+    observed_progress: list[float] = []
+    broadcast_during_tick = 0
+    in_tick = False
+
+    original_broadcast = service.broadcast
+
+    async def counting_broadcast() -> None:
+        nonlocal broadcast_during_tick
+        if in_tick:
+            broadcast_during_tick += 1
+        await original_broadcast()
+
+    async def rip_title(_device, title_index, work_dir: Path, report):
+        nonlocal in_tick
+        out = work_dir / f"title-{title_index}.mkv"
+        if title_index == 0:
+            out.write_bytes(b"x" * 1024)
+            await report(1.0, "Finished title")
+            job = service.database.fetchone("SELECT progress FROM jobs")
+            observed_progress.append(job["progress"])
+            return out
+        # Trigger a polling tick during title 2 to check single-broadcast and UHD promotion.
+        in_tick = True
+        out.write_bytes(b"y" * 2048)
+        await asyncio.sleep(0.05)
+        in_tick = False
+        return out
+
+    real_wait = asyncio.wait
+
+    async def fast_wait(fs, *, timeout=None, **kwargs):
+        return await real_wait(fs, timeout=0.01 if timeout == 2 else timeout, **kwargs)
+
+    monkeypatch.setattr(service.backend, "scan_disc", scan)
+    monkeypatch.setattr(service.backend, "rip_title", rip_title)
+    monkeypatch.setattr(service, "broadcast", counting_broadcast)
+    monkeypatch.setattr("openripper.service.asyncio.wait", fast_wait)
+    monkeypatch.setattr(service, "_check_space", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr("openripper.service._check_space", lambda *a, **kw: None)
+
+    await service.poll_once()
+    # Mark drive as needs_firmware before the UHD rip writes bytes.
+    drive_row = service.database.fetchone("SELECT id FROM drives")
+    service.database.update_drive(drive_row["id"], uhd_status="needs_firmware")
+    await finish(service)
+
+    # Title 0 is 10 GB out of 100 GB total -> 0.1 (not 0.5 from equal-title weighting).
+    assert observed_progress == [0.1]
+    # Drive that wrote bytes from a 100 GB UHD disc must be promoted out of needs_firmware.
+    updated_drive = service.database.fetchone(
+        "SELECT uhd_status FROM drives WHERE id=?", (drive_row["id"],)
+    )
+    assert updated_drive["uhd_status"] == "ready"
+    # Poll loop must not double-broadcast per tick (<= ~5 ticks in 50ms at 10ms timeout).
+    assert broadcast_during_tick <= 6

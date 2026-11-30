@@ -55,6 +55,8 @@ assert.equal(context.jobFeedback(stopped).speed, '0 B/s');
 assert.equal(context.jobFeedback(stopped).eta, 'Waiting for data');
 assert.equal(context.jobFeedback({...stopped, telemetry: {bytes_per_second: 0}}).eta, 'Calculating…');
 assert.equal(context.jobFeedback({...stopped, telemetry: {bytes_per_second: 1000, eta_seconds: 120}}).eta, '~120s');
+assert.equal(context.jobFeedback({...stopped, telemetry: {bytes_per_second: 1000, eta_seconds: 0}}).eta, '< 1m');
+assert.equal(context.jobFeedback({...stopped, telemetry: {bytes_per_second: 1000, eta_seconds: 25}}).eta, '< 1m');
 console.log('Stopped transfers show zero speed and suppress misleading ETAs');
 
 const preparation = {

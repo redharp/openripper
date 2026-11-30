@@ -201,13 +201,20 @@ nav {
   background: var(--danger);
 }
 main {
+  width: 100%;
   max-width: 1580px;
+  min-width: 0;
   margin: auto;
   padding: 32px 36px 48px;
   min-height: calc(100vh - 122px);
 }
+.view {
+  min-width: 0;
+  max-width: 100%;
+}
 .page-heading {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 18px;
@@ -413,7 +420,9 @@ main {
   background: var(--accent-soft);
 }
 .status-pill.queued,
-.status-pill.needs_review {
+.status-pill.needs_review,
+.state-pill.queued,
+.state-pill.needs_review {
   color: var(--warning);
   background: var(--warning-soft);
 }
@@ -753,7 +762,11 @@ input[type="radio"] {
   line-height: 1.5;
 }
 .history-table-wrap {
+  position: relative;
+  width: 100%;
+  max-width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--surface);
@@ -1352,6 +1365,11 @@ dialog::backdrop {
   border-radius: 4px;
   flex-shrink: 0;
 }
+.poster-thumb.missing {
+  display: block;
+  background: var(--canvas);
+  border: 1px solid var(--line);
+}
 .result-row:has(.poster-thumb) > div {
   flex: 1;
 }
@@ -1438,6 +1456,9 @@ dialog::backdrop {
   padding: 24px;
   border-bottom: 1px solid var(--line);
 }
+.pending-row:last-child {
+  border-bottom: 0;
+}
 .pending-row > div:first-child { min-width: 0; }
 .pending-row h3 { margin: 0 0 6px; }
 .pending-row p { margin: 6px 0 0; }
@@ -1469,8 +1490,24 @@ dialog::backdrop {
   .matching-heading { align-items: start; flex-direction: column; }
 }
 
-#review-form > .dialog-actions { position: sticky; bottom: -32px; background: var(--surface, #fff); padding: 16px 0; border-top: 1px solid var(--line); z-index: 1; }
+#review-form > .dialog-actions,
+#job-dialog .dialog-actions {
+  position: sticky;
+  bottom: -28px;
+  background: var(--surface, #fff);
+  padding: 16px 0 20px;
+  border-top: 1px solid var(--line);
+  z-index: 1;
+}
 .episode-file legend label { display: inline-flex; align-items: center; gap: 8px; }
 @media (max-width: 600px) {
-  #review-form > .dialog-actions { bottom: -20px; }
+  #review-form > .dialog-actions,
+  #job-dialog .dialog-actions {
+    bottom: -20px;
+  }
+}
+@media (max-width: 520px) {
+  .sidebar #drive-grid {
+    grid-template-columns: 1fr;
+  }
 }

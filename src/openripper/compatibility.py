@@ -38,6 +38,7 @@ class CompatibilityInfo:
     product: str = ""
     revision: str = ""
     platform: str = ""
+    firmware_type: str = ""
     firmware_version: str = ""
     libredrive_status: str = ""
     bd_raw_data_read: bool = False
@@ -119,6 +120,7 @@ def parse_compatibility_info(
         product=values.get("product", product),
         revision=values.get("revision", revision),
         platform=libre_values.get("drive platform", ""),
+        firmware_type=libre_values.get("firmware type", ""),
         firmware_version=libre_values.get("firmware version", ""),
         libredrive_status=libre_values.get("status", ""),
         bd_raw_data_read=_yes(libre_values.get("bd raw data read", "")),
@@ -134,8 +136,10 @@ def classify(info: CompatibilityInfo) -> tuple[str, str]:
         model in product for model in KNOWN_UHD_PRODUCTS
     )
     status = info.libredrive_status.casefold()
+    firmware_type = info.firmware_type.casefold()
     enabled = "enabled" in status and "not yet enabled" not in status
-    if uhd_capable and enabled and info.bd_raw_data_read:
+    patched = "patched" in firmware_type and "unpatched" not in firmware_type
+    if uhd_capable and (enabled or patched) and info.bd_raw_data_read:
         return "ready", "Rips 4K UHD, Blu-ray and DVD"
     if uhd_capable:
         return (

@@ -330,6 +330,17 @@ class RipperService:
         await self.broadcast()
         return self.database.fetchone("SELECT * FROM drives WHERE id=?", (drive_id,)) or {}
 
+    def _mark_drive_uhd_ready(self, drive_id: str) -> None:
+        row = self.database.fetchone("SELECT uhd_status FROM drives WHERE id=?", (drive_id,))
+        if not row or row["uhd_status"] == "ready":
+            return
+        self.database.update_drive(
+            drive_id,
+            uhd_status="ready",
+            firmware_message="Rips 4K UHD, Blu-ray and DVD",
+        )
+        self._compatibility_checked.add(drive_id)
+
     def media_root(self, drive_id: str, media_type: str) -> Path:
         override = self.settings.drive_paths.get(drive_id)
         if override:
@@ -652,27 +663,42 @@ class RipperService:
         )
         meter = TransferMeter(time.monotonic(), stage_bytes(work_dir))
         expected_bytes = sum(title.size_bytes for title in selected_titles)
+        completed_bytes = 0
+        uhd_verified = False
         created_files: list[Path] = []
         try:
             for offset, title in enumerate(selected_titles):
                 reported_value = 0.0
 
-                async def report(value: float, message: str, *, current: int = offset) -> None:
+                async def report(
+                    value: float,
+                    message: str,
+                    *,
+                    current: int = offset,
+                    title_size: int = title.size_bytes,
+                    prior_bytes: int = completed_bytes,
+                    broadcast: bool = True,
+                ) -> None:
                     nonlocal reported_value
                     if message.startswith("Disc read error"):
                         telemetry = self._telemetry.setdefault(job_id, {})
                         if telemetry.get("read_warning") != message:
                             self.database.add_event(message, job_id=job_id, level="warning")
                         telemetry["read_warning"] = message
-                        await self.broadcast()
+                        if broadcast:
+                            await self.broadcast()
                         return
                     measured = max(0.0, min(1.0, value))
                     if measured <= reported_value:
                         return
                     reported_value = measured
-                    overall = (current + reported_value) / len(selected_titles)
-                    self.database.update_job(job_id, progress=round(overall, 4))
-                    await self.broadcast()
+                    if expected_bytes > 0:
+                        overall = (prior_bytes + title_size * reported_value) / expected_bytes
+                    else:
+                        overall = (current + reported_value) / len(selected_titles)
+                    self.database.update_job(job_id, progress=round(min(1.0, overall), 4))
+                    if broadcast:
+                        await self.broadcast()
 
                 before_mkvs = set(work_dir.glob("*.mkv"))
                 baseline_bytes = stage_bytes(work_dir)
@@ -693,6 +719,8 @@ class RipperService:
                 try:
                     while not rip_task.done():
                         await asyncio.wait({rip_task}, timeout=2)
+                        if rip_task.done():
+                            break
                         attempt_bytes = max(0, stage_bytes(work_dir) - baseline_bytes)
                         telemetry.update(
                             meter.sample(
@@ -702,10 +730,17 @@ class RipperService:
                         if attempt_bytes > previous_attempt_bytes:
                             telemetry.pop("phase", None)
                             telemetry.pop("read_warning", None)
+                            # Dual-layer BD-50 tops out at 50.05 GB; writing bytes from a larger
+                            # disc proves LibreDrive/UHD reading works on this drive.
+                            if expected_bytes > 50_100_000_000 and not uhd_verified:
+                                uhd_verified = True
+                                self._mark_drive_uhd_ready(drive.id)
                         previous_attempt_bytes = attempt_bytes
                         if title.size_bytes > 0:
                             await report(
-                                min(0.995, attempt_bytes / title.size_bytes), "Ripping title"
+                                min(0.995, attempt_bytes / title.size_bytes),
+                                "Ripping title",
+                                broadcast=False,
                             )
                         await self.broadcast()
                     output = await rip_task
@@ -732,6 +767,7 @@ class RipperService:
                     (str(output), job_id, title.index),
                 )
                 await report(1.0, "Finished title")
+                completed_bytes += title.size_bytes
                 self.database.add_event(
                     f"Finished title {title.index}",
                     job_id=job_id,
