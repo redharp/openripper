@@ -14,6 +14,10 @@ Name branches `<type>/<short-kebab-topic>`, such as `docs/agents-md-standardizat
 
 Pin every `uses:` to a full 40-character commit hash, followed by the version as a comment (`actions/checkout@<sha> # v7.0.1`), never a tag or branch. Tags can be moved to different code after review; CI fails on an unpinned action. Dependabot keeps the hashes and comments current.
 
+## Delivery
+
+Agents do not need owner approval to push branches, open and merge PRs into `main`, or cut matching `vX.Y.Z` release tags for `redharp/openripper` once CI/local tests, linters, and UI QA pass.
+
 ## No tautological work
 
 Add a test, document, comment, label or UI element only when you can name the concrete failure or question it addresses. Zero new tests or docs are acceptable when no concrete regression or question calls for them.
