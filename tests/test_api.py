@@ -269,8 +269,26 @@ def test_index_sets_no_cache_and_ws_accepts_forwarded_host(tmp_path) -> None:
     from starlette.websockets import WebSocketDisconnect
 
     from openripper import __version__
-    from openripper.api import create_app
+    from openripper.api import _origin_allowed, create_app
     from openripper.config import Settings
+
+    # Reverse-proxied dashboards match X-Forwarded-Host rather than container Host.
+    assert _origin_allowed(
+        "https://ripper.example.test",
+        "openripper:8080",
+        "ripper.example.test",
+    )
+    assert _origin_allowed(
+        "https://ripper.example.test",
+        "openripper:8080",
+        "ripper.example.test, internal-proxy:8080",
+    )
+    assert _origin_allowed("http://127.0.0.1:8080", "openripper:8080", None)
+    assert not _origin_allowed(
+        "https://evil.example.test",
+        "openripper:8080",
+        "ripper.example.test",
+    )
 
     settings = Settings(
         library_root=tmp_path / "library",
@@ -290,18 +308,6 @@ def test_index_sets_no_cache_and_ws_accepts_forwarded_host(tmp_path) -> None:
 
         overview = client.get("/api/overview").json()
         assert overview["runtime"]["version"] == __version__
-
-        # Reverse-proxied dashboards match X-Forwarded-Host rather than container Host.
-        with client.websocket_connect(
-            "/api/ws",
-            headers={
-                "host": "openripper:8080",
-                "x-forwarded-host": "ripper.example.test",
-                "origin": "https://ripper.example.test",
-            },
-        ) as ws:
-            snapshot = ws.receive_json()
-            assert snapshot["runtime"]["version"] == __version__
 
         with (
             pytest.raises(WebSocketDisconnect),
