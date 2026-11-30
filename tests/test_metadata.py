@@ -403,3 +403,183 @@ async def test_empty_search_results_keep_disc_identity(monkeypatch):
     assert match.title == "1917"
     assert match.year is None
     assert match.source == "disc-label"
+
+
+@pytest.mark.asyncio
+async def test_abbreviated_tv_disc_label_falls_back_to_title_name_for_tmdb(monkeypatch):
+    requests = []
+
+    async def respond(request):
+        requests.append(request)
+        if request.url.params["query"] == "Game of Thrones":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "id": 1399,
+                            "media_type": "tv",
+                            "name": "Game of Thrones",
+                            "first_air_date": "2011-04-17",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"results": []})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        "openripper.metadata.httpx.AsyncClient",
+        lambda **kw: original(transport=httpx.MockTransport(respond), **kw),
+    )
+    titles = [
+        TitleInfo(index=0, name="Game Of Thrones Season 7 Disc 2", duration_seconds=3540),
+        TitleInfo(index=1, name="Game Of Thrones Season 7 Disc 2", duration_seconds=3480),
+        TitleInfo(index=2, name="Inside the Episode", duration_seconds=300),
+    ]
+    match = await MetadataResolver("test-token").resolve("GOTUHD_S7_D2_B5", titles)
+    assert [req.url.params["query"] for req in requests] == ["Gotuhd", "Game of Thrones"]
+    assert (match.title, match.year, match.media_type, match.source, match.external_id) == (
+        "Game of Thrones",
+        2011,
+        "tv",
+        "tmdb",
+        "1399",
+    )
+    assert match.confidence >= 0.88
+    assert disc_season("GOTUHD_S7_D2_B5", titles) == 7
+
+
+@pytest.mark.asyncio
+async def test_abbreviated_tv_disc_label_uses_clean_title_name_for_offline_fallback():
+    titles = [
+        TitleInfo(index=0, name="Game Of Thrones Season 7 Disc 2", duration_seconds=3540),
+        TitleInfo(index=1, name="Game Of Thrones Season 7 Disc 2", duration_seconds=3480),
+    ]
+    match = await MetadataResolver().resolve("GOTUHD_S7_D2_B5", titles)
+    assert (match.title, match.year, match.media_type, match.source) == (
+        "Game of Thrones",
+        None,
+        "tv",
+        "season marker",
+    )
+    # Volume label and disc title disagree, so offline fallback remains unverified for review.
+    assert match.confidence < 0.88
+
+    # A clean multi-word disc label must not be downgraded to an abbreviated title name.
+    abbreviated = [TitleInfo(index=0, name="GOTUHD Season 7 Disc 2", duration_seconds=3540)]
+    kept = await MetadataResolver().resolve("GAME_OF_THRONES_S7_D2", abbreviated)
+    assert kept.title == "Game of Thrones"
+    assert kept.confidence < 0.88
+
+
+@pytest.mark.asyncio
+async def test_managed_series_lookup_falls_back_to_tv_title_name_for_sonarr(monkeypatch):
+    series = [{"id": 42, "title": "Game of Thrones", "year": 2011}]
+    calls = []
+
+    async def respond(request):
+        calls.append((request.method, request.url.path))
+        return httpx.Response(200, json=series)
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        "openripper.arr.httpx.AsyncClient",
+        lambda **kw: original(transport=httpx.MockTransport(respond), **kw),
+    )
+    titles = [
+        TitleInfo(index=0, name="Game Of Thrones Season 7 Disc 2", duration_seconds=3540),
+        TitleInfo(index=1, name="Game Of Thrones Season 7 Disc 2", duration_seconds=3480),
+    ]
+    match = await resolve_library_series(
+        "GOTUHD_S7_D2_B5",
+        titles,
+        ArrConfig(url="https://sonarr.example.test", api_key="test-key"),
+    )
+    assert calls == [("GET", "/api/v3/series")]
+    assert match is not None
+    assert (match.title, match.year, match.media_type, match.source, match.external_id) == (
+        "Game of Thrones",
+        2011,
+        "tv",
+        "sonarr",
+        "42",
+    )
+    assert match.confidence >= 0.88
+
+    # Conflicting show names across episodes must not guess a Sonarr series.
+    conflicting = [
+        TitleInfo(index=0, name="Game Of Thrones Season 7 Disc 2", duration_seconds=3540),
+        TitleInfo(index=1, name="Another Show Season 7 Disc 2", duration_seconds=3480),
+    ]
+    assert (
+        await resolve_library_series(
+            "GOTUHD_S7_D2_B5",
+            conflicting,
+            ArrConfig(url="https://sonarr.example.test", api_key="test-key"),
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_valid_disc_label_tmdb_match_does_not_issue_extra_title_fallback_query(monkeypatch):
+    requests = mock_metadata(
+        monkeypatch,
+        [
+            {
+                "id": 1399,
+                "media_type": "tv",
+                "name": "Game of Thrones",
+                "first_air_date": "2011-04-17",
+            }
+        ],
+    )
+    titles = [
+        TitleInfo(
+            index=0,
+            name="Game Of Thrones Extra Edition Season 7 Disc 2",
+            duration_seconds=3540,
+        )
+    ]
+    match = await MetadataResolver("test-token").resolve("GAME_OF_THRONES_S07_D2", titles)
+    assert [req.url.params["query"] for req in requests] == ["Game of Thrones"]
+    assert (match.title, match.year, match.source) == ("Game of Thrones", 2011, "tmdb")
+
+
+@pytest.mark.asyncio
+async def test_abbreviated_movie_disc_label_falls_back_to_feature_title_for_tmdb(monkeypatch):
+    requests = []
+
+    async def respond(request):
+        requests.append(request)
+        if request.url.params["query"] == "The Lord of the Rings":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "id": 120,
+                            "media_type": "movie",
+                            "title": "The Lord of the Rings",
+                            "release_date": "2001-12-19",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"results": []})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        "openripper.metadata.httpx.AsyncClient",
+        lambda **kw: original(transport=httpx.MockTransport(respond), **kw),
+    )
+    titles = [TitleInfo(index=0, name="The Lord of the Rings", duration_seconds=10680)]
+    match = await MetadataResolver("test-token").resolve("LOTR_UHD", titles)
+    assert [req.url.params["query"] for req in requests] == ["Lotr", "The Lord of the Rings"]
+    assert (match.title, match.year, match.media_type, match.source) == (
+        "The Lord of the Rings",
+        2001,
+        "movie",
+        "tmdb",
+    )
