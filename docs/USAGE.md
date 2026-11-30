@@ -282,6 +282,10 @@ software and is not covered by this license.
   growing. The ETA changes to **Waiting for data** after a minute. Inspect the job
   events for MakeMKV read errors; persistent errors can require checking the disc
   or drive. A fresh dashboard update does not imply new video data was written.
+- **4K UHD / LibreDrive / AACS errors:** ripping 4K UHD discs requires a
+  LibreDrive-capable optical drive and compatible firmware. OpenRipper detects
+  readiness automatically and never flashes firmware; check compatible models
+  and flashing guides at [trev.bot](https://trev.bot/).
 - **Repeated title names:** job details show each title index and source playlist.
   Equal names or runtimes alone do not prove duplicates. Review uncertain
   selections before starting, especially on episodic and multi-version discs.
