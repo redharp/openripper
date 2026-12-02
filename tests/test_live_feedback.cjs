@@ -254,9 +254,16 @@ assert.equal(mockRow.percentTextNode.nodeValue, "42");
 assert.equal(mockRow.noteEl.textContent, "Processing title sets");
 
 // Regression: tiny future clock skew (< 60s) clamps to "just now" instead of "in 17 seconds".
-const nowMs = Date.now();
-assert.equal(patchCtx.relativeTime(new Date(nowMs + 17_000).toISOString()), "just now");
-assert.equal(patchCtx.relativeTime(new Date(nowMs + 59_000).toISOString()), "just now");
-assert.match(patchCtx.relativeTime(new Date(nowMs + 180_000).toISOString()), /in 3 minutes/);
-assert.match(patchCtx.relativeTime(new Date(nowMs - 20_000).toISOString()), /20 seconds ago/);
+const fixedNow = Date.UTC(2026, 11, 2, 22, 0, 0);
+const vmDate = vm.runInContext("Date", patchCtx);
+const originalDateNow = vmDate.now;
+vmDate.now = () => fixedNow;
+try {
+  assert.equal(patchCtx.relativeTime(new Date(fixedNow + 17_000).toISOString()), "just now");
+  assert.equal(patchCtx.relativeTime(new Date(fixedNow + 59_000).toISOString()), "just now");
+  assert.match(patchCtx.relativeTime(new Date(fixedNow + 180_000).toISOString()), /in 3 minutes/);
+  assert.match(patchCtx.relativeTime(new Date(fixedNow - 20_000).toISOString()), /20 seconds ago/);
+} finally {
+  vmDate.now = originalDateNow;
+}
 console.log("Live scan progress, opening phase telemetry, and clock skew checks passed");
