@@ -86,10 +86,38 @@ class MakeMKVError(RuntimeError):
     pass
 
 
+PROGRESS_VALUE_PATTERN = re.compile(r"^PRGV:(\d+),(\d+),(\d+)")
+SAVING_TASK_CODES = frozenset({5015, 5024})
+EPISODE_MIN_BITRATE_RATIO = 0.45
+
+
+def _parse_progress_title(line: str) -> tuple[int | None, str] | None:
+    if not line.startswith(("PRGT:", "PRGC:")):
+        return None
+    fields = _csv_fields(line)
+    if len(fields) >= 3:
+        code_field, label_field = fields[0].strip(), fields[2].strip()
+    elif len(fields) == 2:
+        code_field, label_field = fields[0].strip(), fields[1].strip()
+    else:
+        return None
+    code = int(code_field) if code_field.isdigit() else None
+    return code, label_field
+
+
+def _is_saving_task(code: int | None, label: str) -> bool:
+    if code in SAVING_TASK_CODES:
+        return True
+    lowered = label.casefold()
+    return "saving" in lowered or "copying" in lowered
+
+
 class RipperBackend(Protocol):
     async def list_drives(self) -> list[DriveInfo]: ...
 
-    async def scan_disc(self, device: str) -> list[TitleInfo]: ...
+    async def scan_disc(
+        self, device: str, progress: ProgressCallback | None = None
+    ) -> list[TitleInfo]: ...
 
     async def rip_title(
         self,
@@ -290,6 +318,47 @@ def ambiguous_title_pairs(titles: list[TitleInfo]) -> bool:
     return False
 
 
+def _prefer_authored_episodes(episode_like: list[TitleInfo]) -> list[TitleInfo]:
+    authored = [title for title in episode_like if title.playlist.lower().endswith(".mpls")]
+    if not authored:
+        return episode_like
+    # Keep bare 0-chapter .m2ts streams only when they remain ambiguous alternates
+    # for an authored playlist whose segment map is missing.
+    ambiguous_signatures = {
+        (title.duration_seconds, title.size_bytes)
+        for title in authored
+        if title.size_bytes > 0 and content_key(title) is None
+    }
+    return [
+        title
+        for title in episode_like
+        if not (title.playlist.lower().endswith(".m2ts") and title.chapters == 0)
+        or (title.duration_seconds, title.size_bytes) in ambiguous_signatures
+    ]
+
+
+def _filter_episode_quality_tier(episode_pool: list[TitleInfo]) -> list[TitleInfo]:
+    # Prevent lower-bitrate bonus featurettes (e.g. 1080p extras on a 4K UHD disc)
+    # from skewing the duration median or getting selected alongside main episodes.
+    if len(episode_pool) < 2 or not all(
+        title.size_bytes > 0 and title.duration_seconds > 0 for title in episode_pool
+    ):
+        return episode_pool
+    largest = max(episode_pool, key=lambda title: title.size_bytes)
+    min_bitrate = (largest.size_bytes / largest.duration_seconds) * EPISODE_MIN_BITRATE_RATIO
+    return [
+        title
+        for title in episode_pool
+        if (title.size_bytes / title.duration_seconds) >= min_bitrate
+    ]
+
+
+def _pick_primary_title(eligible: list[TitleInfo]) -> TitleInfo:
+    if all(title.size_bytes > 0 for title in eligible):
+        return max(eligible, key=lambda item: (item.size_bytes, item.duration_seconds))
+    return max(eligible, key=lambda item: item.duration_seconds)
+
+
 def choose_titles(
     titles: list[TitleInfo], *, min_seconds: int, mode: str = "smart", media_type: str | None = None
 ) -> list[TitleInfo]:
@@ -302,22 +371,23 @@ def choose_titles(
     if mode == "all":
         selected = eligible
     elif mode == "main_feature" or media_type == "movie":
-        selected = [max(eligible, key=lambda item: item.duration_seconds)]
+        selected = [_pick_primary_title(eligible)]
     else:
         episode_like = [title for title in eligible if 18 * 60 <= title.duration_seconds <= 95 * 60]
+        episode_pool = _filter_episode_quality_tier(_prefer_authored_episodes(episode_like))
         minimum_episodes = 2 if media_type == "tv" else 3
-        if len(episode_like) >= minimum_episodes:
-            durations = sorted(title.duration_seconds for title in episode_like)
+        if len(episode_pool) >= minimum_episodes:
+            durations = sorted(title.duration_seconds for title in episode_pool)
             median = durations[len(durations) // 2]
             selected = [
                 title
-                for title in episode_like
+                for title in episode_pool
                 if median * 0.68 <= title.duration_seconds <= median * 1.35
             ]
             if len(selected) < minimum_episodes:
-                selected = [max(eligible, key=lambda item: item.duration_seconds)]
+                selected = [_pick_primary_title(eligible)]
         else:
-            selected = [max(eligible, key=lambda item: item.duration_seconds)]
+            selected = [_pick_primary_title(eligible)]
     selected_indexes = {title.index for title in selected}
     for title in titles:
         title.selected = title.index in selected_indexes
@@ -350,6 +420,7 @@ class MakeMKVBackend:
         timeout: float,
         allow_failure: bool = False,
         accept_successful_title_scan: bool = False,
+        on_line: Callable[[str], Awaitable[None]] | None = None,
     ) -> str:
         try:
             process = await asyncio.create_subprocess_exec(
@@ -364,6 +435,7 @@ class MakeMKVBackend:
         stream = process.stdout
         assert stream is not None
         stdout = bytearray()
+        pending = bytearray()
         try:
             async with asyncio.timeout(timeout):
                 while chunk := await stream.read(CAPTURE_CHUNK_BYTES):
@@ -374,6 +446,17 @@ class MakeMKVBackend:
                             f"MakeMKV {operation} produced too much output. Check the disc "
                             "and drive before retrying.",
                         )
+                    if on_line is not None:
+                        pending.extend(chunk)
+                        while True:
+                            newline = pending.find(b"\n")
+                            if newline < 0:
+                                break
+                            raw_line = bytes(pending[:newline])
+                            del pending[: newline + 1]
+                            await on_line(raw_line.decode(errors="replace").rstrip("\r"))
+                if on_line is not None and pending:
+                    await on_line(pending.decode(errors="replace").rstrip("\r"))
                 await process.wait()
         except TimeoutError as exc:
             await _stop_capture(process, stream)
@@ -403,9 +486,52 @@ class MakeMKVBackend:
         )
         return parse_drives(output)
 
-    async def scan_disc(self, device: str) -> list[TitleInfo]:
+    async def scan_disc(
+        self, device: str, progress: ProgressCallback | None = None
+    ) -> list[TitleInfo]:
+        total_label = ""
+        current_label = ""
+        last_fraction = 0.0
+        last_emitted: tuple[float, str] | None = None
+
+        async def handle_line(line: str) -> None:
+            nonlocal total_label, current_label, last_fraction, last_emitted
+            assert progress is not None
+            self._record_libredrive_output(device, line)
+            if line.startswith("PRGT:"):
+                parsed = _parse_progress_title(line)
+                if parsed is not None and parsed[1]:
+                    total_label = parsed[1]
+                    current_label = ""
+                    state = (last_fraction, total_label)
+                    if state != last_emitted:
+                        last_emitted = state
+                        await progress(last_fraction, total_label)
+                return
+            if line.startswith("PRGC:"):
+                parsed = _parse_progress_title(line)
+                if parsed is not None and parsed[1]:
+                    current_label = parsed[1]
+                    label = current_label or total_label or "Scanning disc"
+                    state = (last_fraction, label)
+                    if state != last_emitted:
+                        last_emitted = state
+                        await progress(last_fraction, label)
+                return
+            match = PROGRESS_VALUE_PATTERN.match(line)
+            if match:
+                _current, total, maximum = (int(value) for value in match.groups())
+                if maximum > 0 and (total > 0 or last_fraction == 0.0):
+                    last_fraction = min(1.0, total / maximum)
+                    label = current_label or total_label or "Scanning disc"
+                    state = (last_fraction, label)
+                    if state != last_emitted:
+                        last_emitted = state
+                        await progress(last_fraction, label)
+
         output = await self._capture(
             "--robot",
+            "--progress=-same",
             "--cache=1",
             "--minlength=0",
             "--noscan",
@@ -414,6 +540,7 @@ class MakeMKVBackend:
             operation="disc scan",
             timeout=DISC_SCAN_TIMEOUT,
             accept_successful_title_scan=True,
+            on_line=handle_line if progress is not None else None,
         )
         self._record_libredrive_output(device, output)
         titles = parse_titles(output)
@@ -473,7 +600,10 @@ class MakeMKVBackend:
         assert process.stdout
         messages: list[str] = []
         log_path = destination / "makemkv.log"
-        progress_pattern = re.compile(r"^PRGV:(\d+),(\d+),(\d+)")
+        seen_task = False
+        saving_phase = False
+        current_phase_label = ""
+        last_phase_label = ""
         succeeded = False
         try:
             with log_path.open("w", encoding="utf-8", buffering=1) as output_log:
@@ -485,11 +615,40 @@ class MakeMKVBackend:
                     messages = messages[-30:]
                     if line.startswith("MSG:2003,"):
                         await progress(0, "Disc read error; MakeMKV is retrying")
-                    match = progress_pattern.match(line)
+                    if line.startswith("PRGT:"):
+                        parsed_task = _parse_progress_title(line)
+                        if parsed_task is not None:
+                            code, label = parsed_task
+                            if label:
+                                seen_task = True
+                                current_phase_label = ""
+                                saving_phase = _is_saving_task(code, label)
+                                if not saving_phase and label != last_phase_label:
+                                    last_phase_label = label
+                                    await progress(0.0, label)
+                    elif line.startswith("PRGC:"):
+                        parsed_task = _parse_progress_title(line)
+                        if parsed_task is not None:
+                            code, label = parsed_task
+                            if label:
+                                seen_task = True
+                                current_phase_label = label
+                                if _is_saving_task(code, label):
+                                    saving_phase = True
+                                elif not saving_phase and label != last_phase_label:
+                                    last_phase_label = label
+                                    await progress(0.0, label)
+                    match = PROGRESS_VALUE_PATTERN.match(line)
                     if match:
                         _current, total, maximum = (int(value) for value in match.groups())
-                        if maximum > 0:
-                            await progress(min(1.0, total / maximum), "Ripping title")
+                        if maximum > 0 and (saving_phase or not seen_task):
+                            if saving_phase and total == 0:
+                                phase_label = current_phase_label or "Saving to MKV file"
+                                if phase_label != last_phase_label:
+                                    last_phase_label = phase_label
+                                    await progress(0.0, phase_label)
+                            else:
+                                await progress(min(1.0, total / maximum), "Ripping title")
             return_code = await process.wait()
             if return_code:
                 raise MakeMKVError(makemkv_failure(messages, "MakeMKV rip failed"))
@@ -623,8 +782,17 @@ class SimulationBackend:
             ),
         ]
 
-    async def scan_disc(self, device: str) -> list[TitleInfo]:
-        await asyncio.sleep(0.8)
+    async def scan_disc(
+        self, device: str, progress: ProgressCallback | None = None
+    ) -> list[TitleInfo]:
+        if progress is not None:
+            await progress(0.0, "Opening disc")
+            await asyncio.sleep(0.4)
+            await progress(0.5, "Scanning titles")
+            await asyncio.sleep(0.4)
+            await progress(1.0, "Scanning titles")
+        else:
+            await asyncio.sleep(0.8)
         return [
             TitleInfo(
                 index=0,

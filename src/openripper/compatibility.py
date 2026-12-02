@@ -16,16 +16,25 @@ KNOWN_UHD_PRODUCTS = {
     "BW-16D1HT PRO",
     "BH16NS55",
     "BRUHD-PU3",
-    "BDR-XD08UMB-S",
-    "BDR-XD07UHD",
-    "BDR-XD06JUHD",
-    "BDR-S12UHT",
-    "BDR-XS07UHD",
-    "BDR-212UBK",
-    "BDR-211UBK",
+    "BDR-XD08U",
+    "BDR-XD07U",
+    "BDR-XS07U",
+    "BDR-XS07B-UHD",
+    "BDR-XD06J",
+    "BDR-211U",
+    "BDR-212U",
+    "BDR-212V",
+    "BDR-213U",
+    "BDR-S11J",
+    "BDR-S11U",
+    "BDR-S12J",
+    "BDR-S12U",
+    "BDR-S13J",
+    "BDR-S13U",
+    "BDR-X12U",
+    "BDR-X13U",
+    "BDR-UD03",
     "BDR-UD04",
-    "BDR-S13U-X",
-    "BDR-S13UBK",
 }
 
 # MediaTek MT1959 is the LG/ASUS/Buffalo chipset that LibreDrive unlocks for UHD.
@@ -177,11 +186,7 @@ def classify(info: CompatibilityInfo) -> tuple[str, str]:
     if (
         uhd_capable
         and not needs_patched
-        and (
-            (enabled and (info.bd_raw_data_read or patched_firmware))
-            or patched_firmware
-            or bool(info.libredrive_mode)
-        )
+        and (enabled or patched_firmware or bool(info.libredrive_mode))
     ):
         return "ready", "Rips 4K UHD, Blu-ray and DVD"
     if uhd_capable:

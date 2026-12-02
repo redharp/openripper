@@ -1,4 +1,4 @@
-from openripper.compatibility import parse_compatibility_info
+from openripper.compatibility import is_uhd_capable, parse_compatibility_info
 
 LG_INFO = """
 Drive Information
@@ -258,10 +258,94 @@ async def test_makemkv_runtime_libredrive_promotes_wh16ns60_to_ready(monkeypatch
         return "SDF.bin version: 0x00A6\nDrive Specific SDF not present\n"
 
     monkeypatch.setattr(backend, "_capture", fake_capture)
-    titles = await backend.scan_disc("/dev/sr0")
+    titles = await backend.scan_disc("/dev/sr99")
     assert len(titles) == 1
-    assert backend.libredrive_confirmed("/dev/sr0") is True
+    assert backend.libredrive_confirmed("/dev/sr99") is True
 
-    info = await backend.compatibility_info("/dev/sr0", product_hint="HL-DT-ST BD-RE WH16NS60")
+    info = await backend.compatibility_info("/dev/sr99", product_hint="HL-DT-ST BD-RE WH16NS60")
     assert info.status == "ready"
     assert info.libredrive_status == "Enabled"
+
+
+PIONEER_SDF_ENABLED_NO_RAW_FLAG = """
+SDF.bin version: 0x00A6
+Drive Tool SDF present
+Drive Specific SDF present
+
+[Drive Specific SDF] Embedded Info Strings:
+8000:LibreDrive Information
+8013:Status
+8105:Enabled
+8001:Drive platform
+:RS9330
+8003:Firmware version
+:{firmware_version}
+"""
+
+
+def test_pioneer_uhd_scsi_inquiry_ids_classify_as_ready_with_libredrive_enabled() -> None:
+    """Real Pioneer SCSI inquiry IDs with LibreDrive Enabled must classify as UHD ready."""
+    for product, firmware in (
+        ("BD-RE PIONEER BD-RW  BDR-XD08U 1.02 DEDL024295JP", "1.02/ID69"),
+        ("BD-RE PIONEER BD-RW  BDR-XD07U 1.04 RADL000663JP", "1.04/ID05"),
+    ):
+        info = parse_compatibility_info(
+            PIONEER_SDF_ENABLED_NO_RAW_FLAG.format(firmware_version=firmware),
+            manufacturer="PIONEER",
+            product=product,
+        )
+        assert info.libredrive_status == "Enabled"
+        assert info.firmware_version == firmware
+        assert info.status == "ready"
+        assert "4K UHD" in info.message
+
+    for model in (
+        "BDR-XD08U",
+        "BDR-XD07U",
+        "BDR-XS07U",
+        "BDR-XD06J",
+        "BDR-211U",
+        "BDR-212U",
+        "BDR-212V",
+        "BDR-213U",
+        "BDR-S11J",
+        "BDR-S12U",
+        "BDR-S13U",
+        "BDR-UD04",
+    ):
+        assert is_uhd_capable(f"PIONEER BD-RW  {model}") is True, model
+
+
+def test_non_uhd_pioneer_models_are_not_matched_as_uhd() -> None:
+    """Standard non-UHD Pioneer Blu-ray drives must remain classified as standard."""
+    for model in (
+        "BDR-XD08",
+        "BDR-XD08B",
+        "BDR-XD08S",
+        "BDR-XD08MB-S",
+        "BDR-XD07B",
+        "BDR-XS07S",
+        "BDR-212M",
+        "BDR-211M",
+        "BDR-213M",
+    ):
+        assert is_uhd_capable(f"PIONEER BD-RW  {model}") is False, model
+        info = parse_compatibility_info(
+            PIONEER_SDF_ENABLED_NO_RAW_FLAG.format(firmware_version="1.02"),
+            manufacturer="PIONEER",
+            product=f"BD-RW  {model}",
+        )
+        assert info.status == "standard", model
+
+
+def test_pioneer_uhd_with_disabled_libredrive_still_needs_firmware() -> None:
+    """Locked Pioneer UHD drives must not be falsely marked ready."""
+    locked = PIONEER_SDF_ENABLED_NO_RAW_FLAG.format(firmware_version="1.03").replace(
+        "8105:Enabled", "8102:Possible, not yet enabled"
+    )
+    info = parse_compatibility_info(
+        locked,
+        manufacturer="PIONEER",
+        product="BD-RW  BDR-XD08U",
+    )
+    assert info.status == "needs_firmware"
