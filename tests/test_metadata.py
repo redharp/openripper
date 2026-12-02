@@ -648,3 +648,272 @@ async def test_poster_and_thumbnail_atomic_writes_leave_no_truncated_file_on_eno
     assert not await MetadataResolver("test").save_poster(tmp_path, "Example", 2020, "movie")
     assert (tmp_path / "poster.jpg").read_bytes() == b"existing"
     assert [p.name for p in tmp_path.iterdir()] == ["poster.jpg"]
+
+
+@pytest.mark.asyncio
+async def test_abbreviated_tv_disc_matches_sonarr_via_unanimous_track_title(monkeypatch):
+    series = [
+        {
+            "id": 42,
+            "title": "Game of Thrones",
+            "year": 2011,
+            "seasons": [{"seasonNumber": number} for number in range(1, 9)],
+        },
+        {
+            "id": 10,
+            "title": "Doctor Who (2005)",
+            "year": 2005,
+            "seasons": [{"seasonNumber": 1}, {"seasonNumber": 2}],
+        },
+    ]
+    calls = []
+
+    async def respond(request):
+        calls.append((request.method, request.url.path))
+        return httpx.Response(200, json=series)
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        "openripper.arr.httpx.AsyncClient",
+        lambda **kw: original(transport=httpx.MockTransport(respond), **kw),
+    )
+    config = ArrConfig(url="https://sonarr.example.test", api_key="test-key")
+
+    # Abbreviated studio volume labels (GOTUHD_S4_D1_B5, GOTUHD_S7_D2_B5) match
+    # Sonarr via unanimous episode track names while ignoring short bonus promos.
+    s4_titles = [
+        TitleInfo(index=0, name="Game Of Thrones Season 4 Disc 1", duration_seconds=3400),
+        TitleInfo(index=1, name="Game Of Thrones Season 4 Disc 1", duration_seconds=3300),
+        TitleInfo(index=2, name="Other Show Season 1 Preview", duration_seconds=120),
+    ]
+    s4 = await resolve_library_series("GOTUHD_S4_D1_B5", s4_titles, config)
+    assert s4 is not None
+    assert (s4.title, s4.year, s4.media_type, s4.source, s4.external_id) == (
+        "Game of Thrones",
+        2011,
+        "tv",
+        "sonarr",
+        "42",
+    )
+    assert s4.confidence >= 0.88
+
+    s7 = await resolve_library_series(
+        "GOTUHD_S7_D2_B5",
+        [TitleInfo(index=0, name="Game Of Thrones Season 7 Disc 2", duration_seconds=3600)],
+        config,
+    )
+    assert s7 is not None and s7.external_id == "42"
+
+    # Season outside Sonarr's known seasons still rejects auto-match.
+    s9 = await resolve_library_series(
+        "GOTUHD_S9_D1_B5",
+        [TitleInfo(index=0, name="Game Of Thrones Season 9 Disc 1", duration_seconds=3400)],
+        config,
+    )
+    assert s9 is None
+
+    # Never override a volume label that already matches another managed series.
+    conflict = await resolve_library_series(
+        "DOCTOR_WHO_2005_S01_D1",
+        [TitleInfo(index=0, name="Game Of Thrones Season 1 Disc 1", duration_seconds=3400)],
+        config,
+    )
+    assert conflict is None
+
+    # Ambiguous track names or conflicting years refuse auto-match without querying Sonarr.
+    calls.clear()
+    ambiguous = await resolve_library_series(
+        "GOTUHD_S4_D1_B5",
+        [
+            TitleInfo(index=0, name="Game Of Thrones Season 4 Disc 1", duration_seconds=3400),
+            TitleInfo(index=1, name="House Of The Dragon Season 1 Disc 1", duration_seconds=3400),
+        ],
+        config,
+    )
+    assert ambiguous is None
+    assert calls == []
+
+    year_conflict = await resolve_library_series(
+        "GOTUHD_2022_S4_D1_B5",
+        [TitleInfo(index=0, name="Game Of Thrones (2011) Season 4 Disc 1", duration_seconds=3400)],
+        config,
+    )
+    assert year_conflict is None
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_abbreviated_tv_disc_retries_tmdb_with_track_series_name(monkeypatch):
+    queries = []
+
+    async def respond(request):
+        query = request.url.params["query"]
+        queries.append((request.url.path, query))
+        if query == "Game of Thrones":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "id": 1399,
+                            "name": "Game of Thrones",
+                            "first_air_date": "2011-04-17",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"results": []})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        "openripper.metadata.httpx.AsyncClient",
+        lambda **kw: original(transport=httpx.MockTransport(respond), **kw),
+    )
+    resolver = MetadataResolver("test-token")
+    match = await resolver.resolve(
+        "GOTUHD_S4_D1_B5",
+        [TitleInfo(index=0, name="Game Of Thrones Season 4 Disc 1", duration_seconds=3400)],
+    )
+    assert queries == [("/3/search/tv", "Gotuhd"), ("/3/search/tv", "Game of Thrones")]
+    assert (match.title, match.year, match.media_type, match.source, match.external_id) == (
+        "Game of Thrones",
+        2011,
+        "tv",
+        "tmdb",
+        "1399",
+    )
+    assert match.confidence >= 0.88
+
+    # Ambiguous track titles never trigger a guessed retry query.
+    queries.clear()
+    ambiguous = await resolver.resolve(
+        "GOTUHD_S4_D1_B5",
+        [
+            TitleInfo(index=0, name="Game Of Thrones Season 4 Disc 1", duration_seconds=3400),
+            TitleInfo(index=1, name="House Of The Dragon Season 1 Disc 1", duration_seconds=3400),
+        ],
+    )
+    assert queries == [("/3/search/tv", "Gotuhd")]
+    assert ambiguous.title == "Gotuhd"
+    assert ambiguous.confidence < 0.88
+
+
+@pytest.mark.asyncio
+async def test_abbreviated_tv_disc_offline_falls_back_to_disc_titles_without_autopublish():
+    resolver = MetadataResolver()
+    s4 = await resolver.resolve(
+        "GOTUHD_S4_D1_B5",
+        [TitleInfo(index=0, name="Game Of Thrones Season 4 Disc 1", duration_seconds=3400)],
+    )
+    assert (s4.title, s4.year, s4.media_type, s4.source) == (
+        "Game of Thrones",
+        None,
+        "tv",
+        "disc titles",
+    )
+    assert 0.6 <= s4.confidence < 0.88
+
+    s7 = await resolver.resolve(
+        "GOTUHD_S7_D2_B5",
+        [TitleInfo(index=0, name="Game Of Thrones Season 7 Disc 2", duration_seconds=3600)],
+    )
+    assert (s7.title, s7.year, s7.media_type, s7.source) == (
+        "Game of Thrones",
+        None,
+        "tv",
+        "disc titles",
+    )
+    assert 0.6 <= s7.confidence < 0.88
+
+    # Ambiguous track names stay on the low-confidence disc-label fallback.
+    ambiguous = await resolver.resolve(
+        "GOTUHD_S4_D1_B5",
+        [
+            TitleInfo(index=0, name="Game Of Thrones Season 4 Disc 1", duration_seconds=3400),
+            TitleInfo(index=1, name="House Of The Dragon Season 1 Disc 1", duration_seconds=3400),
+        ],
+    )
+    assert ambiguous.title == "Gotuhd"
+    assert ambiguous.confidence < 0.6
+
+    # Generic volume label with season marker derives the show name without auto-publishing.
+    generic_tv = await resolver.resolve(
+        "BLURAY_DISC_S4_D1",
+        [TitleInfo(index=0, name="Game Of Thrones Season 4 Disc 1", duration_seconds=3400)],
+    )
+    assert generic_tv.title == "Game of Thrones"
+    assert generic_tv.media_type == "tv"
+    assert generic_tv.confidence < 0.88
+
+
+@pytest.mark.asyncio
+async def test_abbreviated_and_generic_movie_discs_use_unanimous_feature_title(monkeypatch):
+    titles = [TitleInfo(index=0, name="The Dark Knight", duration_seconds=9120)]
+
+    offline = await MetadataResolver().resolve("TDK_UHD", titles)
+    assert (offline.title, offline.year, offline.media_type, offline.source) == (
+        "The Dark Knight",
+        None,
+        "movie",
+        "feature title",
+    )
+    assert offline.confidence < 0.88
+
+    tmdb_queries = []
+
+    async def respond_tmdb(request):
+        query = request.url.params["query"]
+        tmdb_queries.append(query)
+        if query == "The Dark Knight":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "id": 155,
+                            "media_type": "movie",
+                            "title": "The Dark Knight",
+                            "release_date": "2008-07-16",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"results": []})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        "openripper.metadata.httpx.AsyncClient",
+        lambda **kw: original(transport=httpx.MockTransport(respond_tmdb), **kw),
+    )
+    tmdb_match = await MetadataResolver("test-token").resolve("TDK_UHD", titles)
+    assert tmdb_queries == ["Tdk", "The Dark Knight"]
+    assert (tmdb_match.title, tmdb_match.year, tmdb_match.source, tmdb_match.external_id) == (
+        "The Dark Knight",
+        2008,
+        "tmdb",
+        "155",
+    )
+
+    movies = [{"id": 7, "title": "The Dark Knight", "year": 2008, "runtime": 152}]
+
+    async def respond_radarr(request):
+        return httpx.Response(200, json=movies)
+
+    monkeypatch.setattr(
+        "openripper.arr.httpx.AsyncClient",
+        lambda **kw: original(transport=httpx.MockTransport(respond_radarr), **kw),
+    )
+    config = ArrConfig(url="https://radarr.example.test", api_key="test-key")
+
+    for label in ("TDK_UHD", "BLURAY_DISC"):
+        radarr_match = await resolve_library_movie(label, titles, config)
+        assert radarr_match is not None
+        assert (radarr_match.title, radarr_match.year, radarr_match.source) == (
+            "The Dark Knight",
+            2008,
+            "radarr",
+        )
+
+    # Never override an abbreviated label that matches another managed movie.
+    movies.append({"id": 8, "title": "TDK", "year": 2008, "runtime": 152})
+    assert await resolve_library_movie("TDK_UHD", titles, config) is None
