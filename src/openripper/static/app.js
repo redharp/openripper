@@ -132,6 +132,7 @@ function relativeTime(value) {
   if (!value) return "—";
   const date = utcDate(value);
   const seconds = Math.round((date.getTime() - Date.now()) / 1000);
+  if (seconds >= 0 && seconds < 60) return "just now";
   const formatter = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
   const ranges = [
     ["year", 31536000],
@@ -184,6 +185,7 @@ function finalFolder(job) {
   // exact default disc layout without interrupting a rip to upgrade them.
   const prefs = appState.preferences;
   if (
+    job.media_type === "tv" ||
     prefs?.output_mode !== "disc" ||
     prefs.disc_folder_template !== "{disc} - {job_id}" ||
     !job.stage_path
@@ -285,18 +287,29 @@ function conciseEvent(event) {
     ? problemCopy(event.message)[0]
     : event.message.split("\n")[0];
 }
-function transferPhase(phase) {
+function transferPhase(phase, phaseMessage = "") {
   if (phase === "opening_title")
-    return { label: "Preparing title", detail: "MakeMKV is opening the disc" };
+    return {
+      label: "Preparing title",
+      detail: phaseMessage
+        ? `MakeMKV: ${phaseMessage}`
+        : "MakeMKV is opening the disc",
+    };
   if (phase === "verifying_video")
     return { label: "Verifying video", detail: "Checking the saved video" };
   return null;
 }
 
+function scanProgressPercent(job) {
+  const raw = job?.telemetry?.scan_progress;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return null;
+  return Math.max(0, Math.min(100, raw * 100));
+}
+
 function jobFeedback(job) {
   const t = job.telemetry || {};
   const isRip = job.status === "ripping";
-  const phase = isRip ? transferPhase(t.phase) : null;
+  const phase = isRip ? transferPhase(t.phase, t.phase_message) : null;
   const slow = isRip && !phase && t.seconds_since_write >= 60;
   let eta = t.eta_seconds;
   if (
@@ -376,14 +389,17 @@ function transferActivity(job, snapshotAge) {
 
   const t = job.telemetry || {};
 
-  if (job.status === "scanning")
+  if (job.status === "scanning") {
+    const scanPct = scanProgressPercent(job);
+    const scanStep = t.scan_message || "waiting for title information";
     return {
       kind: "working",
 
-      label: "Reading disc",
+      label: scanPct != null ? `Reading disc · ${Math.round(scanPct)}%` : "Reading disc",
 
-      detail: `Server updated ${age}s ago · waiting for title information`,
+      detail: `Server updated ${age}s ago · ${scanStep}`,
     };
+  }
 
   if (t.phase === "encoding")
     return {
@@ -403,7 +419,7 @@ function transferActivity(job, snapshotAge) {
       detail: `Server updated ${age}s ago`,
     };
 
-  const phase = transferPhase(t.phase);
+  const phase = transferPhase(t.phase, t.phase_message);
   if (phase)
     return {
       kind: "working",
@@ -510,7 +526,8 @@ function startNowButton(job) {
 function statusCopy(job, progress) {
   const messages = {
     scanning:
-      "Reading titles from the disc. MakeMKV does not report a scan percentage.",
+      job.telemetry?.scan_message ||
+      "Reading disc table of contents and title list…",
     queued: "Waiting for a free drive slot",
     ripping: progress ? `Ripping · ${progress}%` : "Starting rip",
     publishing: "Moving files into your library",
@@ -701,6 +718,8 @@ function patchJobRow(row, job, data) {
   const progress = Math.max(0, Math.min(100, (job.progress || 0) * 100));
   const f = jobFeedback(job);
   const isRip = job.status === "ripping";
+  const isScanning = job.status === "scanning";
+  const scanPct = isScanning ? scanProgressPercent(job) : null;
   const encoding = job.telemetry?.phase === "encoding";
   const badgeStatus = encoding ? "encoding" : job.status;
   const pill = $(".status-pill", row);
@@ -716,7 +735,8 @@ function patchJobRow(row, job, data) {
   }
   const percentEl = $("[data-job-percent]", row);
   if (percentEl) {
-    const percentText = progress.toFixed(1);
+    const percentText =
+      isScanning && scanPct != null ? String(Math.round(scanPct)) : progress.toFixed(1);
     if (percentEl.firstChild?.nodeType === Node.TEXT_NODE) {
       percentEl.firstChild.nodeValue = percentText;
     } else {
@@ -725,17 +745,25 @@ function patchJobRow(row, job, data) {
   }
   const track = $(".progress-track", row);
   if (track) {
-    const indeterminate = job.status === "scanning" || Boolean(f.phase);
+    const determinateScan = isScanning && scanPct != null;
+    const indeterminate = (isScanning && !determinateScan) || Boolean(f.phase);
+    const trackProgress = determinateScan ? scanPct / 100 : progress / 100;
     track.classList.toggle("indeterminate", indeterminate);
-    track.style.setProperty("--progress", String(progress / 100));
+    track.style.setProperty("--progress", String(trackProgress));
     track.setAttribute("aria-label", titleFor(job));
-    if (isRip && !f.phase) {
-      track.setAttribute("aria-valuenow", progress.toFixed(1));
+    if ((isRip && !f.phase) || determinateScan) {
+      track.setAttribute(
+        "aria-valuenow",
+        determinateScan ? String(Math.round(scanPct)) : progress.toFixed(1),
+      );
       track.setAttribute("aria-valuemin", "0");
       track.setAttribute("aria-valuemax", "100");
       track.removeAttribute("aria-valuetext");
     } else {
-      track.setAttribute("aria-valuetext", f.phase?.label || "Reading disc");
+      track.setAttribute(
+        "aria-valuetext",
+        f.phase?.label || (isScanning && job.telemetry?.scan_message) || "Reading disc",
+      );
       track.removeAttribute("aria-valuenow");
       track.removeAttribute("aria-valuemin");
       track.removeAttribute("aria-valuemax");
@@ -801,9 +829,12 @@ function renderQueue(data) {
   const phaseCategory = (job) =>
     job.telemetry?.phase === "encoding"
       ? "encoding"
-      : job.status === "ripping" && transferPhase(job.telemetry?.phase)
+      : job.status === "ripping" &&
+          transferPhase(job.telemetry?.phase, job.telemetry?.phase_message)
         ? "phase"
-        : "normal";
+        : job.status === "scanning" && scanProgressPercent(job) != null
+          ? "scan_progress"
+          : "normal";
   const layoutKey = !sorted.length
     ? `empty:${prefs.auto_rip === false}`
     : JSON.stringify({
@@ -855,12 +886,24 @@ function renderQueue(data) {
                   );
                   const f = jobFeedback(job);
                   const isRip = job.status === "ripping";
+                  const isScanning = job.status === "scanning";
+                  const scanPct = isScanning ? scanProgressPercent(job) : null;
+                  const determinateScan = isScanning && scanPct != null;
+                  const showPercent = (isRip && !f.phase) || determinateScan;
+                  const percentText = determinateScan
+                    ? String(Math.round(scanPct))
+                    : progress.toFixed(1);
+                  const indeterminate =
+                    (isScanning && !determinateScan) || Boolean(f.phase);
+                  const trackProgress = determinateScan
+                    ? scanPct / 100
+                    : progress / 100;
                   const encoding = job.telemetry?.phase === "encoding";
                   const estimates = f.phase
                     ? ""
                     : `<div><strong data-live-estimate data-job-speed>${escapeHtml(f.speed)}</strong>Write speed</div><div><strong data-live-estimate data-job-eta>${escapeHtml(f.eta)}</strong>Estimated remaining</div>`;
 
-                  return `<article class="job-row" data-job="${escapeHtml(job.id)}"><div class="job-top"><div class="job-title">${badge(encoding ? "encoding" : job.status)}<h3 data-job-title>${escapeHtml(titleFor(job))}</h3><p data-job-subtitle>Drive ${escapeHtml(driveLabel(job))}${job.telemetry?.title_count ? ` · Title ${job.telemetry.title_number} of ${job.telemetry.title_count}` : ""}</p></div>${isRip && !f.phase ? `<div class="job-percent" data-job-percent>${progress.toFixed(1)}<small>%</small></div>` : ""}</div>${isRip || job.status === "scanning" ? `<div class="progress-track ${job.status === "scanning" || f.phase ? "indeterminate" : ""}" role="progressbar" aria-label="${escapeHtml(titleFor(job))}" ${isRip && !f.phase ? `aria-valuenow="${progress.toFixed(1)}" aria-valuemin="0" aria-valuemax="100"` : `aria-valuetext="${escapeHtml(f.phase?.label || "Reading disc")}"`} style="--progress:${progress / 100}"><span></span></div>` : ""}${transferMarkup(job)}${ripLocation(job)}<div class="job-bottom">${isRip ? `<div class="job-measures"><div><strong data-job-bytes>${escapeHtml(f.bytes)}</strong><span data-job-bytes-label>${job.telemetry?.bytes_written != null ? "Copied" : "Time ripping"}</span></div>${estimates}</div>` : `<p class="job-note" data-job-note>${escapeHtml(jobNoteCopy(job, progress, encoding, data))}</p>`}<div class="job-actions">${detail(job)}${job.status === "needs_review" ? `<button class="mini-button" data-action="review" data-job="${escapeHtml(job.id)}">${reviewAction(job)}</button>` : `<button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel</button>`}</div></div><p class="job-note warning" data-read-warning${f.warning ? "" : " hidden"}>${escapeHtml(f.warning)}</p></article>`;
+                  return `<article class="job-row" data-job="${escapeHtml(job.id)}"><div class="job-top"><div class="job-title">${badge(encoding ? "encoding" : job.status)}<h3 data-job-title>${escapeHtml(titleFor(job))}</h3><p data-job-subtitle>Drive ${escapeHtml(driveLabel(job))}${job.telemetry?.title_count ? ` · Title ${job.telemetry.title_number} of ${job.telemetry.title_count}` : ""}</p></div>${showPercent ? `<div class="job-percent" data-job-percent>${percentText}<small>%</small></div>` : ""}</div>${isRip || isScanning ? `<div class="progress-track ${indeterminate ? "indeterminate" : ""}" role="progressbar" aria-label="${escapeHtml(titleFor(job))}" ${showPercent ? `aria-valuenow="${percentText}" aria-valuemin="0" aria-valuemax="100"` : `aria-valuetext="${escapeHtml(f.phase?.label || (isScanning && job.telemetry?.scan_message) || "Reading disc")}"`} style="--progress:${trackProgress}"><span></span></div>` : ""}${transferMarkup(job)}${ripLocation(job)}<div class="job-bottom">${isRip ? `<div class="job-measures"><div><strong data-job-bytes>${escapeHtml(f.bytes)}</strong><span data-job-bytes-label>${job.telemetry?.bytes_written != null ? "Copied" : "Time ripping"}</span></div>${estimates}</div>` : `<p class="job-note" data-job-note>${escapeHtml(jobNoteCopy(job, progress, encoding, data))}</p>`}<div class="job-actions">${detail(job)}${job.status === "needs_review" ? `<button class="mini-button" data-action="review" data-job="${escapeHtml(job.id)}">${reviewAction(job)}</button>` : `<button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel</button>`}</div></div><p class="job-note warning" data-read-warning${f.warning ? "" : " hidden"}>${escapeHtml(f.warning)}</p></article>`;
                 })
                 .join("")}</div>`
             : ""
@@ -1459,18 +1502,27 @@ function renderJobDetail(job) {
   const estimates = f.phase
     ? ""
     : `<div><span>Write speed</span><strong>${escapeHtml(f.speed)}</strong></div><div><span>Estimated remaining</span><strong>${escapeHtml(f.eta)}</strong></div>`;
+  const scanPct = job.status === "scanning" ? scanProgressPercent(mergedJob) : null;
   const progressText =
     job.status === "queued"
       ? "Waiting for a slot"
       : job.status === "scanning"
-        ? "Reading disc"
+        ? scanPct != null
+          ? `Reading disc · ${Math.round(scanPct)}%`
+          : "Reading disc"
         : encoding
           ? `Encoding${telemetry.title_count ? ` title ${telemetry.title_number} of ${telemetry.title_count}` : ""} · ${Math.round((telemetry.encode_progress || 0) * 100)}%`
           : f.phase?.label || `${((job.progress || 0) * 100).toFixed(1)}%`;
 
+  const phaseNote =
+    f.phase?.detail ||
+    (job.status === "scanning" && telemetry.scan_message
+      ? telemetry.scan_message
+      : "");
+
   $("#job-dialog-title").textContent = titleFor(job);
   body.innerHTML =
-    `${needsEpisodeMatching(job) ? '<span class="status-pill needs_review">Needs episode matching</span>' : badge(encoding ? "encoding" : job.status)}<div class="detail-stats"><div><span>Drive</span><strong>${escapeHtml(driveLabel(job))}</strong></div><div><span>Progress</span><strong>${escapeHtml(progressText)}</strong></div><div><span>${needsEpisodeMatching(job) ? "Library status" : job.completed_at ? "Finished" : "Time ripping"}</span><strong title="${escapeHtml(exactTime(job.completed_at || job.started_at))}">${escapeHtml(needsEpisodeMatching(job) ? "Not published" : job.completed_at ? relativeTime(job.completed_at) : elapsedTime(job.started_at))}</strong></div></div>${job.error ? `<div class="error-summary"><strong>${escapeHtml(problem[0])}</strong><p>${escapeHtml(problem[1])}</p>${uhdErrorHint(job)}</div>` : ""}${f.phase ? `<p class="job-note">${escapeHtml(f.phase.detail)}</p>` : ""}${job.status === "ripping" ? `<div class="detail-stats">${estimates}<div><span>Written</span><strong>${escapeHtml(f.bytes)}</strong></div></div>` : ""}<section class="detail-block"><h3>${job.final_path ? "Saved location" : "Final destination"}</h3><p class="path">${escapeHtml(destination || "Determined after the disc scan")}</p>${job.stage_path && !job.final_path && job.stage_path !== destination ? `<details data-detail-section="staging"${openSections.has("staging") ? " open" : ""}><summary>Temporary staging location</summary><p class="path">${escapeHtml(job.stage_path)}</p></details>` : ""}</section>${readWarningMarkup(f)}<section class="detail-block"><h3>Selected titles · ${selected.length}</h3><div class="detail-list">${selected.length ? selected.map((t) => `<div><strong>${escapeHtml(t.name || `Title ${t.title_index}`)}</strong><small>Title ${t.title_index} · ${escapeHtml(t.playlist || "Source unavailable")} · ${escapeHtml(formatDuration(t.duration_seconds))} · ${escapeHtml(formatBytes(t.size_bytes))}${t.ripped_path ? " · saved" : ""}</small></div>`).join("") : `<p class="detail-empty">${job.status === "queued" ? "Title selection begins when a slot opens." : job.status === "failed" ? "The disc scan did not return usable titles." : "Titles appear after the disc scan finishes."}</p>`}</div></section>${typeof integrationSummary === "function" ? integrationSummary(job) : ""}<section class="detail-block"><h3>Recent events</h3><div class="detail-list">${(
+    `${needsEpisodeMatching(job) ? '<span class="status-pill needs_review">Needs episode matching</span>' : badge(encoding ? "encoding" : job.status)}<div class="detail-stats"><div><span>Drive</span><strong>${escapeHtml(driveLabel(job))}</strong></div><div><span>Progress</span><strong>${escapeHtml(progressText)}</strong></div><div><span>${needsEpisodeMatching(job) ? "Library status" : job.completed_at ? "Finished" : "Time ripping"}</span><strong title="${escapeHtml(exactTime(job.completed_at || job.started_at))}">${escapeHtml(needsEpisodeMatching(job) ? "Not published" : job.completed_at ? relativeTime(job.completed_at) : elapsedTime(job.started_at))}</strong></div></div>${job.error ? `<div class="error-summary"><strong>${escapeHtml(problem[0])}</strong><p>${escapeHtml(problem[1])}</p>${uhdErrorHint(job)}</div>` : ""}${phaseNote ? `<p class="job-note">${escapeHtml(phaseNote)}</p>` : ""}${job.status === "ripping" ? `<div class="detail-stats">${estimates}<div><span>Written</span><strong>${escapeHtml(f.bytes)}</strong></div></div>` : ""}<section class="detail-block"><h3>${job.final_path ? "Saved location" : "Final destination"}</h3><p class="path">${escapeHtml(destination || "Determined after the disc scan")}</p>${job.stage_path && !job.final_path && job.stage_path !== destination ? `<details data-detail-section="staging"${openSections.has("staging") ? " open" : ""}><summary>Temporary staging location</summary><p class="path">${escapeHtml(job.stage_path)}</p></details>` : ""}</section>${readWarningMarkup(f)}<section class="detail-block"><h3>Selected titles · ${selected.length}</h3><div class="detail-list">${selected.length ? selected.map((t) => `<div><strong>${escapeHtml(t.name || `Title ${t.title_index}`)}</strong><small>Title ${t.title_index} · ${escapeHtml(t.playlist || "Source unavailable")} · ${escapeHtml(formatDuration(t.duration_seconds))} · ${escapeHtml(formatBytes(t.size_bytes))}${t.ripped_path ? " · saved" : ""}</small></div>`).join("") : `<p class="detail-empty">${job.status === "queued" ? "Title selection begins when a slot opens." : job.status === "failed" ? "The disc scan did not return usable titles." : "Titles appear after the disc scan finishes."}</p>`}</div></section>${typeof integrationSummary === "function" ? integrationSummary(job) : ""}<section class="detail-block"><h3>Recent events</h3><div class="detail-list">${(
       job.events || []
     )
       .slice(0, 8)

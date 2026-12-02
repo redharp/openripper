@@ -363,3 +363,96 @@ async def test_check_compatibility_rejects_active_drive(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="active ingest"):
         await service.check_compatibility(drive.id)
+
+
+@pytest.mark.asyncio
+async def test_queue_drive_records_season_and_year_without_fabricating_season_01(
+    tmp_path: Path,
+) -> None:
+    service = make_service(tmp_path, output_mode="library", auto_rip=False)
+    drive = (await service.backend.list_drives())[0]
+    drive.disc_name = "GOTUHD_S4_D1_B5"
+    service.database.upsert_drive(drive.to_dict())
+
+    job_id = service.queue_drive(drive, hold=True)
+    detail = service.database.job_detail(job_id)
+    assert detail is not None
+    assert detail["media_type"] == "tv"
+    assert detail["season"] == 4
+    assert detail["year"] is None
+
+    (active,) = service.overview()["active_jobs"]
+    assert Path(active["destination_folder"]) == service.settings.tv_root / "Gotuhd" / "Season 04"
+
+    # A TV job with a year in its disc label captures year and season before scanning.
+    drive2 = type(drive)(
+        "drive-2", 1, "Test DVD drive", "/dev/sr1", "EXAMPLE_SHOW_2021_S3_D1", "ready"
+    )
+    service.database.upsert_drive(drive2.to_dict())
+    job2_id = service.queue_drive(drive2, hold=True)
+    detail2 = service.database.job_detail(job2_id)
+    assert detail2 is not None
+    assert detail2["year"] == 2021
+    assert detail2["season"] == 3
+    assert service.destination_folder(detail2) == (
+        service.settings.tv_root / "Example Show (2021)" / "Season 03"
+    )
+
+    # A TV job with unknown season stays at the show folder instead of fabricating Season 01.
+    no_season_job = {
+        **detail,
+        "title": "Unknown Season Show",
+        "year": None,
+        "season": None,
+        "episode_start": None,
+    }
+    assert service.destination_folder(no_season_job) == (
+        service.settings.tv_root / "Unknown Season Show"
+    )
+    # Explicit Season 00 (Specials) is still preserved.
+    specials_job = {**no_season_job, "season": 0}
+    assert service.destination_folder(specials_job) == (
+        service.settings.tv_root / "Unknown Season Show" / "Season 00"
+    )
+
+
+@pytest.mark.asyncio
+async def test_scan_disc_streams_progress_telemetry_and_clears_after_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = make_service(tmp_path, output_mode="library", review_before_rip=True)
+    snapshots: list[tuple[str, dict]] = []
+
+    async def capture() -> None:
+        for job in service.overview()["active_jobs"]:
+            snapshots.append((job["status"], dict(job["telemetry"])))
+
+    async def scan_with_progress(device: str, progress=None):
+        assert progress is not None
+        await progress(0.0, "Opening Blu-ray disc")
+        await progress(0.42, "Processing title sets")
+        await progress(1.0, "Processing title sets")
+        return [TitleInfo(index=0, name="MainFeature", duration_seconds=7200)]
+
+    monkeypatch.setattr(service, "broadcast", capture)
+    monkeypatch.setattr(service.backend, "scan_disc", scan_with_progress)
+
+    await service.poll_once()
+    await finish(service)
+
+    scanning_frames = [telemetry for status, telemetry in snapshots if status == "scanning"]
+    assert any(
+        frame.get("phase") == "scanning"
+        and frame.get("scan_message") == "Opening Blu-ray disc"
+        and frame.get("scan_progress") == 0.0
+        for frame in scanning_frames
+    )
+    assert any(
+        frame.get("phase") == "scanning"
+        and frame.get("scan_message") == "Processing title sets"
+        and frame.get("scan_progress") == pytest.approx(0.42)
+        for frame in scanning_frames
+    )
+    (review_job,) = service.overview()["active_jobs"]
+    assert review_job["status"] == "needs_review"
+    assert review_job["telemetry"] == {}

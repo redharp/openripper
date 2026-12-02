@@ -24,4 +24,25 @@ assert.equal(context.finalFolder({ ...job, destination_folder: "/server-authorit
 assert.equal(context.finalFolder({ ...job, stage_path: "/unexpected/location" }), "");
 context.appState.preferences.disc_folder_template = "{title} - {job_id}";
 assert.equal(context.finalFolder(job), "");
+// Regression: TV jobs without destination_folder must not fall back to disc-folder paths or fabricate Season 01.
+context.appState.preferences.disc_folder_template = "{disc} - {job_id}";
+assert.equal(
+  context.finalFolder({
+    ...job,
+    media_type: "tv",
+    season: null,
+    disc_name: "GOTUHD_S4_D1_B5",
+    stage_path: "/library/.openripper-staging/abc123",
+  }),
+  "",
+);
+assert.equal(
+  context.finalFolder({
+    ...job,
+    media_type: "tv",
+    season: null,
+    destination_folder: "/media/library/tv/Gotuhd",
+  }),
+  "/media/library/tv/Gotuhd",
+);
 console.log("Final folder compatibility checks passed");

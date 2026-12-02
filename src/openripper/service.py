@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import inspect
 import os
 import shutil
 import tempfile
@@ -68,6 +69,32 @@ def _nonempty_file(path: Path) -> bool:
         return path.is_file() and path.stat().st_size > 0
     except OSError:
         return False
+
+
+async def _invoke_scan_disc(scan_fn: Any, device: str, progress: Any) -> list[TitleInfo]:
+    """Pass scan progress when the backend's scan_disc accepts it."""
+    try:
+        params = list(inspect.signature(scan_fn).parameters.values())
+    except (TypeError, ValueError):
+        return await scan_fn(device)
+    if any(
+        param.name == "progress"
+        and param.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        for param in params
+    ) or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params):
+        return await scan_fn(device, progress=progress)
+    positional = [
+        param
+        for param in params
+        if param.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(positional) >= 2 or any(
+        param.kind == inspect.Parameter.VAR_POSITIONAL for param in params
+    ):
+        return await scan_fn(device, progress)
+    return await scan_fn(device)
 
 
 def stage_bytes(stage: Path) -> int:
@@ -503,18 +530,24 @@ class RipperService:
         job_id = uuid.uuid4().hex
         provisional = f"{drive.id}:{drive.disc_name}"
         media_type = disc_media_type(drive.disc_name)
+        title, year = disc_title(drive.disc_name)
+        season = disc_season(drive.disc_name) if media_type == "tv" else None
         self.database.create_job(
             {
                 "id": job_id,
                 "drive_id": drive.id,
                 "disc_name": drive.disc_name,
                 "fingerprint": provisional,
-                "title": disc_title(drive.disc_name)[0],
+                "title": title,
+                "year": year,
+                "season": season,
                 "media_type": media_type,
                 "status": "awaiting_start" if hold else "queued",
                 "stage_path": str(self.staging_folder(drive.id, media_type, job_id)),
             }
         )
+        if season is not None:
+            self.database.update_job(job_id, season=season)
         self.database.add_event(
             f"Detected {drive.disc_name}", job_id=job_id, details={"drive": drive.name}
         )
@@ -556,10 +589,17 @@ class RipperService:
         )
         self._seen_drives.add(drive.id)
         self._media_labels[drive.id] = drive.disc_name
+        resolved_type = job["media_type"] if media_type == "auto" else media_type
+        resolved_season = (
+            job["season"]
+            if media_type == "auto"
+            else (disc_season(drive.disc_name) if resolved_type == "tv" else None)
+        )
         self.database.update_job(
             job_id,
             status="queued",
-            media_type=job["media_type"] if media_type == "auto" else media_type,
+            media_type=resolved_type,
+            season=resolved_season,
         )
         self._track_task(
             job_id,
@@ -607,13 +647,60 @@ class RipperService:
             firmware_message="Rips 4K UHD, Blu-ray and DVD",
         )
 
+    async def _scan_disc(self, job_id: str, device: str) -> list[TitleInfo]:
+        last_update = 0.0
+        last_progress = -1.0
+        last_message = ""
+        self._telemetry[job_id] = {
+            "phase": "scanning",
+            "scan_progress": 0.0,
+            "scan_message": "",
+        }
+        await self.broadcast()
+
+        async def report_scan(value: float, message: str) -> None:
+            nonlocal last_update, last_progress, last_message
+            measured = round(max(0.0, min(1.0, float(value))), 4)
+            text = str(message or "").strip()
+            telemetry = self._telemetry.setdefault(
+                job_id,
+                {"phase": "scanning", "scan_progress": 0.0, "scan_message": ""},
+            )
+            telemetry["phase"] = "scanning"
+            telemetry["scan_progress"] = measured
+            if text:
+                telemetry["scan_message"] = text
+            now = time.monotonic()
+            message_changed = bool(text) and text != last_message
+            progress_rounded = round(measured, 3)
+            became_determinate = last_progress <= 0.0 < measured
+            if not (
+                message_changed
+                or became_determinate
+                or measured >= 1.0
+                or last_update == 0.0
+                or (now - last_update) >= 0.5
+                or (progress_rounded != last_progress and (now - last_update) >= 0.25)
+            ):
+                return
+            last_update = now
+            last_progress = progress_rounded
+            if text:
+                last_message = text
+            await self.broadcast()
+
+        try:
+            return await _invoke_scan_disc(self.backend.scan_disc, device, report_scan)
+        finally:
+            if self._telemetry.get(job_id, {}).get("phase") == "scanning":
+                self._telemetry.pop(job_id, None)
+
     async def _process_job(
         self, job_id: str, drive: DriveInfo, *, media_type: str | None = None
     ) -> None:
         try:
             self.database.update_job(job_id, status="scanning")
-            await self.broadcast()
-            titles = await self.backend.scan_disc(drive.device)
+            titles = await self._scan_disc(job_id, drive.device)
             self._confirm_libredrive_if_observed(drive)
             if not titles:
                 raise MakeMKVError("MakeMKV found no usable titles on the disc")
@@ -834,17 +921,27 @@ class RipperService:
 
                 async def report(value: float, message: str, *, current: int = offset) -> None:
                     nonlocal reported_value, last_progress_update, last_overall_rounded
-                    if message.startswith("Disc read error"):
+                    text = str(message or "").strip()
+                    if text.startswith("Disc read error"):
                         telemetry = self._telemetry.setdefault(job_id, {})
-                        if telemetry.get("read_warning") != message:
-                            self.database.add_event(message, job_id=job_id, level="warning")
-                            telemetry["read_warning"] = message
+                        if telemetry.get("read_warning") != text:
+                            self.database.add_event(text, job_id=job_id, level="warning")
+                            telemetry["read_warning"] = text
                             await self.broadcast()
+                        return
+                    if value <= 0:
+                        if text:
+                            telemetry = self._telemetry.setdefault(job_id, {})
+                            if telemetry.get("phase_message") != text:
+                                telemetry["phase_message"] = text
+                                await self.broadcast()
                         return
                     measured = max(0.0, min(1.0, value))
                     if measured <= reported_value:
                         return
                     reported_value = measured
+                    if telemetry := self._telemetry.get(job_id):
+                        telemetry.pop("phase_message", None)
                     overall = (current + reported_value) / len(selected_titles)
                     rounded = round(overall, 3)
                     now = time.monotonic()
@@ -888,9 +985,10 @@ class RipperService:
                         )
                         if attempt_bytes > previous_attempt_bytes:
                             telemetry.pop("phase", None)
+                            telemetry.pop("phase_message", None)
                             telemetry.pop("read_warning", None)
                         previous_attempt_bytes = attempt_bytes
-                        if title.size_bytes > 0:
+                        if attempt_bytes > 0 and title.size_bytes > 0:
                             await report(
                                 min(0.995, attempt_bytes / title.size_bytes), "Ripping title"
                             )
@@ -1089,11 +1187,19 @@ class RipperService:
         if self.settings.output_mode == "library" or job["media_type"] == "tv":
             if job["media_type"] == "tv":
                 root = Path(override) / "TV" if override else self.settings.tv_root
+                if job["season"] is None:
+                    return tv_destination(
+                        root,
+                        show=job["title"],
+                        year=job["year"],
+                        season=1,
+                        episode=1,
+                    ).parent.parent
                 return tv_destination(
                     root,
                     show=job["title"],
                     year=job["year"],
-                    season=int(job["season"] if job["season"] is not None else 1),
+                    season=int(job["season"]),
                     episode=int(job["episode_start"] or 1),
                 ).parent
             root = Path(override) / "Movies" if override else self.settings.movie_root
@@ -1626,8 +1732,7 @@ class RipperService:
                 job = self.database.job_detail(job_id)
                 assert job
                 self.database.update_job(job_id, status="scanning")
-                await self.broadcast()
-                titles = await self.backend.scan_disc(drive.device)
+                titles = await self._scan_disc(job_id, drive.device)
                 self._confirm_libredrive_if_observed(drive)
                 if not titles or fingerprint_disc(drive.disc_name, titles) != job["fingerprint"]:
                     raise ValueError(

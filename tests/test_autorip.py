@@ -885,3 +885,76 @@ async def test_retry_preserves_manual_media_type_and_dismisses_stale_awaiting_st
     retried = service.database.job_detail(first_id)
     assert retried["media_type"] == "tv"
     assert retried["status"] == "needs_review"
+
+
+@pytest.mark.asyncio
+async def test_rip_phase_messages_stream_without_advancing_progress_before_writes(
+    tmp_path, monkeypatch
+):
+    service = make_service(tmp_path, artwork_enabled=False, verify_video=False)
+    service.settings.simulate = False
+    opening_seen = asyncio.Event()
+    processing_seen = asyncio.Event()
+    first_write = asyncio.Event()
+    snapshots: list[tuple[float, dict]] = []
+
+    original_wait = asyncio.wait
+
+    async def sample_soon(tasks, *, timeout):
+        return await original_wait(tasks, timeout=min(timeout, 0.01))
+
+    async def capture():
+        for job in service.overview()["active_jobs"]:
+            if job["status"] != "ripping":
+                continue
+            telemetry = dict(job["telemetry"])
+            snapshots.append((job["progress"], telemetry))
+            if telemetry.get("phase_message") == "Opening Blu-ray disc":
+                opening_seen.set()
+            if (
+                telemetry.get("phase_message") == "Processing title sets"
+                and telemetry.get("bytes_written") == 0
+            ):
+                processing_seen.set()
+            if telemetry.get("bytes_written", 0) > 0:
+                first_write.set()
+
+    async def scan(device):
+        return [TitleInfo(index=0, name="Episode 1", duration_seconds=3600, size_bytes=10_000)]
+
+    async def rip(device, title_index, destination, progress):
+        output = destination / "title00.mkv"
+        await progress(0.0, "Opening Blu-ray disc")
+        await asyncio.wait_for(opening_seen.wait(), timeout=2)
+        await progress(0.0, "Processing title sets")
+        await asyncio.wait_for(processing_seen.wait(), timeout=2)
+        output.write_bytes(b"x" * 3500)
+        await progress(0.35, "Ripping title")
+        await asyncio.wait_for(first_write.wait(), timeout=2)
+        return output
+
+    monkeypatch.setattr("openripper.service.asyncio.wait", sample_soon)
+    monkeypatch.setattr("openripper.service.optical_media_labels", lambda **_: {})
+    monkeypatch.setattr(service, "broadcast", capture)
+    monkeypatch.setattr(service.backend, "scan_disc", scan)
+    monkeypatch.setattr(service.backend, "rip_title", rip)
+
+    await service.poll_once()
+    await asyncio.wait_for(finish(service), timeout=5)
+
+    pre_write = [
+        (prog, t)
+        for prog, t in snapshots
+        if t.get("bytes_written", 0) == 0 and t.get("phase_message")
+    ]
+    assert pre_write
+    assert all(prog == 0 for prog, _ in pre_write)
+    assert any(t["phase_message"] == "Opening Blu-ray disc" for _, t in pre_write)
+    assert any(t["phase_message"] == "Processing title sets" for _, t in pre_write)
+    # The zero-byte sampling loop must never clobber MakeMKV's live phase message.
+    assert all(t["phase_message"] != "Ripping title" for _, t in pre_write)
+
+    post_write = [(prog, t) for prog, t in snapshots if t.get("bytes_written", 0) > 0]
+    assert post_write
+    assert any(prog >= 0.35 for prog, _ in post_write)
+    assert all("phase" not in t and "phase_message" not in t for _, t in post_write)
