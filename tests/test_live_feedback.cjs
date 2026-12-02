@@ -135,3 +135,135 @@ rowCtx.appState.missingArtwork.add("job-404");
 const missingHtml = rowCtx.completedRowMarkup(completedJob, true, () => "<button>Details</button>");
 assert.doesNotMatch(missingHtml, /<img class="poster-thumb"/);
 console.log("Completed-row artwork stays hidden until loaded");
+
+// Regression: live scanning telemetry updates transferActivity, statusCopy, and in-place row patching.
+const scanningIdle = {
+  status: "scanning",
+  telemetry: { phase: "scanning", scan_progress: 0, scan_message: "" },
+};
+assert.equal(transferActivity(scanningIdle, 1).label, "Reading disc");
+assert.match(transferActivity(scanningIdle, 1).detail, /waiting for title information/);
+
+const scanningProgress = {
+  status: "scanning",
+  telemetry: {
+    phase: "scanning",
+    scan_progress: 0.42,
+    scan_message: "Processing title sets",
+  },
+};
+assert.equal(transferActivity(scanningProgress, 1).label, "Reading disc · 42%");
+assert.match(transferActivity(scanningProgress, 1).detail, /Processing title sets/);
+
+const openingWithPhaseMsg = {
+  ...preparation,
+  telemetry: {
+    ...preparation.telemetry,
+    phase: "opening_title",
+    phase_message: "Opening Blu-ray disc",
+  },
+};
+assert.equal(transferActivity(openingWithPhaseMsg, 2).label, "Preparing title");
+assert.match(
+  transferActivity(openingWithPhaseMsg, 2).detail,
+  /MakeMKV: Opening Blu-ray disc/,
+);
+assert.equal(
+  context.jobFeedback(openingWithPhaseMsg).phase.detail,
+  "MakeMKV: Opening Blu-ray disc",
+);
+
+// Test statusCopy, jobNoteCopy, patchJobRow, and relativeTime directly from app.js.
+const patchCtx = {
+  Node: { TEXT_NODE: 3 },
+  humanStatus: (s) => s,
+  titleFor: (j) => j.title || j.disc_name || "Disc",
+  driveLabel: () => "/dev/sr0",
+  ripLocationInner: () => "",
+  formatBytes: (n) => `${n} B`,
+  formatDuration: (n) => `${n}s`,
+  elapsedTime: () => "10s elapsed",
+  $: (sel, root) => root?._elements?.[sel] || null,
+};
+vm.createContext(patchCtx);
+vm.runInContext(
+  [
+    source.slice(source.indexOf("function relativeTime("), source.indexOf("function elapsedTime(")),
+    source.slice(source.indexOf("function utcDate("), source.indexOf("function titleFor(")),
+    source.slice(source.indexOf("function transferPhase("), source.indexOf("function transferMarkup(")),
+    source.slice(source.indexOf("function statusCopy("), source.indexOf("function badge(")),
+    source.slice(source.indexOf("function jobNoteCopy("), source.indexOf("function renderQueue(")),
+  ].join("\n"),
+  patchCtx,
+);
+
+assert.equal(
+  patchCtx.statusCopy(scanningIdle, 0),
+  "Reading disc table of contents and title list…",
+);
+assert.doesNotMatch(
+  patchCtx.statusCopy(scanningIdle, 0),
+  /does not report a scan percentage/i,
+);
+assert.equal(patchCtx.statusCopy(scanningProgress, 0), "Processing title sets");
+
+function makeMockRow() {
+  const classes = new Set(["indeterminate"]);
+  const attrs = new Map();
+  const styles = new Map();
+  const track = {
+    classList: {
+      toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
+      has: (name) => classes.has(name),
+    },
+    style: {
+      setProperty: (k, v) => styles.set(k, v),
+      getPropertyValue: (k) => styles.get(k),
+    },
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    removeAttribute: (k) => attrs.delete(k),
+    getAttribute: (k) => attrs.get(k),
+  };
+  const percentTextNode = { nodeType: 3, nodeValue: "0" };
+  const percentEl = { firstChild: percentTextNode, innerHTML: "" };
+  const noteEl = { textContent: "" };
+  const pill = { className: "", textContent: "" };
+  return {
+    _elements: {
+      ".progress-track": track,
+      "[data-job-percent]": percentEl,
+      "[data-job-note]": noteEl,
+      ".status-pill": pill,
+    },
+    track,
+    percentTextNode,
+    noteEl,
+  };
+}
+
+const mockRow = makeMockRow();
+patchCtx.patchJobRow(
+  mockRow,
+  { id: "scan-1", title: "Game of Thrones", ...scanningProgress },
+  { runtime: { version: "0.3.0" } },
+);
+assert.equal(mockRow.track.classList.has("indeterminate"), false);
+assert.equal(mockRow.track.style.getPropertyValue("--progress"), "0.42");
+assert.equal(mockRow.track.getAttribute("aria-valuenow"), "42");
+assert.equal(mockRow.percentTextNode.nodeValue, "42");
+assert.equal(mockRow.noteEl.textContent, "Processing title sets");
+
+// Regression: tiny future clock skew (< 60s) clamps to "just now" instead of "in 17 seconds".
+const fixedNow = Date.UTC(2026, 11, 2, 22, 0, 0);
+const vmDate = vm.runInContext("Date", patchCtx);
+const originalDateNow = vmDate.now;
+vmDate.now = () => fixedNow;
+try {
+  assert.equal(patchCtx.relativeTime(new Date(fixedNow + 17_000).toISOString()), "just now");
+  assert.equal(patchCtx.relativeTime(new Date(fixedNow + 59_000).toISOString()), "just now");
+  assert.match(patchCtx.relativeTime(new Date(fixedNow + 180_000).toISOString()), /in 3 minutes/);
+  assert.match(patchCtx.relativeTime(new Date(fixedNow - 20_000).toISOString()), /20 seconds ago/);
+} finally {
+  vmDate.now = originalDateNow;
+}
+console.log("Live scan progress, opening phase telemetry, and clock skew checks passed");

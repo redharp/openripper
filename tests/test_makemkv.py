@@ -361,3 +361,330 @@ async def test_eject_converts_missing_binary_to_makemkv_error(monkeypatch):
     monkeypatch.setattr(asyncio, "create_subprocess_exec", missing)
     with pytest.raises(MakeMKVError, match="Unable to open the tray"):
         await MakeMKVBackend().eject("/dev/sr0")
+
+
+@pytest.mark.asyncio
+async def test_rip_title_ignores_opening_progress_until_saving_starts(tmp_path, monkeypatch):
+    """Opening/analyzing PRGV 100% must not jump rip progress before MKV saving begins."""
+    stream = asyncio.StreamReader()
+    stream.feed_data(
+        b'PRGT:3007,0,"Opening Blu-ray disc"\n'
+        b'PRGC:3007,0,"Opening Blu-ray disc"\n'
+        b"PRGV:0,0,65536\n"
+        b'PRGC:3301,0,"Processing title sets"\n'
+        b"PRGV:32768,32768,65536\n"
+        b'PRGC:5018,0,"Scanning contents"\n'
+        b"PRGV:65536,65536,65536\n"
+        b'PRGT:0,0,""\n'
+        b'PRGC:0,0,""\n'
+        b"PRGV:0,0,65536\n"
+        b'PRGT:5015,0,"Saving 1 titles into directory /tmp/stage"\n'
+        b'PRGC:5024,0,"Saving to MKV file"\n'
+        b"PRGV:0,0,65536\n"
+        b"PRGV:16384,16384,65536\n"
+        b"PRGV:65536,65536,65536\n"
+    )
+    stream.feed_eof()
+    reports: list[tuple[float, str]] = []
+
+    class Process:
+        stdout = stream
+        returncode = None
+
+        async def wait(self):
+            (tmp_path / "episode.mkv").write_bytes(b"video")
+            self.returncode = 0
+            return 0
+
+    async def spawn(*args, **kwargs):
+        return Process()
+
+    async def report(value: float, message: str):
+        reports.append((value, message))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    await MakeMKVBackend().rip_title("/dev/sr0", 6, tmp_path, report)
+
+    assert reports == [
+        (0.0, "Opening Blu-ray disc"),
+        (0.0, "Processing title sets"),
+        (0.0, "Scanning contents"),
+        (0.0, "Saving to MKV file"),
+        (0.25, "Ripping title"),
+        (1.0, "Ripping title"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rip_title_accepts_two_field_prgt_saving_phase(tmp_path, monkeypatch):
+    stream = asyncio.StreamReader()
+    stream.feed_data(
+        b'PRGT:3007,"Opening Blu-ray disc"\n'
+        b"PRGV:65536,65536,65536\n"
+        b'PRGT:5024,"Saving to MKV file"\n'
+        b"PRGV:32768,32768,65536\n"
+    )
+    stream.feed_eof()
+    reports: list[tuple[float, str]] = []
+
+    class Process:
+        stdout = stream
+        returncode = 0
+
+        async def wait(self):
+            (tmp_path / "episode.mkv").write_bytes(b"video")
+            return 0
+
+    async def spawn(*args, **kwargs):
+        return Process()
+
+    async def report(value: float, message: str):
+        reports.append((value, message))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    await MakeMKVBackend().rip_title("/dev/sr0", 0, tmp_path, report)
+
+    assert reports == [
+        (0.0, "Opening Blu-ray disc"),
+        (0.5, "Ripping title"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_scan_disc_streams_live_progress_before_process_exit(monkeypatch):
+    """Disc scan must pass --progress=-same and stream PRGT/PRGC/PRGV updates before exit."""
+    stream = asyncio.StreamReader()
+    recorded_args: list[tuple[str, ...]] = []
+    reports: list[tuple[float, str]] = []
+    saw_live_reports_before_wait = False
+
+    class Process:
+        stdout = stream
+        returncode = None
+
+        async def wait(self):
+            nonlocal saw_live_reports_before_wait
+            saw_live_reports_before_wait = len(reports) >= 4
+            self.returncode = 0
+            return 0
+
+    async def spawn(*args, **kwargs):
+        recorded_args.append(args)
+        # Split a line across two chunks to verify incremental line assembly.
+        stream.feed_data(
+            b'MSG:1011,0,1,"Using LibreDrive mode (v06.3 id=1234)"\n'
+            b'PRGT:3007,0,"Opening Blu-ray disc"\n'
+            b"PRGV:0,0,65536\n"
+            b'PRGC:3301,0,"Processing title sets"\n'
+            b"PRGV:32768,3276"
+        )
+        stream.feed_data(
+            b"8,65536\n"
+            b'PRGC:5018,0,"Scanning contents"\n'
+            b"PRGV:65536,65536,65536\n"
+            b'PRGT:0,0,""\n'
+            b"PRGV:0,0,65536\n"
+            b'TINFO:6,2,0,"Game Of Thrones Season 4 Disc 4"\n'
+            b'TINFO:6,8,0,"8"\n'
+            b'TINFO:6,9,0,"1:05:22"\n'
+            b'TINFO:6,11,0,"39820000000"\n'
+            b'TINFO:6,16,0,"00800.mpls"\n'
+            b'TINFO:6,26,0,"0"\n'
+        )
+        stream.feed_eof()
+        return Process()
+
+    async def on_progress(fraction: float, label: str):
+        reports.append((fraction, label))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    backend = MakeMKVBackend("makemkvcon")
+    titles = await backend.scan_disc("/dev/sr99", progress=on_progress)
+
+    assert "--progress=-same" in recorded_args[0]
+    assert "--minlength=0" in recorded_args[0]
+    assert saw_live_reports_before_wait is True
+    assert backend.libredrive_confirmed("/dev/sr99") is True
+    assert [title.index for title in titles] == [6]
+    assert reports == [
+        (0.0, "Opening Blu-ray disc"),
+        (0.0, "Processing title sets"),
+        (0.5, "Processing title sets"),
+        (0.5, "Scanning contents"),
+        (1.0, "Scanning contents"),
+    ]
+
+
+def test_smart_tv_single_episode_finale_disc_selects_uhd_episode_over_bonuses() -> None:
+    """GOTUHD_S4_D4_B5: 1 UHD finale + 1080p bonuses & bare .m2ts must select only the episode."""
+    titles = [
+        TitleInfo(
+            index=6,
+            duration_seconds=3922,
+            size_bytes=39_820_000_000,
+            chapters=8,
+            playlist="00800.mpls",
+            segment_map="0",
+        ),
+        TitleInfo(
+            index=7,
+            duration_seconds=3163,
+            size_bytes=6_790_000_000,
+            chapters=16,
+            playlist="00305.mpls",
+            segment_map="61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76",
+        ),
+        TitleInfo(
+            index=8,
+            duration_seconds=1502,
+            size_bytes=3_340_000_000,
+            chapters=3,
+            playlist="00300.mpls",
+            segment_map="1",
+        ),
+        TitleInfo(
+            index=34,
+            duration_seconds=1777,
+            size_bytes=3_830_000_000,
+            chapters=0,
+            playlist="00060.m2ts",
+            segment_map="60",
+        ),
+        TitleInfo(
+            index=36,
+            duration_seconds=2231,
+            size_bytes=4_820_000_000,
+            chapters=0,
+            playlist="00059.m2ts",
+            segment_map="59",
+        ),
+        TitleInfo(
+            index=48,
+            duration_seconds=3922,
+            size_bytes=39_820_000_000,
+            chapters=0,
+            playlist="00000.m2ts",
+            segment_map="0",
+        ),
+    ]
+    selected = choose_titles(titles, min_seconds=1200, mode="smart", media_type="tv")
+    assert [title.index for title in selected] == [6]
+    assert [title.index for title in titles if title.selected] == [6]
+
+    # Even if a low-bitrate bonus documentary is longer than the UHD finale, keep the episode.
+    longer_bonus_disc = [
+        TitleInfo(
+            index=6,
+            duration_seconds=3300,
+            size_bytes=33_000_000_000,
+            chapters=8,
+            playlist="00800.mpls",
+            segment_map="0",
+        ),
+        TitleInfo(
+            index=7,
+            duration_seconds=4500,
+            size_bytes=8_000_000_000,
+            chapters=12,
+            playlist="00305.mpls",
+            segment_map="10,11",
+        ),
+    ]
+    selected_longer = choose_titles(
+        longer_bonus_disc, min_seconds=1200, mode="smart", media_type="tv"
+    )
+    assert [title.index for title in selected_longer] == [6]
+
+
+def test_smart_tv_multi_episode_uhd_disc_keeps_all_episodes_and_excludes_bonuses() -> None:
+    """Multi-episode UHD discs must keep every main episode while dropping lower-tier extras."""
+    three_ep_disc = [
+        TitleInfo(
+            index=1,
+            duration_seconds=3495,
+            size_bytes=33_100_000_000,
+            chapters=10,
+            playlist="00800.mpls",
+            segment_map="1",
+        ),
+        TitleInfo(
+            index=2,
+            duration_seconds=3416,
+            size_bytes=32_300_000_000,
+            chapters=8,
+            playlist="00802.mpls",
+            segment_map="2",
+        ),
+        TitleInfo(
+            index=3,
+            duration_seconds=3157,
+            size_bytes=30_500_000_000,
+            chapters=8,
+            playlist="00801.mpls",
+            segment_map="3",
+        ),
+        TitleInfo(
+            index=9,
+            duration_seconds=2100,
+            size_bytes=4_500_000_000,
+            chapters=4,
+            playlist="00300.mpls",
+            segment_map="20",
+        ),
+        TitleInfo(
+            index=10,
+            duration_seconds=1800,
+            size_bytes=3_900_000_000,
+            chapters=0,
+            playlist="00021.m2ts",
+            segment_map="21",
+        ),
+    ]
+    selected = choose_titles(three_ep_disc, min_seconds=1200, mode="smart", media_type="tv")
+    assert [title.index for title in selected] == [1, 2, 3]
+
+    # 2-episode UHD disc where 3 lower-bitrate bonuses outnumber the real episodes.
+    two_ep_disc = [
+        TitleInfo(
+            index=1,
+            duration_seconds=3500,
+            size_bytes=34_000_000_000,
+            chapters=9,
+            playlist="00800.mpls",
+            segment_map="1",
+        ),
+        TitleInfo(
+            index=2,
+            duration_seconds=3300,
+            size_bytes=32_000_000_000,
+            chapters=8,
+            playlist="00801.mpls",
+            segment_map="2",
+        ),
+        TitleInfo(
+            index=7,
+            duration_seconds=1900,
+            size_bytes=4_100_000_000,
+            chapters=5,
+            playlist="00301.mpls",
+            segment_map="10",
+        ),
+        TitleInfo(
+            index=8,
+            duration_seconds=1850,
+            size_bytes=3_900_000_000,
+            chapters=4,
+            playlist="00302.mpls",
+            segment_map="11",
+        ),
+        TitleInfo(
+            index=9,
+            duration_seconds=1950,
+            size_bytes=4_200_000_000,
+            chapters=0,
+            playlist="00012.m2ts",
+            segment_map="12",
+        ),
+    ]
+    selected_two = choose_titles(two_ep_disc, min_seconds=1200, mode="smart", media_type="tv")
+    assert [title.index for title in selected_two] == [1, 2]

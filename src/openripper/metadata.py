@@ -98,6 +98,22 @@ NUMBER_WORDS = {
     "ten": "10",
 }
 SEQUEL_PREFIXES = {"part", "chapter", "volume", "vol", "book", "episode", "act"}
+ABBREVIATION_STOP_WORDS = {
+    "a",
+    "an",
+    "and",
+    "as",
+    "at",
+    "but",
+    "by",
+    "for",
+    "in",
+    "of",
+    "on",
+    "or",
+    "the",
+    "to",
+}
 
 
 def _normalize_compare_title(value: str) -> str:
@@ -232,6 +248,53 @@ def _track_series_names(titles, *, min_duration: int = 900) -> set[tuple[str, in
     return names
 
 
+def _unanimous_name(
+    names: set[tuple[str, int | None]],
+    *,
+    disc_year: int | None = None,
+) -> tuple[str, int | None] | None:
+    if not names:
+        return None
+    keys = {normalized_title(name) for name, _ in names}
+    if len(keys) != 1 or "" in keys:
+        return None
+    track_years = {value for _, value in names if value}
+    if len(track_years) > 1:
+        return None
+    track_year = next(iter(track_years), None)
+    if disc_year is not None and track_year is not None and disc_year != track_year:
+        return None
+    chosen = sorted(name for name, _ in names)[0]
+    if generic_disc_name(chosen):
+        return None
+    return chosen, track_year
+
+
+def _is_title_abbreviation(label: str, full_title: str) -> bool:
+    abbr = normalized_title(label)
+    for suffix in ("uhd", "bdmv", "bdrom", "dvd", "bd", "hd", "4k"):
+        if abbr.endswith(suffix) and len(abbr) > len(suffix) + 1:
+            abbr = abbr[: -len(suffix)]
+            break
+    if len(abbr) < 2 or not abbr.isalpha():
+        return False
+    words = _normalize_compare_title(full_title).split()
+    if len(words) < 2 or len(abbr) > len(words):
+        return False
+    reachable = {0}
+    for word in words:
+        nxt: set[int] = set()
+        for idx in reachable:
+            if idx < len(abbr) and word[0] == abbr[idx]:
+                nxt.add(idx + 1)
+            if word in ABBREVIATION_STOP_WORDS:
+                nxt.add(idx)
+        reachable = nxt
+        if not reachable:
+            return False
+    return len(abbr) in reachable
+
+
 def _local_identity(
     match: MetadataMatch,
     names: set[tuple[str, int | None]],
@@ -280,28 +343,44 @@ async def resolve_library_movie(
         return None
 
     title, year = disc_title(disc_name)
-    if generic_disc_name(title):
-        return None
-    label_keys = {normalized_title(title)}
-    prefix = MASTERING_SUFFIX.sub("", disc_name)
-    if prefix != disc_name:
-        prefix_title, prefix_year = disc_title(prefix)
-        if not generic_disc_name(prefix_title):
-            label_keys.add(normalized_title(prefix_title))
-            year = year or prefix_year
-
-    # Named features can corroborate either form. A conflicting name or year
-    # should reach review even if an exact catalog candidate exists.
     main_titles = [item for item in titles if item.duration_seconds >= max(3600, longest * 0.75)]
     feature_names = _feature_names(main_titles)
-    if any(normalized_title(name) not in label_keys for name, _ in feature_names):
-        return None
-    years = {value for _, value in feature_names if value}
-    if year:
-        years.add(year)
-    if len(years) > 1:
-        return None
-    year = next(iter(years), None)
+    fallback_keys: set[str] | None = None
+    if generic_disc_name(title):
+        feature_candidate = _unanimous_name(feature_names)
+        if feature_candidate is None:
+            return None
+        feature_title, year = feature_candidate
+        label_keys = {normalized_title(feature_title)}
+    else:
+        label_keys = {normalized_title(title)}
+        label_forms = [title]
+        prefix = MASTERING_SUFFIX.sub("", disc_name)
+        if prefix != disc_name:
+            prefix_title, prefix_year = disc_title(prefix)
+            if not generic_disc_name(prefix_title):
+                label_keys.add(normalized_title(prefix_title))
+                label_forms.append(prefix_title)
+                year = year or prefix_year
+
+        # Named features can corroborate either form. A conflicting name or year
+        # should reach review even if an exact catalog candidate exists.
+        if any(normalized_title(name) not in label_keys for name, _ in feature_names):
+            feature_candidate = _unanimous_name(feature_names, disc_year=year)
+            if feature_candidate is None:
+                return None
+            feature_title, feature_year = feature_candidate
+            if not any(_is_title_abbreviation(form, feature_title) for form in label_forms):
+                return None
+            fallback_keys = {normalized_title(feature_title)}
+            year = year or feature_year
+        else:
+            years = {value for _, value in feature_names if value}
+            if year:
+                years.add(year)
+            if len(years) > 1:
+                return None
+            year = next(iter(years), None)
 
     try:
         async with asyncio.timeout(5):
@@ -310,12 +389,24 @@ async def resolve_library_movie(
         return None
     if not isinstance(movies, list):
         return None
+    if fallback_keys is not None:
+        # Never override a volume label that already matches a managed movie.
+        if any(
+            isinstance(movie, dict)
+            and isinstance(movie.get("title"), str)
+            and normalized_title(movie["title"]) in label_keys
+            for movie in movies
+        ):
+            return None
+        lookup_keys = fallback_keys
+    else:
+        lookup_keys = label_keys
     matches = [
         movie
         for movie in movies
         if isinstance(movie, dict)
         and isinstance(movie.get("title"), str)
-        and normalized_title(movie["title"]) in label_keys
+        and normalized_title(movie["title"]) in lookup_keys
         and (not year or movie.get("year") == year)
     ]
     if len(matches) != 1:
@@ -351,15 +442,13 @@ async def resolve_library_series(
         return None
     title, year = disc_title(disc_name)
     track_names = _track_series_names(titles)
+    fallback_keys: set[str] | None = None
     if generic_disc_name(title):
-        track_keys = {normalized_title(name) for name, _ in track_names}
-        if len(track_keys) != 1:
+        track_candidate = _unanimous_name(track_names)
+        if track_candidate is None:
             return None
-        track_years = {value for _, value in track_names if value}
-        if len(track_years) > 1:
-            return None
-        label_keys = track_keys
-        year = next(iter(track_years), None)
+        track_title, year = track_candidate
+        label_keys = {normalized_title(track_title)}
     else:
         label_keys = {normalized_title(title)}
         prefix = MASTERING_SUFFIX.sub("", disc_name)
@@ -369,13 +458,19 @@ async def resolve_library_series(
                 label_keys.add(normalized_title(prefix_title))
                 year = year or prefix_year
         if any(normalized_title(name) not in label_keys for name, _ in track_names):
-            return None
-        years = {value for _, value in track_names if value}
-        if year:
-            years.add(year)
-        if len(years) > 1:
-            return None
-        year = next(iter(years), None)
+            track_candidate = _unanimous_name(track_names, disc_year=year)
+            if track_candidate is None:
+                return None
+            track_title, track_year = track_candidate
+            fallback_keys = {normalized_title(track_title)}
+            year = year or track_year
+        else:
+            years = {value for _, value in track_names if value}
+            if year:
+                years.add(year)
+            if len(years) > 1:
+                return None
+            year = next(iter(years), None)
     try:
         async with asyncio.timeout(5):
             series_list = await ArrClient("sonarr", config).request("GET", "series")
@@ -383,10 +478,20 @@ async def resolve_library_series(
         return None
     if not isinstance(series_list, list):
         return None
+    if fallback_keys is not None:
+        # Never override a volume label that already matches a managed series.
+        if any(
+            isinstance(show, dict) and series_title_matches(show, label_keys, None)
+            for show in series_list
+        ):
+            return None
+        lookup_keys = fallback_keys
+    else:
+        lookup_keys = label_keys
     matches = [
         show
         for show in series_list
-        if isinstance(show, dict) and series_title_matches(show, label_keys, year)
+        if isinstance(show, dict) and series_title_matches(show, lookup_keys, year)
     ]
     if len(matches) != 1:
         return None
@@ -494,18 +599,104 @@ class MetadataResolver:
                     temporary.unlink(missing_ok=True)
         return False
 
+    async def _search_tmdb(
+        self,
+        client: httpx.AsyncClient,
+        query_title: str,
+        query_year: int | None,
+        required_kind: str | None,
+    ) -> tuple[str, MetadataMatch | None]:
+        endpoint = required_kind or "multi"
+        headers = {
+            "Authorization": f"Bearer {self.tmdb_token}",
+            "accept": "application/json",
+        }
+        params: dict[str, str | int | bool] = {
+            "query": query_title,
+            "include_adult": False,
+            "language": "en-US",
+            "page": 1,
+        }
+        if query_year and required_kind == "movie":
+            params["primary_release_year"] = query_year
+        elif query_year and required_kind == "tv":
+            params["first_air_date_year"] = query_year
+        try:
+            response = await client.get(
+                f"https://api.themoviedb.org/3/search/{endpoint}",
+                headers=headers,
+                params=params,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            results = payload.get("results") if isinstance(payload, dict) else None
+            if not isinstance(results, list):
+                results = []
+        except (httpx.HTTPError, ValueError, TypeError):
+            return "error", None
+
+        candidates = []
+        for candidate in results:
+            if not isinstance(candidate, dict):
+                continue
+            candidate_kind = candidate.get("media_type") or required_kind
+            if candidate_kind not in {"movie", "tv"}:
+                continue
+            if required_kind and candidate_kind != required_kind:
+                continue
+            name = candidate.get("name" if candidate_kind == "tv" else "title") or ""
+            date_str = (
+                candidate.get("first_air_date" if candidate_kind == "tv" else "release_date") or ""
+            )
+            if not isinstance(name, str) or not isinstance(date_str, str):
+                continue
+            # Automatic publication requires a real provider identity and release
+            # year; an incomplete search record is only a review suggestion.
+            if type(candidate.get("id")) is not int or candidate["id"] <= 0:
+                continue
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
+                continue
+            score = _title_similarity(query_title, name)
+            if score < 0.9 or (query_year and not date_str.startswith(str(query_year))):
+                continue
+            candidates.append((score, candidate_kind, candidate))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        if not candidates:
+            return "no_match", None
+        if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.05:
+            return "ambiguous", None
+        similarity, kind, candidate = candidates[0]
+        candidate_title = candidate.get("name" if kind == "tv" else "title") or query_title
+        release_date = candidate.get("first_air_date" if kind == "tv" else "release_date") or ""
+        candidate_year = int(release_date[:4]) if release_date[:4].isdigit() else query_year
+        year_bonus = 0.08 if query_year and query_year == candidate_year else 0
+        confidence = min(0.99, 0.72 + similarity * 0.2 + year_bonus)
+        return (
+            "matched",
+            MetadataMatch(
+                title=candidate_title,
+                year=candidate_year,
+                media_type=kind,
+                confidence=confidence,
+                source="tmdb",
+                external_id=str(candidate.get("id", "")) or None,
+            ),
+        )
+
     async def resolve(
         self, disc_name: str, titles=(), *, media_type: str | None = None
     ) -> MetadataMatch:
         title, year = disc_title(disc_name)
+        raw_title = title
         kind = disc_media_type(disc_name)
         # Volume labels can be generic while MakeMKV's title names carry the season.
         if kind != "tv" and disc_season(disc_name, titles) is not None:
             kind = "tv"
-            if generic_disc_name(disc_name):
-                names = _track_series_names(titles, min_duration=0)
-                if len(names) == 1:
-                    title, year = names.pop()
+        if kind == "tv" and (generic_disc_name(disc_name) or generic_disc_name(title)):
+            names = _track_series_names(titles, min_duration=0)
+            track_candidate = _unanimous_name(names, disc_year=year)
+            if track_candidate is not None:
+                title, year = track_candidate
         source = "season marker" if kind == "tv" else "disc-label"
         if kind != "tv" and episode_structure(titles):
             kind, source = "tv", "episode structure"
@@ -531,91 +722,68 @@ class MetadataResolver:
             source=source,
         )
         offline = fallback
+        retry_candidate: tuple[str, int | None] | None = None
         if kind == "movie" and any(item.duration_seconds >= 3600 for item in titles):
             offline = _local_identity(
                 fallback, feature_names, volume_named=not generic_disc_name(disc_name)
             ) or fallback
-        if kind == "tv" and disc_season(disc_name) is not None:
-            # Only names with a real prefix corroborate a show. A bare S01E01 or
-            # an inferred episode cluster does not identify a series.
+            if offline.confidence < 0.85:
+                feature_candidate = _unanimous_name(feature_names, disc_year=year)
+                if (
+                    feature_candidate is not None
+                    and _title_key(feature_candidate[0]) != _title_key(title)
+                    and (
+                        generic_disc_name(title)
+                        or _is_title_abbreviation(title, feature_candidate[0])
+                    )
+                ):
+                    retry_candidate = feature_candidate
+                    offline = MetadataMatch(
+                        title=feature_candidate[0],
+                        year=feature_candidate[1],
+                        media_type="movie",
+                        confidence=0.68,
+                        source="feature title",
+                    )
+        if kind == "tv":
             show_names = _track_series_names(titles)
-            if show_names:
-                offline = _local_identity(fallback, show_names, volume_named=True) or fallback
+            if disc_season(disc_name) is not None and show_names:
+                # Only names with a real prefix corroborate a show. A bare S01E01 or
+                # an inferred episode cluster does not identify a series.
+                offline = (
+                    _local_identity(
+                        fallback, show_names, volume_named=not generic_disc_name(raw_title)
+                    )
+                    or fallback
+                )
+            if offline.confidence < 0.85:
+                track_candidate = _unanimous_name(show_names, disc_year=year)
+                if (
+                    track_candidate is not None
+                    and _title_key(track_candidate[0]) != _title_key(title)
+                ):
+                    retry_candidate = track_candidate
+                    offline = MetadataMatch(
+                        title=track_candidate[0],
+                        year=track_candidate[1],
+                        media_type="tv",
+                        confidence=0.68,
+                        source="disc titles",
+                    )
         if not self.tmdb_token or not title:
             return offline
 
         required_kind = media_type or ("tv" if kind == "tv" else None)
-        endpoint = required_kind or "multi"
-        headers = {
-            "Authorization": f"Bearer {self.tmdb_token}",
-            "accept": "application/json",
-        }
-        params: dict[str, str | int | bool] = {
-            "query": title,
-            "include_adult": False,
-            "language": "en-US",
-            "page": 1,
-        }
-        if year and required_kind == "movie":
-            params["primary_release_year"] = year
-        elif year and required_kind == "tv":
-            params["first_air_date_year"] = year
-        try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                response = await client.get(
-                    f"https://api.themoviedb.org/3/search/{endpoint}",
-                    headers=headers,
-                    params=params,
+        async with httpx.AsyncClient(timeout=10) as client:
+            status, match = await self._search_tmdb(client, title, year, required_kind)
+            if status == "matched" and match is not None:
+                return match
+            if status == "ambiguous":
+                return fallback
+            if status == "no_match" and retry_candidate is not None:
+                retry_status, retry_match = await self._search_tmdb(
+                    client, retry_candidate[0], retry_candidate[1], required_kind
                 )
-                response.raise_for_status()
-                payload = response.json()
-                results = payload.get("results") if isinstance(payload, dict) else None
-                if not isinstance(results, list):
-                    results = []
-        except (httpx.HTTPError, ValueError, TypeError):
-            return offline
-
-        candidates = []
-        for candidate in results:
-            if not isinstance(candidate, dict):
-                continue
-            candidate_kind = candidate.get("media_type") or required_kind
-            if candidate_kind not in {"movie", "tv"}:
-                continue
-            if required_kind and candidate_kind != required_kind:
-                continue
-            name = candidate.get("name" if candidate_kind == "tv" else "title") or ""
-            date_str = (
-                candidate.get("first_air_date" if candidate_kind == "tv" else "release_date") or ""
-            )
-            if not isinstance(name, str) or not isinstance(date_str, str):
-                continue
-            # Automatic publication requires a real provider identity and release
-            # year; an incomplete search record is only a review suggestion.
-            if type(candidate.get("id")) is not int or candidate["id"] <= 0:
-                continue
-            if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
-                continue
-            score = _title_similarity(title, name)
-            if score < 0.9 or (year and not date_str.startswith(str(year))):
-                continue
-            candidates.append((score, candidate_kind, candidate))
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        if not candidates:
-            return offline
-        if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.05:
-            return fallback
-        similarity, kind, candidate = candidates[0]
-        candidate_title = candidate.get("name" if kind == "tv" else "title") or title
-        release_date = candidate.get("first_air_date" if kind == "tv" else "release_date") or ""
-        candidate_year = int(release_date[:4]) if release_date[:4].isdigit() else year
-        year_bonus = 0.08 if year and year == candidate_year else 0
-        confidence = min(0.99, 0.72 + similarity * 0.2 + year_bonus)
-        return MetadataMatch(
-            title=candidate_title,
-            year=candidate_year,
-            media_type=kind,
-            confidence=confidence,
-            source="tmdb",
-            external_id=str(candidate.get("id", "")) or None,
-        )
+                if retry_status == "matched" and retry_match is not None:
+                    return retry_match
+        return offline
