@@ -128,6 +128,22 @@ class Event(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class NotificationDelivery(Base):
+    __tablename__ = "notification_deliveries"
+    __table_args__ = (Index("notification_deliveries_created_idx", "created_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    event: Mapped[str] = mapped_column(String(64), nullable=False)
+    job_id: Mapped[str | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"))
+    target: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    http_status: Mapped[int | None] = mapped_column(Integer)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    error: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 def _model_dict(instance: Base) -> dict[str, Any]:
     return {column.name: getattr(instance, column.name) for column in instance.__table__.columns}
 
@@ -290,6 +306,7 @@ class Database:
                     media_type=job.get("media_type", "movie"),
                     title=job.get("title", ""),
                     year=job.get("year"),
+                    season=job.get("season"),
                     status=job["status"],
                     metadata_confidence=job.get("metadata_confidence", 0),
                     stage_path=job.get("stage_path", ""),
@@ -417,6 +434,44 @@ class Database:
                     created_at=now_iso(),
                 )
             )
+
+    def record_notification_delivery(
+        self,
+        provider: str,
+        event: str,
+        *,
+        job_id: str | None = None,
+        target: str = "",
+        status: str = "sent",
+        http_status: int | None = None,
+        attempts: int = 1,
+        error: str = "",
+    ) -> dict[str, Any]:
+        row = NotificationDelivery(
+            provider=provider[:32],
+            event=event[:64],
+            job_id=job_id,
+            target=target[:512],
+            status=status[:24],
+            http_status=http_status,
+            attempts=max(0, int(attempts)),
+            error=error,
+            created_at=now_iso(),
+        )
+        with Session(self.engine) as session, session.begin():
+            session.add(row)
+            session.flush()
+            return _model_dict(row)
+
+    def recent_notification_deliveries(self, limit: int = 30) -> list[dict[str, Any]]:
+        capped = max(1, int(limit))
+        with Session(self.engine) as session:
+            rows = session.scalars(
+                select(NotificationDelivery)
+                .order_by(NotificationDelivery.created_at.desc(), NotificationDelivery.id.desc())
+                .limit(capped)
+            ).all()
+            return [_model_dict(row) for row in rows]
 
     def overview(self) -> dict[str, Any]:
         with Session(self.engine) as session:
