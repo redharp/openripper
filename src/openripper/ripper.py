@@ -20,9 +20,13 @@ ProgressCallback = Callable[[float, str], Awaitable[None]]
 DISC_SCAN_TIMEOUT = 600
 DISCOVERY_TIMEOUT = 30
 COMPATIBILITY_TIMEOUT = 45
+VERIFY_MKV_TIMEOUT = 120
 DEFAULT_RIP_OPEN_TIMEOUT = 600
 DEFAULT_RIP_STALL_TIMEOUT = 600
+SUBPROCESS_STREAM_LIMIT = 1_048_576
 EPISODE_MIN_BITRATE_RATIO = 0.45
+NEAR_TWIN_MAX_DURATION_DELTA_SECONDS = 2
+STDIN_EOF_CANCEL_GRACE_SECONDS = 2.0
 
 
 class RipperError(RuntimeError):
@@ -144,6 +148,44 @@ def ambiguous_title_pairs(titles: list[TitleInfo]) -> bool:
     return False
 
 
+def _size_within_half_percent(size_a: int, size_b: int) -> bool:
+    if size_a <= 0 or size_b <= 0:
+        return False
+    return abs(size_a - size_b) * 200 <= max(size_a, size_b)
+
+
+def _is_segment_permutation_twin(left: TitleInfo, right: TitleInfo) -> bool:
+    """Detect exact or near-twin playlist permutations without flagging localized cuts.
+
+    Flags pairs within 2 seconds and 0.5% byte size that share at least 50% of
+    their unique segments while playing those shared segments in a different
+    order or multiplicity. Disjoint TV episodes share 0% of segments, and
+    in-place localized title-card swaps preserve the relative order of all
+    shared segments.
+    """
+    if left.duration_seconds <= 0 or right.duration_seconds <= 0:
+        return False
+    if abs(left.duration_seconds - right.duration_seconds) > NEAR_TWIN_MAX_DURATION_DELTA_SECONDS:
+        return False
+    if not _size_within_half_percent(left.size_bytes, right.size_bytes):
+        return False
+    left_segments = _segment_tuple(left)
+    right_segments = _segment_tuple(right)
+    if not left_segments or not right_segments or left_segments == right_segments:
+        return False
+    if len(left_segments) <= 1 and len(right_segments) <= 1:
+        return False
+    left_unique = set(left_segments)
+    right_unique = set(right_segments)
+    shared = left_unique & right_unique
+    total_unique = max(len(left_unique), len(right_unique))
+    if not shared or len(shared) * 2 < total_unique:
+        return False
+    left_shared_order = [segment for segment in left_segments if segment in shared]
+    right_shared_order = [segment for segment in right_segments if segment in shared]
+    return left_shared_order != right_shared_order
+
+
 def has_ambiguous_selection(
     selected: list[TitleInfo],
     candidates: list[TitleInfo],
@@ -152,37 +194,24 @@ def has_ambiguous_selection(
 ) -> bool:
     """Detect ambiguous duplicates among selected titles or against unselected twins.
 
-    Catches both missing-segment-map twins (e.g. DVDs or incomplete scans) and
-    single-feature movie playlists that reuse the exact same segments in a
-    different order (playlist obfuscation) without flagging unrelated extras or
-    localized title-card cuts that swap distinct segments.
+    Catches missing-segment-map twins (e.g. DVDs or incomplete scans) as well as
+    exact and near-twin playlist obfuscation permutations without flagging
+    unrelated extras, disjoint TV episodes, or in-place localized title-card cuts.
     """
     if ambiguous_title_pairs(selected):
         return True
+    for index, left in enumerate(selected):
+        for right in selected[index + 1 :]:
+            if _is_segment_permutation_twin(left, right):
+                return True
     selected_indexes = {title.index for title in selected}
     unselected = [title for title in candidates if title.index not in selected_indexes]
     for chosen in selected:
         for other in unselected:
             if _is_missing_map_twin(chosen, other):
                 return True
-    if len(selected) == 1 and media_type != "tv":
-        chosen = selected[0]
-        chosen_segments = _segment_tuple(chosen)
-        if chosen.size_bytes > 0 and chosen_segments and len(chosen_segments) > 1:
-            chosen_sorted = sorted(chosen_segments)
-            for other in unselected:
-                if (other.duration_seconds, other.size_bytes) != (
-                    chosen.duration_seconds,
-                    chosen.size_bytes,
-                ):
-                    continue
-                other_segments = _segment_tuple(other)
-                if (
-                    other_segments
-                    and other_segments != chosen_segments
-                    and sorted(other_segments) == chosen_sorted
-                ):
-                    return True
+            if media_type != "tv" and _is_segment_permutation_twin(chosen, other):
+                return True
     return False
 
 
@@ -304,11 +333,25 @@ class CommandRipperBackend:
       - `<cmd> rip --json --device <dev> --title <idx> --output <dir> ...`
         -> NDJSON `progress` / `result` (`path`) / `error`
       - `<cmd> compatibility --json --device <dev>` -> JSON `CompatibilityInfo` fields
+      - `<cmd> verify-mkv <path> --json` -> JSON verification report
     """
 
-    def __init__(self, command: str, settings: Any = None) -> None:
+    def __init__(
+        self,
+        command: str,
+        settings: Any = None,
+        *,
+        cancel_on_stdin_eof: bool | None = None,
+    ) -> None:
         self.command = command
         self.settings = settings
+        if cancel_on_stdin_eof is None:
+            self.cancel_on_stdin_eof = (
+                getattr(settings, "ripper_backend", "") == "openripper-engine"
+                or bool(getattr(settings, "cancel_on_stdin_eof", False))
+            )
+        else:
+            self.cancel_on_stdin_eof = bool(cancel_on_stdin_eof)
 
     def _open_timeout(self) -> float:
         value = getattr(self.settings, "rip_open_timeout", DEFAULT_RIP_OPEN_TIMEOUT)
@@ -318,6 +361,19 @@ class CommandRipperBackend:
         value = getattr(self.settings, "rip_stall_timeout", DEFAULT_RIP_STALL_TIMEOUT)
         return float(value) if value and value > 0 else float(DEFAULT_RIP_STALL_TIMEOUT)
 
+    @staticmethod
+    def _close_stdin(process: asyncio.subprocess.Process) -> None:
+        if process.stdin is not None and not process.stdin.is_closing():
+            with suppress(OSError):
+                process.stdin.close()
+
+    async def _cancel_process(self, process: asyncio.subprocess.Process) -> None:
+        self._close_stdin(process)
+        if self.cancel_on_stdin_eof and process.returncode is None:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(process.wait(), timeout=STDIN_EOF_CANCEL_GRACE_SECONDS)
+        await stop_process(process)
+
     async def _run_json(self, *args: str, timeout: float, operation: str) -> Any:
         try:
             process = await asyncio.create_subprocess_exec(
@@ -325,6 +381,7 @@ class CommandRipperBackend:
                 *args,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=SUBPROCESS_STREAM_LIMIT,
                 **process_group_options(),
             )
         except FileNotFoundError as exc:
@@ -374,15 +431,17 @@ class CommandRipperBackend:
     async def scan_disc(
         self, device: str, progress: ProgressCallback | None = None
     ) -> list[TitleInfo]:
+        arguments = ["scan", "--json", "--device", device]
+        if self.cancel_on_stdin_eof:
+            arguments.append("--cancel-on-stdin-eof")
         try:
             process = await asyncio.create_subprocess_exec(
                 self.command,
-                "scan",
-                "--json",
-                "--device",
-                device,
+                *arguments,
+                stdin=asyncio.subprocess.PIPE if self.cancel_on_stdin_eof else None,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=SUBPROCESS_STREAM_LIMIT,
                 **process_group_options(),
             )
         except FileNotFoundError as exc:
@@ -431,11 +490,13 @@ class CommandRipperBackend:
             if return_code:
                 raise RipperError(last_error or stderr_text or "Disc scan failed")
         except TimeoutError as exc:
-            await stop_process(process)
+            await self._cancel_process(process)
             raise RipperError(f"Disc scan timed out after {DISC_SCAN_TIMEOUT} seconds.") from exc
         except BaseException:
-            await stop_process(process)
+            await self._cancel_process(process)
             raise
+        finally:
+            self._close_stdin(process)
         if not titles_raw:
             raise RipperError(last_error or "Ripper backend found no usable titles on the disc")
         return sorted((_title_from_json(item) for item in titles_raw), key=lambda t: t.index)
@@ -471,12 +532,16 @@ class CommandRipperBackend:
                     str(getattr(self.settings, "preferred_languages", "eng")),
                 ]
             )
+        if self.cancel_on_stdin_eof:
+            arguments.append("--cancel-on-stdin-eof")
         try:
             process = await asyncio.create_subprocess_exec(
                 self.command,
                 *arguments,
+                stdin=asyncio.subprocess.PIPE if self.cancel_on_stdin_eof else None,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=SUBPROCESS_STREAM_LIMIT,
                 **process_group_options(),
             )
         except FileNotFoundError as exc:
@@ -555,15 +620,72 @@ class CommandRipperBackend:
             succeeded = True
             return result_path
         except BaseException:
-            await stop_process(process)
+            await self._cancel_process(process)
             raise
         finally:
+            self._close_stdin(process)
             if not succeeded:
                 for partial in (set(destination.glob("*.mkv")) - before_mkv) | (
                     set(destination.glob("*.mkv.partial")) - before_partial
                 ):
                     with suppress(OSError):
                         partial.unlink(missing_ok=True)
+
+    async def verify_mkv(self, path: Path) -> dict[str, Any]:
+        """Run `<cmd> verify-mkv <path> --json` and return the parsed report dict.
+
+        Exit code 60 is treated as a structured verification failure when stdout
+        contains a valid JSON report object (e.g. `{"passed": false, ...}`).
+        """
+        try:
+            process = await asyncio.create_subprocess_exec(
+                self.command,
+                "verify-mkv",
+                str(path),
+                "--json",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=SUBPROCESS_STREAM_LIMIT,
+                **process_group_options(),
+            )
+        except FileNotFoundError as exc:
+            raise RipperError(f"Ripper backend command was not found: {self.command}") from exc
+        except OSError as exc:
+            raise RipperError(
+                f"Failed to start ripper backend for MKV verification: {exc}"
+            ) from exc
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(), timeout=VERIFY_MKV_TIMEOUT
+            )
+        except TimeoutError as exc:
+            await stop_process(process)
+            raise RipperError(
+                f"Ripper backend MKV verification timed out after {VERIFY_MKV_TIMEOUT} seconds."
+            ) from exc
+        except BaseException:
+            await stop_process(process)
+            raise
+        text = stdout.decode(errors="replace").strip()
+        err = stderr.decode(errors="replace").strip()
+        if process.returncode in (0, 60) and text:
+            try:
+                payload = json.loads(text)
+            except json.JSONDecodeError as exc:
+                if process.returncode == 0:
+                    raise RipperError(
+                        "Invalid JSON from ripper backend during MKV verification"
+                    ) from exc
+            else:
+                if isinstance(payload, dict):
+                    return payload
+                if process.returncode == 0:
+                    raise RipperError(
+                        "Invalid JSON report from ripper backend during MKV verification"
+                    )
+        if process.returncode:
+            raise RipperError(err or text or "Ripper backend MKV verification failed")
+        raise RipperError("Ripper backend returned an empty MKV verification report")
 
     async def eject(self, device: str) -> None:
         await eject_device(device, error_cls=RipperError)

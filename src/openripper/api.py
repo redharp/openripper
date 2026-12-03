@@ -220,6 +220,20 @@ def websocket_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
     return jsonable_encoder(snapshot)
 
 
+def create_ripper_backend(settings: Settings) -> RipperBackend:
+    if settings.simulate or settings.ripper_backend == "simulation":
+        return SimulationBackend()
+    if settings.ripper_backend == "openripper-engine":
+        return CommandRipperBackend(
+            settings.resolved_engine_command(),
+            settings,
+            cancel_on_stdin_eof=True,
+        )
+    if settings.ripper_backend == "command":
+        return CommandRipperBackend(settings.ripper_command, settings)
+    return MakeMKVBackend(settings.makemkv_bin, settings.sdf_path, settings)
+
+
 def create_app(
     settings: Settings | None = None,
     backend: RipperBackend | None = None,
@@ -227,12 +241,7 @@ def create_app(
     settings = settings or Settings.from_env()
     database = Database(settings.database_url)
     if backend is None:
-        if settings.simulate or settings.ripper_backend == "simulation":
-            backend = SimulationBackend()
-        elif settings.ripper_backend == "command":
-            backend = CommandRipperBackend(settings.ripper_command, settings)
-        else:
-            backend = MakeMKVBackend(settings.makemkv_bin, settings.sdf_path, settings)
+        backend = create_ripper_backend(settings)
     service = RipperService(settings, database, backend)
 
     @asynccontextmanager

@@ -110,6 +110,7 @@ class Settings:
     makemkv_key: str | None = field(default=None, repr=False)
     ripper_backend: str = "makemkv"
     ripper_command: str = ""
+    engine_command: str = ""
     native_discovery: bool = True
     rip_open_timeout: int = 600
     rip_stall_timeout: int = 600
@@ -160,8 +161,12 @@ class Settings:
             raise ValueError("OPENRIPPER_OUTPUT_MODE must be disc or library")
         if self.rip_mode not in {"smart", "main_feature", "all"}:
             raise ValueError("OPENRIPPER_RIP_MODE must be smart, main_feature or all")
-        if self.ripper_backend not in {"makemkv", "command", "simulation"}:
-            raise ValueError("OPENRIPPER_RIPPER_BACKEND must be makemkv, command or simulation")
+        self.ripper_backend = self.ripper_backend.strip().lower()
+        if self.ripper_backend not in {"makemkv", "openripper-engine", "command", "simulation"}:
+            raise ValueError(
+                "OPENRIPPER_RIPPER_BACKEND must be makemkv, openripper-engine, command or "
+                "simulation"
+            )
         if self.ripper_backend == "command" and not self.ripper_command.strip():
             raise ValueError(
                 "OPENRIPPER_RIPPER_COMMAND is required when OPENRIPPER_RIPPER_BACKEND=command"
@@ -277,6 +282,13 @@ class Settings:
             **{name: getattr(self, name) for name in ADVANCED_PREFERENCES},
         }
 
+    def resolved_engine_command(self) -> str:
+        return (
+            self.engine_command.strip()
+            or self.ripper_command.strip()
+            or "openripper-engine"
+        )
+
     @property
     def staging_root(self) -> Path:
         return self.library_root / ".openripper-staging"
@@ -324,6 +336,7 @@ class Settings:
             makemkv_key=_env_nonempty("OPENRIPPER_MAKEMKV_KEY"),
             ripper_backend=_env_nonempty("OPENRIPPER_RIPPER_BACKEND", "makemkv").lower(),
             ripper_command=_env_nonempty("OPENRIPPER_RIPPER_COMMAND", ""),
+            engine_command=_env_nonempty("OPENRIPPER_ENGINE_COMMAND", ""),
             native_discovery=_bool("OPENRIPPER_NATIVE_DISCOVERY", True),
             rip_open_timeout=int(_env_nonempty("OPENRIPPER_RIP_OPEN_TIMEOUT", "600")),
             rip_stall_timeout=int(_env_nonempty("OPENRIPPER_RIP_STALL_TIMEOUT", "600")),

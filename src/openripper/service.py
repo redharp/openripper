@@ -948,9 +948,14 @@ class RipperService:
                     ):
                         title.selected = True
                         selected.append(title)
+            # Evaluate ambiguity before opt-in extras expand a single-feature movie selection.
+            uncertain_selection = self.settings.rip_mode != "all" and has_ambiguous_selection(
+                selected, unique, media_type=kind
+            )
             # Bonus titles are optional; never add short material to an episode cluster.
             if (
                 self.settings.include_extras
+                and not uncertain_selection
                 and kind != "tv"
                 and len(selected) == 1
             ):
@@ -999,9 +1004,6 @@ class RipperService:
                 },
             )
             duplicate_review = bool(duplicate) and job_id not in self._approved_rerips
-            uncertain_selection = self.settings.rip_mode != "all" and has_ambiguous_selection(
-                selected, unique, media_type=kind
-            )
             if self.settings.review_before_rip or duplicate_review or uncertain_selection:
                 if duplicate_review:
                     assert duplicate is not None
