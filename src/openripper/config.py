@@ -1,9 +1,74 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+
+MEDIA_SERVER_PROVIDERS = ("jellyfin", "plex")
+NOTIFICATION_PROVIDERS = ("webhook", "home_assistant")
+NOTIFICATION_EVENTS = (
+    "rip_started",
+    "disc_ready_to_swap",
+    "job_completed",
+    "needs_review",
+    "rip_failed",
+    "storage_warning",
+)
+
+_MEDIA_SERVER_ENV = {
+    "jellyfin": ("OPENRIPPER_JELLYFIN_URL", "OPENRIPPER_JELLYFIN_API_KEY"),
+    "plex": ("OPENRIPPER_PLEX_URL", "OPENRIPPER_PLEX_TOKEN"),
+}
+
+_NOTIFICATION_ENV = {
+    "webhook": ("OPENRIPPER_WEBHOOK_URL", "OPENRIPPER_WEBHOOK_SECRET", "secret"),
+    "home_assistant": ("OPENRIPPER_HA_URL", "OPENRIPPER_HA_TOKEN", "token"),
+}
+
+
+def _normalize_media_server(raw: dict | None) -> dict:
+    values = raw if isinstance(raw, dict) else {}
+    return {
+        "enabled": bool(values.get("enabled", False)),
+        "url": str(values.get("url") or "").strip().rstrip("/"),
+        "api_key": str(values.get("api_key") or ""),
+        "local_path": str(values.get("local_path") or "").strip(),
+        "remote_path": str(values.get("remote_path") or "").strip(),
+    }
+
+
+def _normalize_notification_events(raw: object) -> dict[str, bool]:
+    events = {event: True for event in NOTIFICATION_EVENTS}
+    if isinstance(raw, dict):
+        for event in NOTIFICATION_EVENTS:
+            if event in raw:
+                events[event] = bool(raw[event])
+    return events
+
+
+def _normalize_notification(provider: str, raw: dict | None) -> dict:
+    values = raw if isinstance(raw, dict) else {}
+    events = _normalize_notification_events(values.get("events"))
+    if provider == "home_assistant":
+        token_value = values.get("token")
+        if token_value is None and "secret" in values:
+            token_value = values.get("secret")
+        prefix = str(values.get("event_prefix") or "openripper").strip() or "openripper"
+        return {
+            "enabled": bool(values.get("enabled", False)),
+            "url": str(values.get("url") or "").strip().rstrip("/"),
+            "token": str(token_value or ""),
+            "event_prefix": prefix,
+            "events": events,
+        }
+    return {
+        "enabled": bool(values.get("enabled", False)),
+        "url": str(values.get("url") or "").strip(),
+        "secret": str(values.get("secret") or ""),
+        "events": events,
+    }
 
 
 def _env(name: str, default: str | None = None) -> str | None:
@@ -66,9 +131,17 @@ class Settings:
     handbrake_bin: str = "HandBrakeCLI"
     handbrake_preset: str = "Fast 1080p30"
     handbrake_keep_original: bool = True
+    min_free_gb: float = 5.0
+    max_concurrent_encodes: int = 1
     integrations: dict[str, dict] = field(default_factory=dict, repr=False)
     _file_integrations: dict[str, dict] = field(default_factory=dict, repr=False)
     _env_integration_fields: dict[str, set[str]] = field(default_factory=dict, repr=False)
+    media_servers: dict[str, dict] = field(default_factory=dict, repr=False)
+    _file_media_servers: dict[str, dict] = field(default_factory=dict, repr=False)
+    _env_media_server_fields: dict[str, set[str]] = field(default_factory=dict, repr=False)
+    notifications: dict[str, dict] = field(default_factory=dict, repr=False)
+    _file_notifications: dict[str, dict] = field(default_factory=dict, repr=False)
+    _env_notification_fields: dict[str, set[str]] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         self.library_root = self.library_root.expanduser()
@@ -86,6 +159,17 @@ class Settings:
             raise ValueError("OPENRIPPER_POLL_INTERVAL must be at least 1 second")
         if not 1 <= self.max_concurrent_rips <= 16:
             raise ValueError("Concurrent rips must be between 1 and 16")
+        if isinstance(self.min_free_gb, bool) or not isinstance(self.min_free_gb, (int, float)):
+            raise ValueError("Minimum free space (GB) must be between 0 and 10000")
+        self.min_free_gb = float(self.min_free_gb)
+        if not math.isfinite(self.min_free_gb) or not 0.0 <= self.min_free_gb <= 10000.0:
+            raise ValueError("Minimum free space (GB) must be between 0 and 10000")
+        if isinstance(self.max_concurrent_encodes, bool) or not isinstance(
+            self.max_concurrent_encodes, int
+        ):
+            raise ValueError("Concurrent encodes must be between 1 and 8")
+        if not 1 <= self.max_concurrent_encodes <= 8:
+            raise ValueError("Concurrent encodes must be between 1 and 8")
 
     def persisted_integrations(self) -> dict[str, dict]:
         """Return integration config safe to persist without leaking env-only overrides."""
@@ -107,6 +191,62 @@ class Settings:
         self.integrations = values
         self._file_integrations[provider] = dict(private_config)
         self._env_integration_fields.pop(provider, None)
+        return values
+
+    def persisted_media_servers(self) -> dict[str, dict]:
+        """Return media server config safe to persist without leaking env-only overrides."""
+        persisted: dict[str, dict] = {}
+        for provider, config in self.media_servers.items():
+            entry = dict(config)
+            file_entry = self._file_media_servers.get(provider, {})
+            for field_name in self._env_media_server_fields.get(provider, ()):
+                default = False if field_name == "enabled" else ""
+                entry[field_name] = file_entry.get(field_name, default)
+            persisted[provider] = entry
+        return persisted
+
+    def clear_env_media_server_override(self, provider: str) -> None:
+        self._env_media_server_fields.pop(provider, None)
+
+    def set_media_server(self, provider: str, private_config: dict) -> dict[str, dict]:
+        normalized = _normalize_media_server(private_config)
+        values = {**self.media_servers, provider: normalized}
+        self.media_servers = values
+        self._file_media_servers[provider] = dict(normalized)
+        self._env_media_server_fields.pop(provider, None)
+        return values
+
+    def persisted_notifications(self) -> dict[str, dict]:
+        """Return notification config safe to persist without leaking env-only overrides."""
+        persisted: dict[str, dict] = {}
+        for provider, config in self.notifications.items():
+            entry = dict(config)
+            if isinstance(entry.get("events"), dict):
+                entry["events"] = dict(entry["events"])
+            file_entry = self._file_notifications.get(provider, {})
+            for field_name in self._env_notification_fields.get(provider, ()):
+                default: object = False if field_name == "enabled" else ""
+                if field_name in file_entry:
+                    entry[field_name] = file_entry[field_name]
+                elif field_name == "token" and "secret" in file_entry:
+                    entry[field_name] = file_entry["secret"]
+                else:
+                    entry[field_name] = default
+            persisted[provider] = entry
+        return persisted
+
+    def clear_env_notification_override(self, provider: str) -> None:
+        self._env_notification_fields.pop(provider, None)
+
+    def set_notification(self, provider: str, private_config: dict) -> dict[str, dict]:
+        normalized = _normalize_notification(provider, private_config)
+        values = {**self.notifications, provider: normalized}
+        self.notifications = values
+        file_copy = dict(normalized)
+        if isinstance(file_copy.get("events"), dict):
+            file_copy["events"] = dict(file_copy["events"])
+        self._file_notifications[provider] = file_copy
+        self._env_notification_fields.pop(provider, None)
         return values
 
     def public_preferences(self) -> dict:
@@ -177,6 +317,8 @@ class Settings:
             verify_video=_bool("OPENRIPPER_VERIFY_VIDEO", True),
             output_mode=_env_nonempty("OPENRIPPER_OUTPUT_MODE", "library").lower(),
             artwork_enabled=_bool("OPENRIPPER_ARTWORK_ENABLED", True),
+            min_free_gb=float(_env_nonempty("OPENRIPPER_MIN_FREE_GB", "5.0")),
+            max_concurrent_encodes=int(_env_nonempty("OPENRIPPER_MAX_CONCURRENT_ENCODES", "1")),
             preferences_path=Path(
                 _env_nonempty("OPENRIPPER_PREFERENCES_PATH", "config/openripper.json")
             ).expanduser(),
@@ -223,6 +365,24 @@ class Settings:
                 }
             else:
                 settings.integrations = {}
+            saved_media_servers = preferences.get("media_servers")
+            if isinstance(saved_media_servers, dict):
+                settings.media_servers = {
+                    key: dict(val)
+                    for key, val in saved_media_servers.items()
+                    if isinstance(val, dict)
+                }
+            else:
+                settings.media_servers = {}
+            saved_notifications = preferences.get("notifications")
+            if isinstance(saved_notifications, dict):
+                settings.notifications = {
+                    key: dict(val)
+                    for key, val in saved_notifications.items()
+                    if isinstance(val, dict)
+                }
+            else:
+                settings.notifications = {}
             saved_ffmpeg = preferences.get("ffmpeg_bin")
             if _env_nonempty("OPENRIPPER_FFMPEG_BIN") is None and isinstance(saved_ffmpeg, str):
                 settings.ffmpeg_bin = saved_ffmpeg.strip() or settings.ffmpeg_bin
@@ -253,6 +413,63 @@ class Settings:
             if overridden:
                 settings._env_integration_fields[provider] = overridden
             settings.integrations[provider] = ArrConfig(**values).private()
+
+        for provider, (url_env, key_env) in _MEDIA_SERVER_ENV.items():
+            raw_file = settings.media_servers.get(provider)
+            file_values = dict(raw_file) if isinstance(raw_file, dict) else {}
+            settings._file_media_servers[provider] = dict(file_values)
+            values = dict(file_values)
+            env_url = _env_nonempty(url_env)
+            env_key = _env_nonempty(key_env)
+            overridden = set()
+            if env_url is not None:
+                file_url = str(file_values.get("url") or "").strip().rstrip("/")
+                if env_url.rstrip("/") != file_url and env_key is None:
+                    # Never send a saved API key/token to a different server URL.
+                    values["api_key"] = ""
+                    overridden.add("api_key")
+                    if values.get("enabled"):
+                        values["enabled"] = False
+                        overridden.add("enabled")
+                values["url"] = env_url
+                overridden.add("url")
+            if env_key is not None:
+                values["api_key"] = env_key
+                overridden.add("api_key")
+            if overridden:
+                settings._env_media_server_fields[provider] = overridden
+            settings.media_servers[provider] = _normalize_media_server(values)
+
+        for provider, (url_env, secret_env, secret_field) in _NOTIFICATION_ENV.items():
+            raw_file = settings.notifications.get(provider)
+            file_values = dict(raw_file) if isinstance(raw_file, dict) else {}
+            if isinstance(file_values.get("events"), dict):
+                file_values["events"] = dict(file_values["events"])
+            settings._file_notifications[provider] = dict(file_values)
+            values = dict(file_values)
+            env_url = _env_nonempty(url_env)
+            env_secret = _env_nonempty(secret_env)
+            overridden = set()
+            if env_url is not None:
+                file_url = str(file_values.get("url") or "").strip().rstrip("/")
+                if env_url.rstrip("/") != file_url and env_secret is None:
+                    # Never send a saved secret/token to a different server URL.
+                    values[secret_field] = ""
+                    if secret_field == "token" and "secret" in values:
+                        values["secret"] = ""
+                    overridden.add(secret_field)
+                    if values.get("enabled"):
+                        values["enabled"] = False
+                        overridden.add("enabled")
+                values["url"] = env_url
+                overridden.add("url")
+            if env_secret is not None:
+                values[secret_field] = env_secret
+                overridden.add(secret_field)
+            if overridden:
+                settings._env_notification_fields[provider] = overridden
+            settings.notifications[provider] = _normalize_notification(provider, values)
+
         return settings
 
 
@@ -273,4 +490,6 @@ ADVANCED_PREFERENCES = (
     "handbrake_bin",
     "handbrake_preset",
     "handbrake_keep_original",
+    "min_free_gb",
+    "max_concurrent_encodes",
 )

@@ -1037,7 +1037,9 @@ tbody tr:last-child td {
 .settings-fields:disabled {
   opacity: 0.65;
 }
-#settings-slots {
+#settings-slots,
+#settings-encode-slots,
+#settings-min-free-gb {
   max-width: 110px;
 }
 .settings-actions {
@@ -1518,7 +1520,11 @@ dialog::backdrop {
 }
 .status-pill.encoding {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-ink);
+}
+.status-pill.encoding_queued {
+  background: var(--warning-soft);
+  color: var(--warning);
 }
 
 .settings-nav {
@@ -1700,4 +1706,199 @@ code {
   border-radius: 4px;
   background: var(--surface-subtle);
   border: 1px solid var(--line);
+}
+
+/* Storage & share health in sidebar Destinations */
+.destination-item {
+  margin-bottom: 12px;
+}
+.destination-item .path {
+  margin-bottom: 4px;
+}
+.destination-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 2px;
+}
+.storage-health {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-pill);
+  padding: 1px 8px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.storage-health.ok {
+  color: var(--success);
+  background: var(--success-soft);
+}
+.storage-health.warning {
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+.storage-health.danger {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+.storage-warning {
+  font-size: 0.78rem;
+  line-height: 1.45;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  margin-top: 4px;
+}
+.storage-warning.warning {
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+.storage-warning.danger {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+/* Duplicate disc prompt */
+.duplicate-heading {
+  color: var(--ink);
+}
+.duplicate-row {
+  border-left: 3px solid var(--warning);
+}
+.duplicate-row h3 {
+  margin-top: 6px;
+}
+.duplicate-row .job-actions {
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.duplicate-summary {
+  background: var(--warning-soft);
+  color: var(--warning);
+  padding: 14px;
+  border-radius: var(--radius-sm);
+  line-height: 1.55;
+  margin-bottom: 14px;
+}
+.duplicate-summary > strong {
+  display: block;
+  font-size: 0.96rem;
+  margin-bottom: 4px;
+}
+.duplicate-summary p {
+  font-size: 0.87rem;
+  color: var(--ink);
+}
+.duplicate-summary .path {
+  margin-top: 6px;
+  color: var(--muted);
+}
+
+/* Separate HandBrake encode queue */
+.encode-list {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.encode-row {
+  padding: 18px 22px;
+  border-top: 1px solid var(--line);
+}
+.encode-row:first-child {
+  border-top: 0;
+}
+.encode-percent {
+  font-size: 1.55rem;
+}
+.encode-row .job-note {
+  margin-top: 0;
+}
+.encode-waiting-row .job-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+/* Media servers & notifications settings */
+.integration-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.notify-events {
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.notify-events legend {
+  font-size: 0.9rem;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+.event-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 18px;
+}
+.notification-history-block {
+  border-top: 1px solid var(--line);
+  padding-top: 24px;
+  margin-top: 10px;
+}
+.notification-history-block h3 {
+  font-size: 1rem;
+}
+.delivery-list {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.delivery-row {
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+}
+.delivery-row:first-child {
+  border-top: 0;
+}
+.delivery-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.86rem;
+}
+.delivery-time {
+  margin-left: auto;
+  color: var(--muted);
+}
+.delivery-main .path {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+}
+.delivery-error {
+  margin-top: 4px;
+  font-size: 0.82rem;
+  color: var(--danger);
+}
+
+@media (max-width: 760px) {
+  .encode-row {
+    padding: 16px;
+  }
+  .encode-waiting-row .job-actions {
+    justify-content: flex-start;
+  }
+}
+@media (max-width: 560px) {
+  .event-grid {
+    grid-template-columns: 1fr;
+  }
 }

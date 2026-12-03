@@ -18,10 +18,10 @@
         }
       })();
     </script>
-    <link rel="stylesheet" href="/assets/styles.css?v=0.5.0" />
-    <script src="/assets/app.js?v=0.5.1" defer></script>
+    <link rel="stylesheet" href="/assets/styles.css?v=0.6.0" />
+    <script src="/assets/app.js?v=0.6.0" defer></script>
     <script src="/assets/episodes.js?v=0.1.1" defer></script>
-    <script src="/assets/integrations.js?v=0.1.2" defer></script>
+    <script src="/assets/integrations.js?v=0.2.0" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">Skip to rip queue</a>
@@ -155,8 +155,22 @@
                 <h2>Destinations</h2>
                 <button class="text-button" data-view="settings">Edit</button>
               </div>
-              <p class="field-help">Movies</p><p id="destination-path" class="path">Loading…</p>
-              <p class="field-help">TV shows</p><p id="destination-tv-path" class="path">Loading…</p>
+              <div class="destination-item">
+                <div class="destination-head">
+                  <p class="field-help">Movies</p>
+                  <span id="destination-movies-health" class="storage-health" hidden></span>
+                </div>
+                <p id="destination-path" class="path">Loading…</p>
+                <p id="destination-movies-warning" class="storage-warning" hidden></p>
+              </div>
+              <div class="destination-item">
+                <div class="destination-head">
+                  <p class="field-help">TV shows</p>
+                  <span id="destination-tv-health" class="storage-health" hidden></span>
+                </div>
+                <p id="destination-tv-path" class="path">Loading…</p>
+                <p id="destination-tv-warning" class="storage-warning" hidden></p>
+              </div>
               <p id="output-description" class="muted"></p>
               <p id="eject-description" class="muted"></p>
             </section>
@@ -238,15 +252,17 @@
           ><a href="#settings-artwork">Artwork</a
           ><a href="#settings-handbrake">HandBrake</a
           ><a href="#settings-alerts">Alerts</a
-          ><a href="#settings-integrations">Sonarr &amp; Radarr</a>
+          ><a href="#settings-integrations">Sonarr &amp; Radarr</a
+          ><a href="#settings-media-servers">Media servers</a
+          ><a href="#settings-notifications">Notifications</a>
         </nav>
         <form id="settings-form">
           <section class="settings-section" id="settings-queue">
             <div>
               <h2>Queue &amp; automation</h2>
               <p>
-                Scans and rips share these slots. Each job uses one slot until
-                its files are saved.
+                Scans and rips share rip slots. Post-rip HandBrake encodes run
+                in their own queue so drives stay free for the next disc.
               </p>
             </div>
             <div class="settings-fields">
@@ -264,6 +280,20 @@
                 Increase to start more waiting discs. Lowering the limit lets
                 existing jobs finish.
               </p>
+              <label class="field"
+                ><span>Concurrent encodes</span
+                ><input
+                  id="settings-encode-slots"
+                  type="number"
+                  min="1"
+                  max="8"
+                  required
+                  aria-describedby="encode-slots-help"
+              /></label>
+              <p id="encode-slots-help" class="field-help">
+                Maximum HandBrake jobs encoding at the same time. Can be changed
+                while rips or encodes are active.
+              </p>
               <label class="check-field"
                 ><input id="settings-auto" type="checkbox" /> Start ripping
                 automatically when a disc is inserted</label
@@ -279,52 +309,68 @@
               <h2>Files &amp; titles</h2>
               <p id="settings-lock-note">These settings apply to new jobs.</p>
             </div>
-            <fieldset id="settings-protected" class="settings-fields">
-              <legend class="sr-only">Destination and disc handling</legend>
+            <div class="settings-fields">
+              <fieldset id="settings-protected" class="settings-fields">
+                <legend class="sr-only">Destination and disc handling</legend>
+                <label class="field"
+                  ><span>Destination folder</span
+                  ><input
+                    id="settings-destination"
+                    required
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-describedby="destination-help"
+                /></label>
+                <p id="destination-help" class="field-help">
+                  Absolute path on this server, including a mounted share. In
+                  Docker, use the path inside the container.
+                </p>
+                <label class="field"
+                  ><span>Folder naming</span
+                  ><select id="settings-output">
+                    <option value="disc">
+                      Movies · one folder per disc
+                    </option>
+                    <option value="library" selected>
+                      Movies · library naming
+                    </option>
+                  </select></label
+                >
+                <p class="field-help">TV enters the library automatically when the show and every episode can be identified. Other discs wait for episode matching.</p>
+                <label class="field"
+                  ><span>Titles to rip</span
+                  ><select id="settings-selection">
+                    <option value="smart">
+                      Smart · main movie or episode titles
+                    </option>
+                    <option value="main_feature">
+                      Main feature · longest title
+                    </option>
+                    <option value="all">
+                      All titles above the minimum length
+                    </option>
+                  </select></label
+                >
+                <label class="check-field"
+                  ><input id="settings-eject" type="checkbox" /> Eject the disc
+                  after a successful rip</label
+                >
+              </fieldset>
               <label class="field"
-                ><span>Destination folder</span
+                ><span>Minimum free space (GB)</span
                 ><input
-                  id="settings-destination"
+                  id="settings-min-free-gb"
+                  type="number"
+                  min="0"
+                  step="1"
                   required
-                  autocomplete="off"
-                  spellcheck="false"
-                  aria-describedby="destination-help"
+                  aria-describedby="min-free-help"
               /></label>
-              <p id="destination-help" class="field-help">
-                Absolute path on this server, including a mounted share. In
-                Docker, use the path inside the container.
+              <p id="min-free-help" class="field-help">
+                Extra free headroom required beyond the estimated rip size before
+                starting a rip. Set to 0 to disable the reserve.
               </p>
-              <label class="field"
-                ><span>Folder naming</span
-                ><select id="settings-output">
-                  <option value="disc">
-                    Movies · one folder per disc
-                  </option>
-                  <option value="library" selected>
-                    Movies · library naming
-                  </option>
-                </select></label
-              >
-              <p class="field-help">TV enters the library automatically when the show and every episode can be identified. Other discs wait for episode matching.</p>
-              <label class="field"
-                ><span>Titles to rip</span
-                ><select id="settings-selection">
-                  <option value="smart">
-                    Smart · main movie or episode titles
-                  </option>
-                  <option value="main_feature">
-                    Main feature · longest title
-                  </option>
-                  <option value="all">
-                    All titles above the minimum length
-                  </option>
-                </select></label
-              >
-              <label class="check-field"
-                ><input id="settings-eject" type="checkbox" /> Eject the disc
-                after a successful rip</label
-              >
-            </fieldset>
+            </div>
           </section>
           <section class="settings-section" id="settings-naming">
             <div>
@@ -521,7 +567,8 @@
               <h2>HandBrake</h2>
               <p>
                 Optional encoding after the disc is copied. Off by default.
-                Encoding uses the same job slot and can be CPU intensive.
+                Encoding runs in a separate queue so drives eject immediately
+                for the next disc.
               </p>
             </div>
             <fieldset class="settings-fields advanced-protected">
@@ -624,6 +671,55 @@
           </div>
           <div id="integration-connections" class="settings-fields">
             <p>Loading connections…</p>
+          </div>
+        </section>
+        <section class="settings-section" id="settings-media-servers">
+          <div>
+            <h2>Media servers</h2>
+            <p>
+              Trigger a targeted library refresh in Jellyfin or Plex as soon as
+              a rip finishes publishing.
+            </p>
+            <p>
+              Add a path mapping if OpenRipper and your media server mount the
+              library at different paths.
+            </p>
+          </div>
+          <div id="media-server-connections" class="settings-fields">
+            <p>Loading media servers…</p>
+          </div>
+        </section>
+        <section class="settings-section" id="settings-notifications">
+          <div>
+            <h2>Notifications</h2>
+            <p>
+              Send JSON webhooks or Home Assistant events when rips start, a
+              disc is ready to swap, jobs finish, or storage needs attention.
+            </p>
+            <p>
+              Secrets and tokens are stored only on this server and redacted
+              from logs and delivery history.
+            </p>
+          </div>
+          <div class="settings-fields">
+            <div id="notification-connections" class="settings-fields">
+              <p>Loading notifications…</p>
+            </div>
+            <div class="notification-history-block">
+              <div class="section-heading">
+                <h3>Recent deliveries</h3>
+                <button
+                  id="notification-history-refresh"
+                  class="text-button"
+                  type="button"
+                >
+                  Refresh
+                </button>
+              </div>
+              <div id="notification-history">
+                <p class="muted">Loading recent deliveries…</p>
+              </div>
+            </div>
           </div>
         </section>
       </section>

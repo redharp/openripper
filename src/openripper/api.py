@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import shutil
@@ -32,8 +33,22 @@ from .makemkv import (
     RipperBackend,
     SimulationBackend,
 )
+from .media_servers import (
+    MEDIA_SERVER_PROVIDERS,
+    MediaServerClient,
+    MediaServerConfig,
+    MediaServerError,
+)
+from .notifications import (
+    NOTIFICATION_EVENTS,
+    NOTIFICATION_PROVIDERS,
+    NotificationConfig,
+    NotificationDispatcher,
+    redact_url,
+)
 from .output import validate_template
 from .service import RipperService
+from .storage import summarize_destinations
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -79,6 +94,32 @@ class IntegrationUpdate(BaseModel):
     remote_path: str = ""
 
 
+class MediaServerUpdate(BaseModel):
+    enabled: bool = False
+    url: str = ""
+    api_key: SecretStr | None = None
+    clear_api_key: bool = False
+    local_path: str = ""
+    remote_path: str = ""
+
+
+class NotificationUpdate(BaseModel):
+    enabled: bool = False
+    url: str = ""
+    secret: SecretStr | None = None
+    clear_secret: bool = False
+    event_prefix: str = "openripper"
+    events: dict[str, bool] | None = None
+
+
+class DuplicateSkipRequest(BaseModel):
+    eject: bool = True
+
+
+class EncodeReorderRequest(BaseModel):
+    job_ids: list[str] = Field(min_length=1, max_length=200)
+
+
 class ImportFile(BaseModel):
     title_id: int = Field(gt=0)
     episode_ids: list[int] = Field(default_factory=list, max_length=50)
@@ -99,11 +140,23 @@ def persist_settings(settings: Settings) -> None:
         if hasattr(settings, "persisted_integrations")
         else settings.integrations
     )
+    media_servers = (
+        settings.persisted_media_servers()
+        if hasattr(settings, "persisted_media_servers")
+        else settings.media_servers
+    )
+    notifications = (
+        settings.persisted_notifications()
+        if hasattr(settings, "persisted_notifications")
+        else settings.notifications
+    )
     persisted.update(
         movie_root=str(settings.movie_root),
         tv_root=str(settings.tv_root),
         ffmpeg_bin=settings.ffmpeg_bin,
         integrations=integrations,
+        media_servers=media_servers,
+        notifications=notifications,
     )
     with tempfile.NamedTemporaryFile(
         mode="w", dir=path.parent, suffix=".tmp", delete=False, encoding="utf-8"
@@ -164,6 +217,8 @@ class PreferencesUpdate(BaseModel):
     handbrake_bin: str | None = Field(default=None, min_length=1, max_length=1000)
     handbrake_preset: str | None = Field(default=None, min_length=1, max_length=120)
     handbrake_keep_original: bool | None = None
+    min_free_gb: float | None = Field(default=None, ge=0.0, le=10000.0, allow_inf_nan=False)
+    max_concurrent_encodes: int | None = Field(default=None, ge=1, le=8)
 
 
 def websocket_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -300,6 +355,186 @@ def create_app(
         except ArrError as exc:
             raise HTTPException(422, str(exc)) from None
 
+    def media_server_config(
+        provider: str, payload: MediaServerUpdate | None = None
+    ) -> MediaServerConfig:
+        if provider not in MEDIA_SERVER_PROVIDERS:
+            raise HTTPException(404, "Unknown media server")
+        values = dict(settings.media_servers.get(provider, {}))
+        if "token" in values and not values.get("api_key"):
+            values["api_key"] = values["token"]
+        values.pop("token", None)
+        if payload:
+            # Never send a saved key/token to a newly entered server URL.
+            saved_url = str(values.get("url") or "").strip().rstrip("/")
+            changed_server = payload.url.strip().rstrip("/") != saved_url
+            values.update(payload.model_dump(exclude={"api_key", "clear_api_key"}))
+            if payload.clear_api_key or changed_server:
+                values["api_key"] = ""
+            if payload.api_key and payload.api_key.get_secret_value():
+                values["api_key"] = payload.api_key.get_secret_value()
+        try:
+            return MediaServerConfig(**values)
+        except ValidationError as exc:
+            message = "; ".join(e["msg"] for e in exc.errors(include_input=False))
+            raise HTTPException(422, message) from None
+
+    @app.get("/api/media-servers")
+    async def get_media_servers() -> dict[str, Any]:
+        return {
+            provider: media_server_config(provider).public()
+            for provider in MEDIA_SERVER_PROVIDERS
+        }
+
+    @app.put("/api/media-servers/{provider}")
+    async def save_media_server(provider: str, payload: MediaServerUpdate) -> dict[str, Any]:
+        config = media_server_config(provider, payload)
+        async with service._poll_lock:
+            values = {**settings.media_servers, provider: config.private()}
+            overrides = getattr(settings, "_env_media_server_fields", None)
+            extra = (
+                {"_env_media_server_fields": {k: set(v) for k, v in overrides.items()}}
+                if isinstance(overrides, dict)
+                else {}
+            )
+            updated = replace(settings, media_servers=values, **extra)
+            if hasattr(updated, "clear_env_media_server_override"):
+                updated.clear_env_media_server_override(provider)
+            try:
+                persist_settings(updated)
+            except OSError:
+                raise HTTPException(422, "Could not save media server settings") from None
+            if hasattr(settings, "set_media_server"):
+                settings.set_media_server(provider, config.private())
+            else:
+                if hasattr(settings, "clear_env_media_server_override"):
+                    settings.clear_env_media_server_override(provider)
+                settings.media_servers = values
+        return config.public()
+
+    @app.post("/api/media-servers/{provider}/test")
+    async def test_media_server(provider: str, payload: MediaServerUpdate) -> dict[str, Any]:
+        try:
+            return await MediaServerClient(provider, media_server_config(provider, payload)).test()
+        except MediaServerError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    def _notification_private(provider: str, config: NotificationConfig) -> dict[str, Any]:
+        private = config.private()
+        if provider == "home_assistant":
+            return {
+                "enabled": private["enabled"],
+                "url": private["url"].rstrip("/"),
+                "token": private["secret"],
+                "event_prefix": private["event_prefix"],
+                "events": dict(private["events"]),
+            }
+        return {
+            "enabled": private["enabled"],
+            "url": private["url"],
+            "secret": private["secret"],
+            "events": dict(private["events"]),
+        }
+
+    def notification_config(
+        provider: str, payload: NotificationUpdate | None = None
+    ) -> NotificationConfig:
+        if provider not in NOTIFICATION_PROVIDERS:
+            raise HTTPException(404, "Unknown notification provider")
+        values = dict(settings.notifications.get(provider, {}))
+        if isinstance(values.get("events"), dict):
+            values["events"] = dict(values["events"])
+        if "token" in values and not values.get("secret"):
+            values["secret"] = values["token"]
+        values.pop("token", None)
+        if payload:
+            # Never send a saved secret/token to a newly entered URL, while allowing
+            # clients that echo back the redacted URL to keep the saved URL unchanged.
+            saved_url = str(values.get("url") or "").strip()
+            payload_url = payload.url.strip()
+            if provider == "home_assistant":
+                payload_url = payload_url.rstrip("/")
+            unchanged_redacted = bool(saved_url) and payload_url == redact_url(saved_url)
+            if unchanged_redacted:
+                effective_url = saved_url
+                changed_server = False
+            else:
+                effective_url = payload_url
+                changed_server = payload_url.rstrip("/") != saved_url.rstrip("/")
+            values["enabled"] = payload.enabled
+            values["url"] = effective_url
+            if "event_prefix" in payload.model_fields_set or not values.get("event_prefix"):
+                values["event_prefix"] = payload.event_prefix
+            if payload.events is not None:
+                existing_events = (
+                    values.get("events") if isinstance(values.get("events"), dict) else {}
+                )
+                values["events"] = {**existing_events, **payload.events}
+            if payload.clear_secret or changed_server:
+                values["secret"] = ""
+            if payload.secret and payload.secret.get_secret_value():
+                values["secret"] = payload.secret.get_secret_value()
+        try:
+            return NotificationConfig(**values)
+        except ValidationError as exc:
+            message = "; ".join(e["msg"] for e in exc.errors(include_input=False))
+            raise HTTPException(422, message) from None
+
+    @app.get("/api/notifications")
+    async def get_notifications() -> dict[str, Any]:
+        return {
+            "providers": {
+                provider: notification_config(provider).public()
+                for provider in NOTIFICATION_PROVIDERS
+            },
+            "events": list(NOTIFICATION_EVENTS),
+        }
+
+    @app.get("/api/notifications/history")
+    async def notification_history(limit: int = 30) -> list[dict[str, Any]]:
+        capped = min(max(1, limit), 100)
+        return database.recent_notification_deliveries(limit=capped)
+
+    @app.put("/api/notifications/{provider}")
+    async def save_notification(provider: str, payload: NotificationUpdate) -> dict[str, Any]:
+        config = notification_config(provider, payload)
+        stored = _notification_private(provider, config)
+        async with service._poll_lock:
+            values = {**settings.notifications, provider: stored}
+            overrides = getattr(settings, "_env_notification_fields", None)
+            extra = (
+                {"_env_notification_fields": {k: set(v) for k, v in overrides.items()}}
+                if isinstance(overrides, dict)
+                else {}
+            )
+            updated = replace(settings, notifications=values, **extra)
+            if hasattr(updated, "clear_env_notification_override"):
+                updated.clear_env_notification_override(provider)
+            try:
+                persist_settings(updated)
+            except OSError:
+                raise HTTPException(422, "Could not save notification settings") from None
+            if hasattr(settings, "set_notification"):
+                settings.set_notification(provider, stored)
+            else:
+                if hasattr(settings, "clear_env_notification_override"):
+                    settings.clear_env_notification_override(provider)
+                settings.notifications = values
+        return config.public()
+
+    @app.post("/api/notifications/{provider}/test")
+    async def test_notification(provider: str, payload: NotificationUpdate) -> dict[str, Any]:
+        config = notification_config(provider, payload)
+        dispatcher = (
+            service.notifications
+            if hasattr(service, "notifications") and service.notifications is not None
+            else NotificationDispatcher(settings, database)
+        )
+        try:
+            return await dispatcher.test_provider(provider, config)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
     @app.get("/api/integrations/{provider}/library")
     async def integration_library(provider: str, query: str = ""):
         integration_config(provider)
@@ -432,7 +667,8 @@ def create_app(
         async with service._poll_lock:
             busy = database.fetchone(
                 "SELECT id FROM jobs WHERE status IN "
-                "('scanning','queued','ripping','publishing','needs_review') LIMIT 1"
+                "('scanning','queued','ripping','publishing','needs_review',"
+                "'encoding_queued','encoding') LIMIT 1"
             )
             values = payload.model_dump(exclude_none=True)
             for name in (
@@ -472,7 +708,12 @@ def create_app(
                         raise HTTPException(422, "Drive destinations must be absolute paths")
                     normalized_drives[stripped_key] = str(candidate.resolve())
                 values["drive_paths"] = normalized_drives
-            protected = set(values) - {"max_concurrent_rips", "auto_rip"}
+            protected = set(values) - {
+                "max_concurrent_rips",
+                "auto_rip",
+                "min_free_gb",
+                "max_concurrent_encodes",
+            }
             current = settings.public_preferences()
             if isinstance(current.get("drive_paths"), dict):
                 current["drive_paths"] = {
@@ -486,7 +727,8 @@ def create_app(
             ):
                 raise HTTPException(
                     409,
-                    "While jobs are active, only automatic ripping and concurrent rips can change",
+                    "While jobs are active, only automatic ripping, concurrent rips, "
+                    "concurrent encodes, and minimum free space can change",
                 )
             try:
                 for name in ("disc_folder_template", "movie_name_template", "tv_name_template"):
@@ -527,13 +769,72 @@ def create_app(
             for field in (*values, "movie_root", "tv_root"):
                 setattr(settings, field, getattr(updated, field))
             await service._semaphore.set_limit(settings.max_concurrent_rips)
+            if hasattr(service, "set_max_concurrent_encodes"):
+                await service.set_max_concurrent_encodes(settings.max_concurrent_encodes)
             database.add_event("Ripping settings saved")
         await service.broadcast()
         return settings.public_preferences()
 
+    def _storage_destinations() -> dict[str, Path]:
+        paths: dict[str, Path] = {
+            "library": settings.library_root,
+            "movies": settings.movie_root,
+            "tv": settings.tv_root,
+        }
+        for drive_id, raw_path in settings.drive_paths.items():
+            paths[f"drive:{drive_id}"] = Path(raw_path)
+        return paths
+
+    @app.get("/api/storage")
+    async def storage_health() -> dict[str, Any]:
+        if hasattr(service, "storage_summary"):
+            result = await asyncio.to_thread(service.storage_summary)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+        return await asyncio.to_thread(
+            summarize_destinations,
+            _storage_destinations(),
+            headroom_gb=settings.min_free_gb,
+        )
+
+    @app.get("/api/encode-queue")
+    async def get_encode_queue() -> dict[str, Any]:
+        if hasattr(service, "encode_queue_snapshot"):
+            return service.encode_queue_snapshot()
+        return {
+            "limit": settings.max_concurrent_encodes,
+            "active_count": 0,
+            "waiting_count": 0,
+            "active": [],
+            "waiting": [],
+        }
+
+    @app.post("/api/encode-queue/reorder")
+    async def reorder_encode_queue(payload: EncodeReorderRequest) -> dict[str, Any]:
+        if not hasattr(service, "reorder_encode_queue"):
+            raise HTTPException(409, "Encode queue is unavailable")
+        try:
+            return await service.reorder_encode_queue(payload.job_ids)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/encode-queue/{job_id}/prioritize")
+    async def prioritize_encode_job(job_id: str) -> dict[str, Any]:
+        if not hasattr(service, "prioritize_encode_job"):
+            raise HTTPException(409, "Encode queue is unavailable")
+        try:
+            return await service.prioritize_encode_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(404, "Job not found") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.get("/api/overview")
     async def overview() -> dict[str, Any]:
-        return service.overview()
+        if hasattr(service, "overview_async"):
+            return await service.overview_async()
+        return await asyncio.to_thread(service.overview)
 
     @app.get("/api/jobs/{job_id}")
     async def job_detail(job_id: str) -> dict[str, Any]:
@@ -545,7 +846,43 @@ def create_app(
         job["naming_supported"] = True
         if job["stage_path"] and (job["title"] or settings.output_mode == "disc"):
             job["destination_folder"] = str(service.destination_folder(job))
+        if hasattr(service, "duplicate_info_for_job"):
+            duplicate_info = service.duplicate_info_for_job(job)
+            if duplicate_info is not None:
+                job["duplicate_info"] = duplicate_info
         return job
+
+    @app.post("/api/jobs/{job_id}/duplicate/skip")
+    async def skip_duplicate(
+        job_id: str,
+        payload: Annotated[DuplicateSkipRequest | None, Body()] = None,
+    ) -> dict[str, Any]:
+        if not hasattr(service, "skip_duplicate_job"):
+            raise HTTPException(409, "Duplicate skip is unavailable")
+        try:
+            return await service.skip_duplicate_job(
+                job_id,
+                eject=payload.eject if payload is not None else True,
+            )
+        except KeyError as exc:
+            raise HTTPException(404, "Job not found") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except MakeMKVError as exc:
+            raise HTTPException(503, str(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/duplicate/rerip", status_code=202)
+    async def rerip_duplicate(job_id: str) -> dict[str, Any]:
+        if not hasattr(service, "rerip_duplicate_job"):
+            raise HTTPException(409, "Duplicate re-rip is unavailable")
+        try:
+            return await service.rerip_duplicate_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(404, "Job not found") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except IntegrityError as exc:
+            raise HTTPException(409, "Another job is already active on this drive") from exc
 
     @app.post("/api/jobs/{job_id}/metadata")
     async def update_metadata(job_id: str, payload: MetadataUpdate) -> dict[str, Any]:

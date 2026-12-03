@@ -153,3 +153,194 @@ def test_existing_default_folder_template_upgrades_without_replacing_custom_name
     preferences.write_text(json.dumps({"disc_folder_template": template}))
     monkeypatch.setenv("OPENRIPPER_PREFERENCES_PATH", str(preferences))
     assert Settings.from_env().disc_folder_template == expected
+
+
+def test_min_free_gb_and_max_concurrent_encodes_env_persistence_and_validation(
+    tmp_path, monkeypatch
+):
+    """min_free_gb and max_concurrent_encodes load from env/file, validate, and stay public."""
+    preferences = tmp_path / "preferences.json"
+    monkeypatch.setenv("OPENRIPPER_PREFERENCES_PATH", str(preferences))
+    monkeypatch.setenv("OPENRIPPER_MIN_FREE_GB", "12.5")
+    monkeypatch.setenv("OPENRIPPER_MAX_CONCURRENT_ENCODES", "3")
+
+    loaded = Settings.from_env()
+    assert loaded.min_free_gb == 12.5
+    assert loaded.max_concurrent_encodes == 3
+    public = loaded.public_preferences()
+    assert public["min_free_gb"] == 12.5
+    assert public["max_concurrent_encodes"] == 3
+
+    # Saved preferences override defaults when present in preferences.json.
+    preferences.write_text(json.dumps({"min_free_gb": 25, "max_concurrent_encodes": 4}))
+    monkeypatch.delenv("OPENRIPPER_MIN_FREE_GB", raising=False)
+    monkeypatch.delenv("OPENRIPPER_MAX_CONCURRENT_ENCODES", raising=False)
+    from_file = Settings.from_env()
+    assert from_file.min_free_gb == 25.0
+    assert from_file.max_concurrent_encodes == 4
+
+    for bad_free in (-0.1, 10000.1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            Settings(min_free_gb=bad_free)
+
+    for bad_encodes in (0, -1, 9, True):
+        with pytest.raises(ValueError):
+            Settings(max_concurrent_encodes=bad_encodes)
+
+
+def test_media_servers_env_isolation_and_secret_protection(tmp_path, monkeypatch):
+    """Env overrides for Jellyfin/Plex must stay out of persisted config, public prefs, and repr."""
+    preferences = tmp_path / "preferences.json"
+    preferences.write_text(
+        json.dumps(
+            {
+                "media_servers": {
+                    "jellyfin": {
+                        "enabled": True,
+                        "url": "http://jf-saved.local:8096",
+                        "api_key": "saved-jf-key",
+                        "local_path": "/media/library",
+                        "remote_path": "/data/media",
+                    },
+                    "plex": {
+                        "enabled": True,
+                        "url": "http://plex-saved.local:32400",
+                        "api_key": "saved-plex-token",
+                        "local_path": "",
+                        "remote_path": "",
+                    },
+                }
+            }
+        )
+    )
+    monkeypatch.setenv("OPENRIPPER_PREFERENCES_PATH", str(preferences))
+    # Changing Jellyfin URL via env without a new key must not reuse the saved key.
+    monkeypatch.setenv("OPENRIPPER_JELLYFIN_URL", "http://jf-other.local:8096")
+    monkeypatch.delenv("OPENRIPPER_JELLYFIN_API_KEY", raising=False)
+    # Plex env URL + token apply in-memory while persisted config retains saved values.
+    monkeypatch.setenv("OPENRIPPER_PLEX_URL", "http://plex-env.local:32400/")
+    monkeypatch.setenv("OPENRIPPER_PLEX_TOKEN", "env-plex-secret")
+
+    loaded = Settings.from_env()
+
+    assert loaded.media_servers["jellyfin"]["url"] == "http://jf-other.local:8096"
+    assert loaded.media_servers["jellyfin"]["api_key"] == ""
+    assert loaded.media_servers["jellyfin"]["enabled"] is False
+
+    assert loaded.media_servers["plex"]["url"] == "http://plex-env.local:32400"
+    assert loaded.media_servers["plex"]["api_key"] == "env-plex-secret"
+    assert loaded.media_servers["plex"]["enabled"] is True
+
+    # Persisted config must restore file values without leaking env URLs/secrets.
+    persisted = loaded.persisted_media_servers()
+    assert persisted["jellyfin"]["url"] == "http://jf-saved.local:8096"
+    assert persisted["jellyfin"]["api_key"] == "saved-jf-key"
+    assert persisted["jellyfin"]["enabled"] is True
+    assert persisted["plex"]["url"] == "http://plex-saved.local:32400"
+    assert persisted["plex"]["api_key"] == "saved-plex-token"
+    assert "env-plex-secret" not in json.dumps(persisted)
+
+    # Secrets must never appear in public_preferences or repr().
+    public_json = json.dumps(loaded.public_preferences())
+    assert "media_servers" not in loaded.public_preferences()
+    assert "env-plex-secret" not in public_json
+    assert "saved-jf-key" not in public_json
+    assert "env-plex-secret" not in repr(loaded)
+    assert "saved-jf-key" not in repr(loaded)
+
+    # Explicit save clears env overrides so updated values are persisted.
+    loaded.set_media_server(
+        "plex",
+        {
+            "enabled": True,
+            "url": "http://plex-new.local:32400/",
+            "api_key": "new-plex-token",
+            "local_path": "/media",
+            "remote_path": "/plex-media",
+        },
+    )
+    assert loaded.persisted_media_servers()["plex"]["url"] == "http://plex-new.local:32400"
+    assert loaded.persisted_media_servers()["plex"]["api_key"] == "new-plex-token"
+
+    loaded.clear_env_media_server_override("jellyfin")
+    assert loaded.persisted_media_servers()["jellyfin"]["url"] == "http://jf-other.local:8096"
+
+
+def test_notifications_env_isolation_and_secret_protection(tmp_path, monkeypatch):
+    """Notification env overrides must isolate secrets and not reuse saved secrets on new URLs."""
+    preferences = tmp_path / "preferences.json"
+    preferences.write_text(
+        json.dumps(
+            {
+                "notifications": {
+                    "webhook": {
+                        "enabled": True,
+                        "url": "https://hooks.saved.test/events",
+                        "secret": "saved-webhook-secret",
+                        "events": {"rip_started": False, "job_completed": True},
+                    },
+                    "home_assistant": {
+                        "enabled": True,
+                        "url": "http://ha-saved.local:8123",
+                        "token": "saved-ha-token",
+                        "event_prefix": "ripper",
+                        "events": {"storage_warning": True},
+                    },
+                }
+            }
+        )
+    )
+    monkeypatch.setenv("OPENRIPPER_PREFERENCES_PATH", str(preferences))
+    # Change HA URL via env without HA token -> must wipe token and disable provider.
+    monkeypatch.setenv("OPENRIPPER_HA_URL", "http://ha-other.local:8123/")
+    monkeypatch.delenv("OPENRIPPER_HA_TOKEN", raising=False)
+    # Override webhook URL + secret via env -> must not leak into persisted_notifications().
+    monkeypatch.setenv("OPENRIPPER_WEBHOOK_URL", "https://hooks.env.test/notify")
+    monkeypatch.setenv("OPENRIPPER_WEBHOOK_SECRET", "env-webhook-secret")
+
+    loaded = Settings.from_env()
+
+    assert loaded.notifications["home_assistant"]["url"] == "http://ha-other.local:8123"
+    assert loaded.notifications["home_assistant"]["token"] == ""
+    assert loaded.notifications["home_assistant"]["enabled"] is False
+    assert loaded.notifications["home_assistant"]["event_prefix"] == "ripper"
+
+    assert loaded.notifications["webhook"]["url"] == "https://hooks.env.test/notify"
+    assert loaded.notifications["webhook"]["secret"] == "env-webhook-secret"
+    assert loaded.notifications["webhook"]["events"]["rip_started"] is False
+    assert loaded.notifications["webhook"]["events"]["job_completed"] is True
+    assert loaded.notifications["webhook"]["events"]["storage_warning"] is True
+
+    persisted = loaded.persisted_notifications()
+    assert persisted["home_assistant"]["url"] == "http://ha-saved.local:8123"
+    assert persisted["home_assistant"]["token"] == "saved-ha-token"
+    assert persisted["home_assistant"]["enabled"] is True
+    assert persisted["webhook"]["url"] == "https://hooks.saved.test/events"
+    assert persisted["webhook"]["secret"] == "saved-webhook-secret"
+    assert "env-webhook-secret" not in json.dumps(persisted)
+
+    # Secrets must never appear in public_preferences or repr().
+    public_json = json.dumps(loaded.public_preferences())
+    assert "notifications" not in loaded.public_preferences()
+    assert "env-webhook-secret" not in public_json
+    assert "saved-ha-token" not in public_json
+    assert "env-webhook-secret" not in repr(loaded)
+    assert "saved-ha-token" not in repr(loaded)
+
+    # Explicit save clears env override and isolates event dict copies.
+    loaded.set_notification(
+        "home_assistant",
+        {
+            "enabled": True,
+            "url": "http://ha-new.local:8123/",
+            "token": "new-ha-token",
+            "event_prefix": "media",
+            "events": {"rip_failed": True, "rip_started": False},
+        },
+    )
+    loaded.notifications["home_assistant"]["events"]["rip_failed"] = False
+    assert loaded.persisted_notifications()["home_assistant"]["url"] == "http://ha-new.local:8123"
+    assert loaded.persisted_notifications()["home_assistant"]["token"] == "new-ha-token"
+
+    loaded.clear_env_notification_override("webhook")
+    assert loaded.persisted_notifications()["webhook"]["secret"] == "env-webhook-secret"

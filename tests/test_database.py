@@ -208,6 +208,7 @@ def test_sqlite_pragmas_and_legacy_drive_table_upgrade(tmp_path: Path) -> None:
 def test_alembic_upgrade_head_on_sqlite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from alembic import command
     from alembic.config import Config
+    from sqlalchemy import inspect
 
     db_url = f"sqlite:///{tmp_path / 'alembic.db'}"
     monkeypatch.setenv("OPENRIPPER_DATABASE_URL", db_url)
@@ -219,7 +220,8 @@ def test_alembic_upgrade_head_on_sqlite(tmp_path: Path, monkeypatch: pytest.Monk
     database = Database(db_url)
     try:
         version_row = database.fetchone("SELECT version_num FROM alembic_version")
-        assert version_row == {"version_num": "0004_active_index"}
+        assert version_row == {"version_num": "0005_notification_deliveries"}
+        assert "notification_deliveries" in inspect(database.engine).get_table_names()
         database.upsert_drive({"id": "drive-1", "disc_index": 0, "name": "Pioneer"})
         database.create_job(
             {
@@ -239,6 +241,114 @@ def test_alembic_upgrade_head_on_sqlite(tmp_path: Path, monkeypatch: pytest.Monk
                 "status": "ripping",
             }
         )
+        database.record_notification_delivery(
+            "webhook",
+            "job_completed",
+            job_id="job-pub",
+            target="https://hooks.example.com/rip",
+            status="sent",
+            http_status=200,
+            attempts=1,
+        )
+        assert len(database.recent_notification_deliveries()) == 1
+    finally:
+        database.engine.dispose()
+
+    command.downgrade(cfg, "0004_active_index")
+    database = Database(db_url)
+    try:
+        assert "notification_deliveries" not in inspect(database.engine).get_table_names()
+    finally:
+        database.engine.dispose()
+
+    command.upgrade(cfg, "head")
+    database = Database(db_url)
+    try:
+        assert "notification_deliveries" in inspect(database.engine).get_table_names()
+    finally:
+        database.engine.dispose()
+
+
+def test_create_job_persists_initial_season(tmp_path: Path) -> None:
+    database = Database(f"sqlite:///{tmp_path / 'season.db'}")
+    database.initialize()
+    try:
+        database.upsert_drive({"id": "drive-1", "disc_index": 0, "name": "Pioneer"})
+        database.create_job(
+            {
+                "id": "job-tv",
+                "drive_id": "drive-1",
+                "disc_name": "GOTUHD_S4_D1_B5",
+                "fingerprint": "fp-got-s4",
+                "media_type": "tv",
+                "title": "Game of Thrones",
+                "season": 4,
+                "status": "scanning",
+            }
+        )
+        detail = database.job_detail("job-tv")
+        assert detail is not None
+        assert detail["season"] == 4
+    finally:
+        database.engine.dispose()
+
+
+def test_notification_deliveries_ordering_limit_and_job_delete_sets_null(tmp_path: Path) -> None:
+    database = Database(f"sqlite:///{tmp_path / 'deliveries.db'}")
+    database.initialize()
+    try:
+        database.upsert_drive({"id": "drive-1", "disc_index": 0, "name": "Pioneer"})
+        database.create_job(
+            {
+                "id": "job-1",
+                "drive_id": "drive-1",
+                "disc_name": "MOVIE",
+                "fingerprint": "fp",
+                "status": "complete",
+            }
+        )
+        first = database.record_notification_delivery(
+            "webhook",
+            "rip_started",
+            job_id="job-1",
+            target="https://hooks.example.com/notify?token=REDACTED",
+            status="sent",
+            http_status=204,
+            attempts=1,
+        )
+        second = database.record_notification_delivery(
+            "home_assistant",
+            "job_completed",
+            job_id="job-1",
+            target="http://ha.local:8123/api/events/openripper_job_completed",
+            status="failed",
+            http_status=503,
+            attempts=3,
+            error="HTTP 503",
+        )
+        third = database.record_notification_delivery(
+            "webhook",
+            "storage_warning",
+            job_id=None,
+            target="https://hooks.example.com/notify?token=REDACTED",
+            status="sent",
+            http_status=200,
+            attempts=2,
+        )
+
+        recent = database.recent_notification_deliveries(limit=2)
+        assert [row["id"] for row in recent] == [third["id"], second["id"]]
+        assert recent[1]["http_status"] == 503
+        assert recent[1]["attempts"] == 3
+        assert recent[1]["error"] == "HTTP 503"
+
+        # Deleting the job must keep delivery audit rows with job_id cleared via ON DELETE SET NULL.
+        database.execute("DELETE FROM jobs WHERE id = ?", ("job-1",))
+        all_rows = database.recent_notification_deliveries(limit=10)
+        assert len(all_rows) == 3
+        by_id = {row["id"]: row for row in all_rows}
+        assert by_id[first["id"]]["job_id"] is None
+        assert by_id[second["id"]]["job_id"] is None
     finally:
         database.engine.dispose()
 

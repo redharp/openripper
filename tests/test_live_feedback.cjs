@@ -267,3 +267,192 @@ try {
   vmDate.now = originalDateNow;
 }
 console.log("Live scan progress, opening phase telemetry, and clock skew checks passed");
+
+// Regression: slim type="telemetry" WS frames patch active jobs in-place without
+// dropping history or triggering a full snapshot rebuild.
+const mockRipRow = makeMockRow();
+const mockEncodeTrackStyles = new Map();
+const mockEncodeAttrs = new Map();
+const mockEncodePercentNode = { nodeType: 3, nodeValue: "10" };
+const mockEncodeSubtitle = { textContent: "" };
+const mockEncodeRow = {
+  _elements: {
+    "[data-job-title]": { textContent: "" },
+    "[data-encode-subtitle]": mockEncodeSubtitle,
+    "[data-encode-percent]": { firstChild: mockEncodePercentNode, innerHTML: "" },
+    ".progress-track": {
+      style: {
+        setProperty: (k, v) => mockEncodeTrackStyles.set(k, v),
+        getPropertyValue: (k) => mockEncodeTrackStyles.get(k),
+      },
+      setAttribute: (k, v) => mockEncodeAttrs.set(k, String(v)),
+      getAttribute: (k) => mockEncodeAttrs.get(k),
+    },
+  },
+};
+const summaryEl = { textContent: "" };
+const countEl = { textContent: "" };
+const capEl = { textContent: "" };
+const slotsChipEl = { textContent: "" };
+const noteEl = { textContent: "" };
+let scheduleRenderCalls = 0;
+let transferFeedbackCalls = 0;
+const originalHistory = [{ id: "hist-1", status: "complete", title: "Dune" }];
+const originalDrives = [{ id: "drv-0", device: "/dev/sr0", online: true }];
+
+const wsCtx = {
+  Node: { TEXT_NODE: 3 },
+  appState: {
+    lastSnapshotAt: 0,
+    writeObservations: new Map(),
+    preferences: { max_concurrent_rips: 2, max_concurrent_encodes: 1 },
+    overview: {
+      runtime: {
+        version: "0.6.0",
+        max_concurrent_rips: 2,
+        slots_in_use: 1,
+        slot_override_supported: true,
+      },
+      drives: originalDrives,
+      history: originalHistory,
+      encode_queue: { limit: 1, active: ["enc-1"], active_count: 1, waiting: ["enc-2"], waiting_count: 1, positions: { "enc-2": 1 } },
+      active_jobs: [
+        { id: "rip-1", status: "ripping", title: "Arrival", progress: 0.1, telemetry: { bytes_written: 1000 } },
+        { id: "enc-1", status: "encoding", title: "Interstellar", progress: 1.0, telemetry: { phase: "encoding", encode_progress: 0.1 } },
+        { id: "enc-2", status: "encoding_queued", title: "Tenet", progress: 1.0, telemetry: {} },
+      ],
+    },
+  },
+  $: (sel, root) => {
+    if (root) return root._elements?.[sel] || null;
+    if (sel === '#queue .job-row[data-job="rip-1"]') return mockRipRow;
+    if (sel === '#queue .encode-row[data-job="enc-1"]') return mockEncodeRow;
+    if (sel === "#queue-summary") return summaryEl;
+    if (sel === "#queue-count") return countEl;
+    if (sel === "#capacity-button") return capEl;
+    if (sel === "#slots-chip") return slotsChipEl;
+    if (sel === "#queue-note") return noteEl;
+    return null;
+  },
+  driveLabel: () => "/dev/sr0",
+  ripLocationInner: () => "",
+  formatBytes: (n) => `${n} B`,
+  formatDuration: (n) => `${n}s`,
+  elapsedTime: () => "10s elapsed",
+  scheduleRender: () => {
+    scheduleRenderCalls += 1;
+  },
+  updateTransferFeedback: () => {
+    transferFeedbackCalls += 1;
+  },
+};
+vm.createContext(wsCtx);
+vm.runInContext(
+  [
+    source.slice(source.indexOf("function isDuplicateHold("), source.indexOf("function exactTime(")),
+    source.slice(source.indexOf("function utcDate("), source.indexOf("function driveFor(")),
+    source.slice(source.indexOf("function transferPhase("), source.indexOf("function transferMarkup(")),
+    source.slice(source.indexOf("function statusCopy("), source.indexOf("function storageStatusMeta(")),
+    source.slice(source.indexOf("function jobNoteCopy("), source.indexOf("function renderQueue(")),
+    source.slice(source.indexOf("function cssEscapeId("), source.indexOf("function connect(")),
+  ].join("\n"),
+  wsCtx,
+);
+
+wsCtx.applySocketPayload({
+  type: "telemetry",
+  runtime: {
+    slots_in_use: 2,
+    max_concurrent_rips: 3,
+    encode_active: 1,
+    encode_limit: 2,
+    encode_waiting: 1,
+  },
+  jobs: {
+    "rip-1": {
+      status: "ripping",
+      progress: 0.625,
+      telemetry: { bytes_written: 500000, bytes_expected: 800000, bytes_per_second: 12000, seconds_since_write: 1 },
+    },
+    "enc-1": {
+      status: "encoding",
+      progress: 1.0,
+      telemetry: { phase: "encoding", title_name: "Feature", title_number: 1, title_count: 1, encode_progress: 0.74 },
+    },
+  },
+});
+
+assert.equal(scheduleRenderCalls, 0, "Slim telemetry tick must not trigger full scheduleRender rebuild");
+assert.equal(transferFeedbackCalls, 1, "Slim telemetry tick must refresh live transfer feedback");
+assert.strictEqual(wsCtx.appState.overview.history, originalHistory, "History array must remain untouched");
+assert.strictEqual(wsCtx.appState.overview.drives, originalDrives, "Drives array must remain untouched");
+assert.equal(wsCtx.appState.overview.runtime.slot_override_supported, true, "Existing runtime flags must be preserved");
+assert.equal(wsCtx.appState.overview.runtime.slots_in_use, 2, "Updated runtime slots_in_use must be merged");
+assert.equal(mockRipRow.percentTextNode.nodeValue, "62.5", "Active rip row percent must be patched in place");
+assert.equal(mockRipRow.track.style.getPropertyValue("--progress"), "0.625");
+assert.equal(mockEncodePercentNode.nodeValue, "74", "Active encode row percent must be patched in place");
+assert.equal(mockEncodeTrackStyles.get("--progress"), "0.74");
+assert.equal(mockEncodeSubtitle.textContent, "Feature · Title 1 of 1");
+assert.equal(capEl.textContent, "2 / 3 slots in use");
+assert.equal(slotsChipEl.textContent, "2 / 3 slots in use");
+assert.match(summaryEl.textContent, /1 ripping .* 1 encoding .* 1 waiting to encode/);
+
+// Snapshot and legacy payloads still route through full scheduleRender.
+wsCtx.applySocketPayload({ type: "snapshot", drives: [], active_jobs: [], history: [] });
+wsCtx.applySocketPayload({ drives: [], active_jobs: [], history: [] });
+assert.equal(scheduleRenderCalls, 2);
+
+// Encode queue statuses and duplicate hold classification.
+assert.equal(wsCtx.humanStatus("encoding_queued"), "Waiting to encode");
+assert.equal(wsCtx.humanStatus("encoding"), "Encoding");
+assert.equal(wsCtx.statusCopy({ status: "encoding_queued" }, 100), "Waiting to encode");
+assert.equal(
+  wsCtx.statusCopy({ status: "encoding", telemetry: { encode_progress: 0.5, title_number: 1, title_count: 2 } }, 100),
+  "Encoding title 1 of 2 · 50%",
+);
+assert.equal(
+  wsCtx.isDuplicateHold({ status: "needs_review", duplicate_info: { duplicate_job_id: "old-1" } }),
+  true,
+);
+assert.equal(
+  wsCtx.isDuplicateHold({ status: "needs_review", error: "Already ripped as Dune", progress: 0 }),
+  true,
+);
+assert.equal(
+  wsCtx.isDuplicateHold({ status: "needs_review", error: "Already ripped as Dune", progress: 1, titles: [{ ripped_path: "/tmp/a.mkv" }] }),
+  false,
+);
+
+// Regression: telemetry ticks transitioning out of opening_title must rebuild #queue
+// (revealing percent/speed/ETA), ignore empty status strings, and refresh open Job Details.
+let queueRebuildCalls = 0;
+let detailHydrateCalls = 0;
+wsCtx.renderQueue = () => {
+  queueRebuildCalls += 1;
+};
+wsCtx.scheduleActivityHydration = () => {
+  detailHydrateCalls += 1;
+};
+wsCtx.appState.detailJobId = "rip-1";
+wsCtx.appState.overview.active_jobs[0].status = "ripping";
+wsCtx.appState.overview.active_jobs[0].telemetry = {
+  phase: "opening_title",
+  phase_message: "Opening Blu-ray disc",
+  bytes_written: 0,
+  bytes_expected: 800000,
+};
+wsCtx.applySocketPayload({
+  type: "telemetry",
+  runtime: { slots_in_use: 2 },
+  jobs: {
+    "rip-1": {
+      status: "",
+      progress: 0.05,
+      telemetry: { bytes_written: 40000, bytes_expected: 800000, bytes_per_second: 14000, seconds_since_write: 0 },
+    },
+  },
+});
+assert.equal(wsCtx.appState.overview.active_jobs[0].status, "ripping", "Empty status string must not wipe job status");
+assert.equal(queueRebuildCalls, 1, "Phase transition out of opening_title must rebuild #queue");
+assert.equal(detailHydrateCalls, 1, "Open detail modal must schedule activity hydration on matching telemetry tick");
+console.log("Slim telemetry ticks, encode queue status, and duplicate detection checks passed");

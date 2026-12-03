@@ -23,6 +23,7 @@ const appState = {
   serverVersion: null,
   renderedSignatures: {
     drives: "",
+    storage: "",
     attention: "",
     completed: "",
     history: "",
@@ -72,6 +73,13 @@ const COMPATIBILITY_LABELS = {
   unknown: "Checking…",
 };
 
+function isDuplicateHold(job) {
+  if (!job || job.status !== "needs_review") return false;
+  if (job.duplicate_info) return true;
+  const hasRipped =
+    (job.titles || []).some((t) => t.ripped_path) || (job.progress || 0) >= 1;
+  return !hasRipped && /^(Already ripped|Possible duplicate)/i.test(job.error || "");
+}
 function needsEpisodeMatching(job) {
   return job.status === "needs_review" && job.media_type === "tv" && job.progress >= 1;
 }
@@ -79,6 +87,7 @@ function reviewAction(job) {
   return needsEpisodeMatching(job) ? "Match episodes" : "Review titles";
 }
 function jobStatus(job) {
+  if (isDuplicateHold(job)) return "Duplicate disc";
   return needsEpisodeMatching(job) ? "Needs episode matching" : humanStatus(job.status);
 }
 function humanStatus(status) {
@@ -87,6 +96,7 @@ function humanStatus(status) {
     queued: "Queued",
     scanning: "Scanning",
     ripping: "Ripping",
+    encoding_queued: "Waiting to encode",
     encoding: "Encoding",
     publishing: "Publishing",
     needs_review: "Needs review",
@@ -272,6 +282,11 @@ function problemCopy(text) {
       "Destination is full",
       "Free space on the destination before retrying.",
     ];
+  if (/^(Already ripped|Possible duplicate)/i.test(String(text || "")))
+    return [
+      "Duplicate disc detected",
+      "This disc matches a previously completed rip. Choose Skip & eject or Re-rip anyway.",
+    ];
   if (/Interrupted by service restart/i.test(text))
     return [
       "Interrupted by a restart",
@@ -401,7 +416,7 @@ function transferActivity(job, snapshotAge) {
     };
   }
 
-  if (t.phase === "encoding")
+  if (job.status === "encoding" || t.phase === "encoding")
     return {
       kind: "working",
 
@@ -466,7 +481,8 @@ function transferActivity(job, snapshotAge) {
 }
 
 function transferMarkup(job) {
-  if (!["ripping", "scanning", "publishing"].includes(job.status)) return "";
+  if (!["ripping", "scanning", "publishing", "encoding"].includes(job.status))
+    return "";
 
   return `<div class="transfer-feedback"><span class="transfer-signal" aria-hidden="true"><i></i><i></i><i></i><i></i></span><strong data-transfer-label></strong><span data-transfer-detail></span></div>`;
 }
@@ -506,7 +522,7 @@ function updateTransferFeedback() {
 
   const wsOpen = appState.socket?.readyState === WebSocket.OPEN;
   const hasTransferring = appState.overview.active_jobs.some((j) =>
-    ["scanning", "ripping", "publishing"].includes(j.status),
+    ["scanning", "ripping", "encoding", "publishing"].includes(j.status),
   );
   if (age >= 15 && (!wsOpen || hasTransferring)) {
     setConnection(
@@ -524,12 +540,21 @@ function startNowButton(job) {
 }
 
 function statusCopy(job, progress) {
+  const encodePct =
+    job.telemetry?.encode_progress != null
+      ? Math.round(job.telemetry.encode_progress * 100)
+      : null;
   const messages = {
     scanning:
       job.telemetry?.scan_message ||
       "Reading disc table of contents and title list…",
     queued: "Waiting for a free drive slot",
     ripping: progress ? `Ripping · ${progress}%` : "Starting rip",
+    encoding_queued: "Waiting to encode",
+    encoding:
+      encodePct != null
+        ? `Encoding${job.telemetry?.title_count ? ` title ${job.telemetry.title_number} of ${job.telemetry.title_count}` : ""} · ${encodePct}%`
+        : "Encoding with HandBrake",
     publishing: "Moving files into your library",
     needs_review: "Review the selected titles or naming to continue.",
   };
@@ -543,49 +568,139 @@ function badge(status) {
 function connectedOverview(data) {
   return {
     ...data,
-    drives: data.drives.filter((drive) => drive.online !== false),
+    drives: (data.drives || []).filter((drive) => drive.online !== false),
   };
 }
 
 function renderMetrics(data) {
-  const running = data.active_jobs.filter((j) => j.status === "ripping").length;
-  const waiting = data.active_jobs.filter((j) => ["queued", "awaiting_start"].includes(j.status)).length;
-  const scanning = data.active_jobs.filter(
-    (j) => j.status === "scanning",
+  const jobs = data.active_jobs || [];
+  const running = jobs.filter((j) => j.status === "ripping").length;
+  const waiting = jobs.filter((j) =>
+    ["queued", "awaiting_start"].includes(j.status),
   ).length;
-  const encoding = data.active_jobs.filter(
-    (j) => j.telemetry?.phase === "encoding",
-  ).length;
-  $("#queue-count").textContent = data.active_jobs.length;
-  $("#queue-summary").textContent =
-    `${running} ripping · ${waiting} waiting${data.active_jobs.filter(needsEpisodeMatching).length ? ` · ${data.active_jobs.filter(needsEpisodeMatching).length} need episode matching` : ""}${encoding ? ` · ${encoding} encoding` : ""}${scanning ? ` · ${scanning} ${data.runtime ? "scanning" : "waiting / scanning"}` : ""}`;
+  const scanning = jobs.filter((j) => j.status === "scanning").length;
+  const encoding =
+    data.runtime?.encode_active ??
+    data.encode_queue?.active_count ??
+    jobs.filter(
+      (j) => j.status === "encoding" || j.telemetry?.phase === "encoding",
+    ).length;
+  const encodeWaiting =
+    data.runtime?.encode_waiting ??
+    data.encode_queue?.waiting_count ??
+    jobs.filter((j) => j.status === "encoding_queued").length;
+  const episodeReview = jobs.filter(needsEpisodeMatching).length;
+  const duplicates = jobs.filter(isDuplicateHold).length;
+  const queueCount = $("#queue-count");
+  if (queueCount) queueCount.textContent = jobs.length;
+  const queueSummary = $("#queue-summary");
+  if (queueSummary) {
+    queueSummary.textContent =
+      `${running} ripping · ${waiting} waiting${duplicates ? ` · ${duplicates} duplicate` : ""}${episodeReview ? ` · ${episodeReview} need episode matching` : ""}${encoding ? ` · ${encoding} encoding` : ""}${encodeWaiting ? ` · ${encodeWaiting} waiting to encode` : ""}${scanning ? ` · ${scanning} ${data.runtime ? "scanning" : "waiting / scanning"}` : ""}`;
+  }
   const limit =
     data.runtime?.max_concurrent_rips ??
     appState.preferences?.max_concurrent_rips;
-  $("#capacity-button").textContent = limit
-    ? `${data.runtime?.slots_in_use ?? running} / ${limit} slots in use`
-    : "Concurrent rips";
+  const slotsLabel = data.runtime?.slot_overrides_active
+    ? `${data.runtime.slots_in_use} active · ${data.runtime.slot_overrides_active} manual`
+    : limit
+      ? `${data.runtime?.slots_in_use ?? running} / ${limit} slots in use`
+      : "Concurrent rips";
+  const capacityBtn = $("#capacity-button");
+  if (capacityBtn) capacityBtn.textContent = slotsLabel;
+  const slotsChip = $("#slots-chip");
+  if (slotsChip) slotsChip.textContent = slotsLabel;
 
-  if (data.runtime?.slot_overrides_active) {
-    $("#capacity-button").textContent =
-      `${data.runtime.slots_in_use} active · ${data.runtime.slot_overrides_active} manual`;
+  const queueNote = $("#queue-note");
+  if (queueNote) {
+    queueNote.textContent = limit
+      ? data.runtime?.slot_overrides_active
+        ? `Auto-start limit: ${limit} · manual starts can exceed it`
+        : `Up to ${limit} ${limit === 1 ? "job" : "jobs"} at once`
+      : "Detailed queue states need a service restart";
   }
-
-  $("#queue-note").textContent = limit
-    ? data.runtime?.slot_overrides_active
-      ? `Auto-start limit: ${limit} · manual starts can exceed it`
-      : `Up to ${limit} ${limit === 1 ? "job" : "jobs"} at once`
-    : "Detailed queue states need a service restart";
 }
+
+function storageStatusMeta(info) {
+  if (!info) return null;
+  const freeText =
+    info.free_bytes != null
+      ? info.free_bytes === 0
+        ? "0 B"
+        : formatBytes(info.free_bytes)
+      : "";
+  if (info.ok) {
+    return {
+      tone: "ok",
+      label: freeText ? `${freeText} free` : "Healthy",
+      tooltip: info.total_bytes
+        ? `${freeText} free of ${formatBytes(info.total_bytes)}`
+        : info.message || "Healthy",
+      warning: "",
+    };
+  }
+  const labels = {
+    low_space: "Low space",
+    unmounted: "Share unavailable",
+    unwritable: "Not writable",
+    missing: "Unavailable",
+  };
+  const tone = info.status === "low_space" ? "warning" : "danger";
+  const pillLabel = labels[info.status] || "Storage issue";
+  return {
+    tone,
+    label: info.status === "low_space" && freeText ? `${pillLabel} · ${freeText} free` : pillLabel,
+    tooltip: info.message || pillLabel,
+    warning: info.message || pillLabel,
+  };
+}
+
+function renderStorageHealth(data) {
+  const storage = data.storage || {};
+  const movies = storage.movies || storage.library || null;
+  const tv = storage.tv || storage.library || null;
+  const signature = JSON.stringify([movies, tv]);
+  if (signature === appState.renderedSignatures.storage) return;
+  appState.renderedSignatures.storage = signature;
+
+  const applyTarget = (healthSel, warnSel, info) => {
+    const healthEl = $(healthSel);
+    const warnEl = $(warnSel);
+    if (!healthEl || !warnEl) return;
+    const meta = storageStatusMeta(info);
+    if (!meta) {
+      healthEl.hidden = true;
+      warnEl.hidden = true;
+      return;
+    }
+    healthEl.hidden = false;
+    healthEl.className = `storage-health ${meta.tone}`;
+    healthEl.textContent = meta.label;
+    healthEl.title = meta.tooltip;
+    if (meta.warning) {
+      warnEl.hidden = false;
+      warnEl.className = `storage-warning ${meta.tone}`;
+      warnEl.textContent = meta.warning;
+    } else {
+      warnEl.hidden = true;
+      warnEl.textContent = "";
+    }
+  };
+
+  applyTarget("#destination-movies-health", "#destination-movies-warning", movies);
+  applyTarget("#destination-tv-health", "#destination-tv-warning", tv);
+}
+
 function renderDrives(data) {
   const driveEntries = data.drives.map((drive) => {
+    const driveJobs = data.active_jobs.filter(
+      (j) =>
+        j.drive_id === drive.id &&
+        !["encoding", "encoding_queued"].includes(j.status),
+    );
     const job =
-      data.active_jobs.find(
-        (j) => j.drive_id === drive.id && j.status !== "needs_review",
-      ) ||
-      data.active_jobs.find(
-        (j) => j.drive_id === drive.id && j.disc_name === drive.disc_name,
-      );
+      driveJobs.find((j) => j.status !== "needs_review") ||
+      driveJobs.find((j) => j.disc_name === drive.disc_name);
     return { drive, job };
   });
   const signature = JSON.stringify([
@@ -602,6 +717,7 @@ function renderDrives(data) {
       job?.id || "",
       job?.status || "",
       job ? needsEpisodeMatching(job) : false,
+      job ? isDuplicateHold(job) : false,
     ]),
   ]);
   if (signature === appState.renderedSignatures.drives) return;
@@ -809,55 +925,149 @@ function patchJobRow(row, job, data) {
   }
 }
 
+function patchEncodeRow(row, job) {
+  const raw =
+    typeof job.telemetry?.encode_progress === "number"
+      ? job.telemetry.encode_progress
+      : job.progress || 0;
+  const clamped = Math.max(0, Math.min(1, raw));
+  const pct = Math.round(clamped * 100);
+  const titleEl = $("[data-job-title]", row);
+  if (titleEl) titleEl.textContent = titleFor(job);
+  const subtitleEl = $("[data-encode-subtitle]", row);
+  if (subtitleEl) {
+    const t = job.telemetry || {};
+    const parts = [];
+    if (t.title_name) parts.push(t.title_name);
+    if (t.title_count) parts.push(`Title ${t.title_number} of ${t.title_count}`);
+    subtitleEl.textContent = parts.length ? parts.join(" · ") : "Encoding with HandBrake";
+  }
+  const percentEl = $("[data-encode-percent]", row);
+  if (percentEl) {
+    if (percentEl.firstChild?.nodeType === Node.TEXT_NODE) {
+      percentEl.firstChild.nodeValue = String(pct);
+    } else {
+      percentEl.innerHTML = `${pct}<small>%</small>`;
+    }
+  }
+  const track = $(".progress-track", row);
+  if (track) {
+    track.style.setProperty("--progress", String(clamped));
+    track.setAttribute("aria-valuenow", String(pct));
+    track.setAttribute("aria-label", `Encoding ${titleFor(job)}`);
+  }
+}
+
+function jobPhaseCategory(job) {
+  return job.telemetry?.phase === "encoding"
+    ? "encoding"
+    : job.status === "ripping" &&
+        transferPhase(job.telemetry?.phase, job.telemetry?.phase_message)
+      ? "phase"
+      : job.status === "scanning" && scanProgressPercent(job) != null
+        ? "scan_progress"
+        : "normal";
+}
+
 function renderQueue(data) {
   syncClearFailedButtons(data);
   $("#service-notice").hidden = Boolean(data.runtime?.queue_controls_supported);
   const sorted = [...data.active_jobs].sort(
     (a, b) => utcDate(a.created_at) - utcDate(b.created_at),
   );
+  const duplicates = sorted.filter(isDuplicateHold);
   const waiting = sorted.filter((j) => j.status === "queued");
   const pending = sorted.filter((j) => j.status === "awaiting_start");
-  const matching = sorted.filter(needsEpisodeMatching);
+  const matching = sorted.filter(
+    (j) => needsEpisodeMatching(j) && !isDuplicateHold(j),
+  );
+  const eq = data.encode_queue || {};
+  const encodeWaitingOrder = new Map(
+    (eq.waiting || []).map((id, idx) => [id, idx]),
+  );
+  const encodingActive = sorted.filter((j) => j.status === "encoding");
+  const encodingWaiting = sorted
+    .filter((j) => j.status === "encoding_queued")
+    .sort((a, b) => {
+      const pa = encodeWaitingOrder.has(a.id)
+        ? encodeWaitingOrder.get(a.id)
+        : Number.MAX_SAFE_INTEGER;
+      const pb = encodeWaitingOrder.has(b.id)
+        ? encodeWaitingOrder.get(b.id)
+        : Number.MAX_SAFE_INTEGER;
+      return pa !== pb ? pa - pb : utcDate(a.created_at) - utcDate(b.created_at);
+    });
+  const showEncodeQueue =
+    (eq.active_count || 0) > 0 ||
+    (eq.waiting_count || 0) > 0 ||
+    encodingActive.length > 0 ||
+    encodingWaiting.length > 0;
+  const encodeActiveCount = eq.active_count ?? encodingActive.length;
+  const encodeWaitingCount = eq.waiting_count ?? encodingWaiting.length;
+  const encodeLimit =
+    eq.limit ??
+    data.runtime?.encode_limit ??
+    appState.preferences?.max_concurrent_encodes ??
+    1;
   const working = sorted.filter(
     (j) =>
-      !["queued", "awaiting_start"].includes(j.status) &&
-      !needsEpisodeMatching(j),
+      !["queued", "awaiting_start", "encoding", "encoding_queued"].includes(
+        j.status,
+      ) &&
+      !needsEpisodeMatching(j) &&
+      !isDuplicateHold(j),
   );
   const detail = (job) =>
     `<button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}" aria-label="Details for ${escapeHtml(titleFor(job))}">Details</button>`;
   const prefs = appState.preferences || {};
-  const phaseCategory = (job) =>
-    job.telemetry?.phase === "encoding"
-      ? "encoding"
-      : job.status === "ripping" &&
-          transferPhase(job.telemetry?.phase, job.telemetry?.phase_message)
-        ? "phase"
-        : job.status === "scanning" && scanProgressPercent(job) != null
-          ? "scan_progress"
-          : "normal";
-  const layoutKey = !sorted.length
-    ? `empty:${prefs.auto_rip === false}`
-    : JSON.stringify({
-        slotOverride: Boolean(data.runtime?.slot_override_supported),
-        hasRuntime: Boolean(data.runtime),
-        matching: matching.map((j) => [j.id, titleFor(j), j.error || ""]),
-        pending: pending.map((j) => [
-          j.id,
-          titleFor(j),
-          j.media_type || "",
-          driveLabel(j),
-          prefs.movie_root || "",
-          prefs.tv_root || "",
-          prefs.drive_paths?.[j.drive_id] || "",
-        ]),
-        working: working.map((j) => [
-          j.id,
-          j.status,
-          phaseCategory(j),
-          driveLabel(j),
-        ]),
-        waiting: waiting.map((j) => [j.id, titleFor(j), driveLabel(j)]),
-      });
+  const phaseCategory = jobPhaseCategory;
+  const layoutKey =
+    !sorted.length && !showEncodeQueue
+      ? `empty:${prefs.auto_rip === false}`
+      : JSON.stringify({
+          slotOverride: Boolean(data.runtime?.slot_override_supported),
+          hasRuntime: Boolean(data.runtime),
+          duplicates: duplicates.map((j) => [
+            j.id,
+            titleFor(j),
+            driveLabel(j),
+            j.error || "",
+            j.duplicate_info?.duplicate_job_id || "",
+            j.duplicate_info?.duplicate_title || "",
+            j.duplicate_info?.duplicate_final_path || "",
+            j.duplicate_info?.duplicate_completed_at || "",
+          ]),
+          matching: matching.map((j) => [j.id, titleFor(j), j.error || ""]),
+          pending: pending.map((j) => [
+            j.id,
+            titleFor(j),
+            j.media_type || "",
+            driveLabel(j),
+            prefs.movie_root || "",
+            prefs.tv_root || "",
+            prefs.drive_paths?.[j.drive_id] || "",
+          ]),
+          working: working.map((j) => [
+            j.id,
+            j.status,
+            phaseCategory(j),
+            driveLabel(j),
+          ]),
+          waiting: waiting.map((j) => [j.id, titleFor(j), driveLabel(j)]),
+          encodeQueue: showEncodeQueue
+            ? {
+                limit: encodeLimit,
+                activeCount: encodeActiveCount,
+                waitingCount: encodeWaitingCount,
+                active: encodingActive.map((j) => j.id),
+                waiting: encodingWaiting.map((j) => [
+                  j.id,
+                  titleFor(j),
+                  eq.positions?.[j.id] ?? 0,
+                ]),
+              }
+            : null,
+        });
 
   let patchedInPlace = false;
   if (layoutKey === appState.queueLayoutKey) {
@@ -870,44 +1080,104 @@ function renderQueue(data) {
       }
       patchJobRow(row, job, data);
     }
+    if (patchedInPlace) {
+      for (const job of encodingActive) {
+        const row = $(`#queue .encode-row[data-job="${CSS.escape(job.id)}"]`);
+        if (!row) {
+          patchedInPlace = false;
+          break;
+        }
+        patchEncodeRow(row, job);
+      }
+    }
   }
 
   if (!patchedInPlace) {
     appState.queueLayoutKey = layoutKey;
-    $("#queue").innerHTML = !sorted.length
-      ? `<div class="empty-state"><strong>Ready for the next disc</strong><p>${prefs.auto_rip === false ? 'Automatic ripping is off. Loaded discs appear here with a Start button. <button class="text-button" data-view="settings">Enable in Settings</button>' : "Insert a DVD or Blu-ray. Its scan and rip will appear here automatically."}</p></div>`
-      : `${matching.length ? `<div class="group-heading matching-heading"><strong>Needs episode matching</strong><span>${matching.length} ${matching.length === 1 ? "rip" : "rips"} held outside the TV folder</span></div><div class="waiting-list">${matching.map((job) => `<article class="pending-row matching-row"><div><h3>${escapeHtml(titleFor(job))}</h3><p>Ripping finished. Match each file before it enters your TV library.</p>${job.error ? `<p class="form-error">${escapeHtml(problemCopy(job.error)[0])}</p>` : ""}</div><div class="job-actions">${detail(job)}<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">Match episodes</button></div></article>`).join("")}</div>` : ""}${pending.length ? `<div class="group-heading"><strong>Ready to start</strong><span>Media type is detected automatically</span></div><div class="waiting-list">${pending.map(pendingDiscMarkup).join("")}</div>` : ""}${
-          working.length
-            ? `<div class="group-heading"><strong>In progress</strong><span>${working.length} ${working.length === 1 ? "job" : "jobs"}</span></div><div class="running-list">${working
-                .map((job) => {
-                  const progress = Math.max(
-                    0,
-                    Math.min(100, (job.progress || 0) * 100),
-                  );
-                  const f = jobFeedback(job);
-                  const isRip = job.status === "ripping";
-                  const isScanning = job.status === "scanning";
-                  const scanPct = isScanning ? scanProgressPercent(job) : null;
-                  const determinateScan = isScanning && scanPct != null;
-                  const showPercent = (isRip && !f.phase) || determinateScan;
-                  const percentText = determinateScan
-                    ? String(Math.round(scanPct))
-                    : progress.toFixed(1);
-                  const indeterminate =
-                    (isScanning && !determinateScan) || Boolean(f.phase);
-                  const trackProgress = determinateScan
-                    ? scanPct / 100
-                    : progress / 100;
-                  const encoding = job.telemetry?.phase === "encoding";
-                  const estimates = f.phase
-                    ? ""
-                    : `<div><strong data-live-estimate data-job-speed>${escapeHtml(f.speed)}</strong>Write speed</div><div><strong data-live-estimate data-job-eta>${escapeHtml(f.eta)}</strong>Estimated remaining</div>`;
+    const duplicateSection = duplicates.length
+      ? `<div class="group-heading duplicate-heading"><strong>Duplicate disc detected</strong><span>${duplicates.length} ${duplicates.length === 1 ? "disc" : "discs"} awaiting your decision</span></div><div class="waiting-list">${duplicates
+          .map((job) => {
+            const info = job.duplicate_info || {};
+            const prevTitle =
+              info.duplicate_title ||
+              String(job.error || "").replace(
+                /^(Already ripped|Possible duplicate)(?:\s+as\s+)?/i,
+                "",
+              ) ||
+              titleFor(job);
+            const prevTime = info.duplicate_completed_at
+              ? ` · ripped <span title="${escapeHtml(exactTime(info.duplicate_completed_at))}">${escapeHtml(relativeTime(info.duplicate_completed_at))}</span>`
+              : "";
+            const prevPath = info.duplicate_final_path
+              ? `<p class="path">${escapeHtml(info.duplicate_final_path)}</p>`
+              : "";
+            return `<article class="pending-row duplicate-row" data-job="${escapeHtml(job.id)}"><div><span class="status-pill needs_review">Duplicate disc</span><h3>${escapeHtml(titleFor(job))}</h3><p>Drive ${escapeHtml(driveLabel(job))} · Matches previously ripped <strong>${escapeHtml(prevTitle)}</strong>${prevTime}</p>${prevPath}</div><div class="job-actions">${detail(job)}<button class="button" data-action="duplicate-skip" data-job="${escapeHtml(job.id)}">Skip &amp; eject</button><button class="button button-primary" data-action="duplicate-rerip" data-job="${escapeHtml(job.id)}">Re-rip anyway</button></div></article>`;
+          })
+          .join("")}</div>`
+      : "";
+    const encodeSection = showEncodeQueue
+      ? `<div class="group-heading encode-heading"><strong>Encode queue</strong><span>${encodeActiveCount} / ${encodeLimit} encoding · ${encodeWaitingCount} waiting</span></div><div class="encode-list">${encodingActive
+          .map((job) => {
+            const raw =
+              typeof job.telemetry?.encode_progress === "number"
+                ? job.telemetry.encode_progress
+                : job.progress || 0;
+            const clamped = Math.max(0, Math.min(1, raw));
+            const pct = Math.round(clamped * 100);
+            const t = job.telemetry || {};
+            const subtitleParts = [];
+            if (t.title_name) subtitleParts.push(t.title_name);
+            if (t.title_count)
+              subtitleParts.push(`Title ${t.title_number} of ${t.title_count}`);
+            const subtitle = subtitleParts.length
+              ? subtitleParts.join(" · ")
+              : "Encoding with HandBrake";
+            return `<article class="encode-row" data-job="${escapeHtml(job.id)}"><div class="job-top"><div class="job-title">${badge("encoding")}<h3 data-job-title>${escapeHtml(titleFor(job))}</h3><p data-encode-subtitle>${escapeHtml(subtitle)}</p></div><div class="job-percent encode-percent" data-encode-percent>${pct}<small>%</small></div></div><div class="progress-track" role="progressbar" aria-label="Encoding ${escapeHtml(titleFor(job))}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" style="--progress:${clamped}"><span></span></div><div class="job-bottom"><p class="job-note">Drive is free for the next disc</p><div class="job-actions">${detail(job)}<button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel</button></div></div></article>`;
+          })
+          .join("")}${encodingWaiting
+          .map((job, index) => {
+            const pos = eq.positions?.[job.id] ?? index + 1;
+            const isFirst = index === 0;
+            const isLast = index === encodingWaiting.length - 1;
+            return `<article class="waiting-row encode-waiting-row" data-job="${escapeHtml(job.id)}"><span class="queue-position">#${pos}</span><div><h3>${escapeHtml(titleFor(job))}</h3><p>Waiting to encode · Drive is free</p></div><div class="job-actions"><button class="mini-button" data-action="encode-up" data-job="${escapeHtml(job.id)}" ${isFirst ? "disabled" : ""} aria-label="Move ${escapeHtml(titleFor(job))} up">Up</button><button class="mini-button" data-action="encode-down" data-job="${escapeHtml(job.id)}" ${isLast ? "disabled" : ""} aria-label="Move ${escapeHtml(titleFor(job))} down">Down</button><button class="mini-button" data-action="encode-prioritize" data-job="${escapeHtml(job.id)}" ${isFirst ? "disabled" : ""}>Encode next</button>${detail(job)}<button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel</button></div></article>`;
+          })
+          .join("")}</div>`
+      : "";
+    $("#queue").innerHTML =
+      !sorted.length && !showEncodeQueue
+        ? `<div class="empty-state"><strong>Ready for the next disc</strong><p>${prefs.auto_rip === false ? 'Automatic ripping is off. Loaded discs appear here with a Start button. <button class="text-button" data-view="settings">Enable in Settings</button>' : "Insert a DVD or Blu-ray. Its scan and rip will appear here automatically."}</p></div>`
+        : `${duplicateSection}${matching.length ? `<div class="group-heading matching-heading"><strong>Needs episode matching</strong><span>${matching.length} ${matching.length === 1 ? "rip" : "rips"} held outside the TV folder</span></div><div class="waiting-list">${matching.map((job) => `<article class="pending-row matching-row"><div><h3>${escapeHtml(titleFor(job))}</h3><p>Ripping finished. Match each file before it enters your TV library.</p>${job.error ? `<p class="form-error">${escapeHtml(problemCopy(job.error)[0])}</p>` : ""}</div><div class="job-actions">${detail(job)}<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">Match episodes</button></div></article>`).join("")}</div>` : ""}${pending.length ? `<div class="group-heading"><strong>Ready to start</strong><span>Media type is detected automatically</span></div><div class="waiting-list">${pending.map(pendingDiscMarkup).join("")}</div>` : ""}${
+            working.length
+              ? `<div class="group-heading"><strong>In progress</strong><span>${working.length} ${working.length === 1 ? "job" : "jobs"}</span></div><div class="running-list">${working
+                  .map((job) => {
+                    const progress = Math.max(
+                      0,
+                      Math.min(100, (job.progress || 0) * 100),
+                    );
+                    const f = jobFeedback(job);
+                    const isRip = job.status === "ripping";
+                    const isScanning = job.status === "scanning";
+                    const scanPct = isScanning ? scanProgressPercent(job) : null;
+                    const determinateScan = isScanning && scanPct != null;
+                    const showPercent = (isRip && !f.phase) || determinateScan;
+                    const percentText = determinateScan
+                      ? String(Math.round(scanPct))
+                      : progress.toFixed(1);
+                    const indeterminate =
+                      (isScanning && !determinateScan) || Boolean(f.phase);
+                    const trackProgress = determinateScan
+                      ? scanPct / 100
+                      : progress / 100;
+                    const encoding = job.telemetry?.phase === "encoding";
+                    const estimates = f.phase
+                      ? ""
+                      : `<div><strong data-live-estimate data-job-speed>${escapeHtml(f.speed)}</strong>Write speed</div><div><strong data-live-estimate data-job-eta>${escapeHtml(f.eta)}</strong>Estimated remaining</div>`;
 
-                  return `<article class="job-row" data-job="${escapeHtml(job.id)}"><div class="job-top"><div class="job-title">${badge(encoding ? "encoding" : job.status)}<h3 data-job-title>${escapeHtml(titleFor(job))}</h3><p data-job-subtitle>Drive ${escapeHtml(driveLabel(job))}${job.telemetry?.title_count ? ` · Title ${job.telemetry.title_number} of ${job.telemetry.title_count}` : ""}</p></div>${showPercent ? `<div class="job-percent" data-job-percent>${percentText}<small>%</small></div>` : ""}</div>${isRip || isScanning ? `<div class="progress-track ${indeterminate ? "indeterminate" : ""}" role="progressbar" aria-label="${escapeHtml(titleFor(job))}" ${showPercent ? `aria-valuenow="${percentText}" aria-valuemin="0" aria-valuemax="100"` : `aria-valuetext="${escapeHtml(f.phase?.label || (isScanning && job.telemetry?.scan_message) || "Reading disc")}"`} style="--progress:${trackProgress}"><span></span></div>` : ""}${transferMarkup(job)}${ripLocation(job)}<div class="job-bottom">${isRip ? `<div class="job-measures"><div><strong data-job-bytes>${escapeHtml(f.bytes)}</strong><span data-job-bytes-label>${job.telemetry?.bytes_written != null ? "Copied" : "Time ripping"}</span></div>${estimates}</div>` : `<p class="job-note" data-job-note>${escapeHtml(jobNoteCopy(job, progress, encoding, data))}</p>`}<div class="job-actions">${detail(job)}${job.status === "needs_review" ? `<button class="mini-button" data-action="review" data-job="${escapeHtml(job.id)}">${reviewAction(job)}</button>` : `<button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel</button>`}</div></div><p class="job-note warning" data-read-warning${f.warning ? "" : " hidden"}>${escapeHtml(f.warning)}</p></article>`;
-                })
-                .join("")}</div>`
-            : ""
-        }${waiting.length ? `<div class="group-heading"><strong>Waiting</strong><span>Starts as slots open</span></div><div class="waiting-list">${waiting.map((job, index) => `<article class="waiting-row"><span class="queue-position">${index + 1}</span><div><h3>${escapeHtml(titleFor(job))}</h3><p>Drive ${escapeHtml(driveLabel(job))} · Waiting for a free slot</p></div><div class="job-actions">${startNowButton(job)}${detail(job)}<button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Remove</button></div></article>`).join("")}</div>` : ""}`;
+                    return `<article class="job-row" data-job="${escapeHtml(job.id)}"><div class="job-top"><div class="job-title">${badge(encoding ? "encoding" : job.status)}<h3 data-job-title>${escapeHtml(titleFor(job))}</h3><p data-job-subtitle>Drive ${escapeHtml(driveLabel(job))}${job.telemetry?.title_count ? ` · Title ${job.telemetry.title_number} of ${job.telemetry.title_count}` : ""}</p></div>${showPercent ? `<div class="job-percent" data-job-percent>${percentText}<small>%</small></div>` : ""}</div>${isRip || isScanning ? `<div class="progress-track ${indeterminate ? "indeterminate" : ""}" role="progressbar" aria-label="${escapeHtml(titleFor(job))}" ${showPercent ? `aria-valuenow="${percentText}" aria-valuemin="0" aria-valuemax="100"` : `aria-valuetext="${escapeHtml(f.phase?.label || (isScanning && job.telemetry?.scan_message) || "Reading disc")}"`} style="--progress:${trackProgress}"><span></span></div>` : ""}${transferMarkup(job)}${ripLocation(job)}<div class="job-bottom">${isRip ? `<div class="job-measures"><div><strong data-job-bytes>${escapeHtml(f.bytes)}</strong><span data-job-bytes-label>${job.telemetry?.bytes_written != null ? "Copied" : "Time ripping"}</span></div>${estimates}</div>` : `<p class="job-note" data-job-note>${escapeHtml(jobNoteCopy(job, progress, encoding, data))}</p>`}<div class="job-actions">${detail(job)}${job.status === "needs_review" ? `<button class="mini-button" data-action="review" data-job="${escapeHtml(job.id)}">${reviewAction(job)}</button>` : `<button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel</button>`}</div></div><p class="job-note warning" data-read-warning${f.warning ? "" : " hidden"}>${escapeHtml(f.warning)}</p></article>`;
+                  })
+                  .join("")}</div>`
+              : ""
+          }${waiting.length ? `<div class="group-heading"><strong>Waiting</strong><span>Starts as slots open</span></div><div class="waiting-list">${waiting.map((job, index) => `<article class="waiting-row"><span class="queue-position">${index + 1}</span><div><h3>${escapeHtml(titleFor(job))}</h3><p>Drive ${escapeHtml(driveLabel(job))} · Waiting for a free slot</p></div><div class="job-actions">${startNowButton(job)}${detail(job)}<button class="text-button" data-action="cancel" data-job="${escapeHtml(job.id)}">Remove</button></div></article>`).join("")}</div>` : ""}${encodeSection}`;
     for (const job of working) {
       const row = $(`#queue .job-row[data-job="${CSS.escape(job.id)}"]`);
       if (row) row._lastLocationHtml = ripLocationInner(job);
@@ -1170,14 +1440,33 @@ function renderHistory(data) {
   $("#history-body").innerHTML = jobs.length
     ? jobs
         .map((job) => {
-          const quickAction =
-            job.status === "needs_review"
+          const dup = isDuplicateHold(job);
+          const quickAction = dup
+            ? `<button class="mini-button" data-action="duplicate-skip" data-job="${escapeHtml(job.id)}">Skip &amp; eject</button><button class="mini-button" data-action="duplicate-rerip" data-job="${escapeHtml(job.id)}">Re-rip</button>`
+            : job.status === "needs_review"
               ? `<button class="mini-button" data-action="review" data-job="${escapeHtml(job.id)}">${escapeHtml(reviewAction(job))}</button>`
               : ["failed", "cancelled"].includes(job.status)
                 ? `<button class="mini-button" data-action="retry" data-job="${escapeHtml(job.id)}">Retry</button>`
                 : "";
+          const statusPill = dup
+            ? '<span class="status-pill needs_review">Duplicate disc</span>'
+            : needsEpisodeMatching(job)
+              ? '<span class="status-pill needs_review">Needs episode matching</span>'
+              : badge(job.status);
+          const reason =
+            job.status === "complete"
+              ? `<span class="path">${escapeHtml(job.final_path)}</span>`
+              : escapeHtml(
+                  dup
+                    ? job.error || "Duplicate disc detected"
+                    : job.status === "failed"
+                      ? problemCopy(job.error)[0]
+                      : job.status === "cancelled"
+                        ? job.error || "Stopped by user"
+                        : "Awaiting review",
+                );
           const ts = job.completed_at || job.created_at;
-          return `<tr><td><strong>${escapeHtml(titleFor(job))}</strong><small>${escapeHtml(job.disc_name)}</small></td><td>${needsEpisodeMatching(job) ? '<span class="status-pill needs_review">Needs episode matching</span>' : badge(job.status)}${job.integration ? `<small>${escapeHtml(job.integration.message)}</small>` : ""}</td><td>${job.status === "complete" ? `<span class="path">${escapeHtml(job.final_path)}</span>` : escapeHtml(job.status === "failed" ? problemCopy(job.error)[0] : job.status === "cancelled" ? "Stopped by user" : "Awaiting review")}</td><td title="${escapeHtml(exactTime(ts))}">${escapeHtml(relativeTime(ts))}</td><td><div class="history-actions">${quickAction}<button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}">Details</button></div></td></tr>`;
+          return `<tr><td><strong>${escapeHtml(titleFor(job))}</strong><small>${escapeHtml(job.disc_name)}</small></td><td>${statusPill}${job.integration ? `<small>${escapeHtml(job.integration.message)}</small>` : ""}</td><td>${reason}</td><td title="${escapeHtml(exactTime(ts))}">${escapeHtml(relativeTime(ts))}</td><td><div class="history-actions">${quickAction}<button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}">Details</button></div></td></tr>`;
         })
         .join("")
     : '<tr><td colspan="5">No matching jobs.</td></tr>';
@@ -1316,6 +1605,7 @@ function render(data) {
   notifyChanges(connected);
   appState.overview = connected;
   renderMetrics(connected);
+  renderStorageHealth(connected);
   renderDrives(connected);
   renderQueue(connected);
 
@@ -1365,6 +1655,103 @@ function setConnection(state, text, detail = "") {
   $("#connection-alert").hidden = state !== "offline";
 }
 
+function cssEscapeId(value) {
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(value)
+    : String(value).replace(/["\\]/g, "\\$&");
+}
+
+function applyTelemetryTick(payload) {
+  const overview = appState.overview;
+  if (!overview || !Array.isArray(overview.active_jobs)) return false;
+  const now = Date.now();
+  appState.lastSnapshotAt = now;
+  if (payload.runtime && typeof payload.runtime === "object") {
+    overview.runtime = { ...(overview.runtime || {}), ...payload.runtime };
+    if (overview.encode_queue) {
+      if (typeof payload.runtime.encode_active === "number") {
+        overview.encode_queue.active_count = payload.runtime.encode_active;
+      }
+      if (typeof payload.runtime.encode_limit === "number") {
+        overview.encode_queue.limit = payload.runtime.encode_limit;
+      }
+      if (typeof payload.runtime.encode_waiting === "number") {
+        overview.encode_queue.waiting_count = payload.runtime.encode_waiting;
+      }
+    }
+  }
+  const jobUpdates = payload.jobs || {};
+  let needsQueueRebuild = false;
+  for (const [jobId, patch] of Object.entries(jobUpdates)) {
+    const job = overview.active_jobs.find((item) => item.id === jobId);
+    if (!job || !patch || typeof patch !== "object") continue;
+    const prevStatus = job.status;
+    const prevPhase = jobPhaseCategory(job);
+    if (patch.status) job.status = patch.status;
+    if (typeof patch.progress === "number") job.progress = patch.progress;
+    if (patch.telemetry && typeof patch.telemetry === "object") {
+      job.telemetry = { ...patch.telemetry };
+    }
+    if (job.status === "ripping") {
+      const telemetry = job.telemetry || {};
+      const observed = observeWrite(
+        appState.writeObservations.get(job.id),
+        telemetry,
+        now,
+      );
+      if (observed) {
+        appState.writeObservations.set(job.id, observed);
+        if (observed.at != null) {
+          job.telemetry = {
+            ...telemetry,
+            seconds_since_write: Math.max(
+              telemetry.seconds_since_write || 0,
+              (now - observed.at) / 1000,
+            ),
+          };
+        }
+      }
+    }
+    if (job.status !== prevStatus || jobPhaseCategory(job) !== prevPhase) {
+      needsQueueRebuild = true;
+    } else {
+      const escaped = cssEscapeId(jobId);
+      const jobRow = $(`#queue .job-row[data-job="${escaped}"]`);
+      if (jobRow) patchJobRow(jobRow, job, overview);
+      const encodeRow = $(`#queue .encode-row[data-job="${escaped}"]`);
+      if (encodeRow) patchEncodeRow(encodeRow, job);
+    }
+  }
+  if (needsQueueRebuild && typeof renderQueue === "function") {
+    renderQueue(overview);
+  }
+  renderMetrics(overview);
+  if (typeof updateTransferFeedback === "function") updateTransferFeedback();
+  if (
+    appState.detailJobId &&
+    Object.prototype.hasOwnProperty.call(jobUpdates, appState.detailJobId) &&
+    typeof scheduleActivityHydration === "function"
+  ) {
+    scheduleActivityHydration();
+  }
+  return true;
+}
+
+function applySocketPayload(payload) {
+  if (!payload || typeof payload !== "object") return;
+  if (payload.type === "telemetry") {
+    applyTelemetryTick(payload);
+    return;
+  }
+  if (
+    payload.type === "snapshot" ||
+    Array.isArray(payload.drives) ||
+    Array.isArray(payload.active_jobs)
+  ) {
+    scheduleRender(payload);
+  }
+}
+
 function connect() {
   if (appState.destroyed || !navigator.onLine) {
     setConnection("offline", "Offline", "This browser is offline");
@@ -1387,9 +1774,9 @@ function connect() {
   socket.addEventListener("message", (event) => {
     if (generation !== appState.socketGeneration) return;
     try {
-      const snapshot = JSON.parse(event.data);
+      const payload = JSON.parse(event.data);
       appState.lastSnapshotAt = Date.now();
-      scheduleRender(snapshot);
+      applySocketPayload(payload);
       setConnection(
         "online",
         "Live",
@@ -1491,7 +1878,9 @@ function renderJobDetail(job) {
   const f = jobFeedback(mergedJob),
     problem = problemCopy(job.error);
   const selected = (job.titles || []).filter((t) => t.selected);
-  const encoding = telemetry.phase === "encoding";
+  const encoding = job.status === "encoding" || telemetry.phase === "encoding";
+  const duplicateHold = isDuplicateHold(job);
+  const duplicateInfo = job.duplicate_info || liveJob?.duplicate_info || null;
   const destination =
     job.final_path ||
     finalFolder({
@@ -1506,13 +1895,15 @@ function renderJobDetail(job) {
   const progressText =
     job.status === "queued"
       ? "Waiting for a slot"
-      : job.status === "scanning"
-        ? scanPct != null
-          ? `Reading disc · ${Math.round(scanPct)}%`
-          : "Reading disc"
-        : encoding
-          ? `Encoding${telemetry.title_count ? ` title ${telemetry.title_number} of ${telemetry.title_count}` : ""} · ${Math.round((telemetry.encode_progress || 0) * 100)}%`
-          : f.phase?.label || `${((job.progress || 0) * 100).toFixed(1)}%`;
+      : job.status === "encoding_queued"
+        ? "Waiting to encode"
+        : job.status === "scanning"
+          ? scanPct != null
+            ? `Reading disc · ${Math.round(scanPct)}%`
+            : "Reading disc"
+          : encoding
+            ? `Encoding${telemetry.title_count ? ` title ${telemetry.title_number} of ${telemetry.title_count}` : ""} · ${Math.round((telemetry.encode_progress || 0) * 100)}%`
+            : f.phase?.label || `${((job.progress || 0) * 100).toFixed(1)}%`;
 
   const phaseNote =
     f.phase?.detail ||
@@ -1520,9 +1911,32 @@ function renderJobDetail(job) {
       ? telemetry.scan_message
       : "");
 
+  const duplicateBlock =
+    duplicateInfo || duplicateHold
+      ? `<div class="duplicate-summary"><strong>Duplicate disc detected</strong><p>Matches previously ripped <strong>${escapeHtml(duplicateInfo?.duplicate_title || String(job.error || "").replace(/^(Already ripped|Possible duplicate)(?:\s+as\s+)?/i, "") || titleFor(job))}</strong>${duplicateInfo?.duplicate_completed_at ? ` · ripped <span title="${escapeHtml(exactTime(duplicateInfo.duplicate_completed_at))}">${escapeHtml(relativeTime(duplicateInfo.duplicate_completed_at))}</span>` : ""}.</p>${duplicateInfo?.duplicate_final_path ? `<p class="path">${escapeHtml(duplicateInfo.duplicate_final_path)}</p>` : ""}</div>`
+      : "";
+
+  const statusBadge = duplicateHold
+    ? '<span class="status-pill needs_review">Duplicate disc</span>'
+    : needsEpisodeMatching(job)
+      ? '<span class="status-pill needs_review">Needs episode matching</span>'
+      : badge(encoding ? "encoding" : job.status);
+
+  const primaryAction = ["failed", "cancelled"].includes(job.status)
+    ? `<button class="button" data-action="retry" data-job="${escapeHtml(job.id)}">Retry with original disc</button>`
+    : duplicateHold
+      ? `<button class="button" data-action="duplicate-skip" data-job="${escapeHtml(job.id)}">Skip &amp; eject</button><button class="button button-primary" data-action="duplicate-rerip" data-job="${escapeHtml(job.id)}">Re-rip anyway</button>`
+      : job.status === "needs_review"
+        ? `<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">${reviewAction(job)}</button>`
+        : ["ripping", "scanning", "queued", "encoding_queued", "encoding"].includes(
+              job.status,
+            )
+          ? `<button class="button button-danger" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel rip</button>`
+          : "";
+
   $("#job-dialog-title").textContent = titleFor(job);
   body.innerHTML =
-    `${needsEpisodeMatching(job) ? '<span class="status-pill needs_review">Needs episode matching</span>' : badge(encoding ? "encoding" : job.status)}<div class="detail-stats"><div><span>Drive</span><strong>${escapeHtml(driveLabel(job))}</strong></div><div><span>Progress</span><strong>${escapeHtml(progressText)}</strong></div><div><span>${needsEpisodeMatching(job) ? "Library status" : job.completed_at ? "Finished" : "Time ripping"}</span><strong title="${escapeHtml(exactTime(job.completed_at || job.started_at))}">${escapeHtml(needsEpisodeMatching(job) ? "Not published" : job.completed_at ? relativeTime(job.completed_at) : elapsedTime(job.started_at))}</strong></div></div>${job.error ? `<div class="error-summary"><strong>${escapeHtml(problem[0])}</strong><p>${escapeHtml(problem[1])}</p>${uhdErrorHint(job)}</div>` : ""}${phaseNote ? `<p class="job-note">${escapeHtml(phaseNote)}</p>` : ""}${job.status === "ripping" ? `<div class="detail-stats">${estimates}<div><span>Written</span><strong>${escapeHtml(f.bytes)}</strong></div></div>` : ""}<section class="detail-block"><h3>${job.final_path ? "Saved location" : "Final destination"}</h3><p class="path">${escapeHtml(destination || "Determined after the disc scan")}</p>${job.stage_path && !job.final_path && job.stage_path !== destination ? `<details data-detail-section="staging"${openSections.has("staging") ? " open" : ""}><summary>Temporary staging location</summary><p class="path">${escapeHtml(job.stage_path)}</p></details>` : ""}</section>${readWarningMarkup(f)}<section class="detail-block"><h3>Selected titles · ${selected.length}</h3><div class="detail-list">${selected.length ? selected.map((t) => `<div><strong>${escapeHtml(t.name || `Title ${t.title_index}`)}</strong><small>Title ${t.title_index} · ${escapeHtml(t.playlist || "Source unavailable")} · ${escapeHtml(formatDuration(t.duration_seconds))} · ${escapeHtml(formatBytes(t.size_bytes))}${t.ripped_path ? " · saved" : ""}</small></div>`).join("") : `<p class="detail-empty">${job.status === "queued" ? "Title selection begins when a slot opens." : job.status === "failed" ? "The disc scan did not return usable titles." : "Titles appear after the disc scan finishes."}</p>`}</div></section>${typeof integrationSummary === "function" ? integrationSummary(job) : ""}<section class="detail-block"><h3>Recent events</h3><div class="detail-list">${(
+    `${statusBadge}<div class="detail-stats"><div><span>Drive</span><strong>${escapeHtml(driveLabel(job))}</strong></div><div><span>Progress</span><strong>${escapeHtml(progressText)}</strong></div><div><span>${needsEpisodeMatching(job) ? "Library status" : job.completed_at ? "Finished" : "Time ripping"}</span><strong title="${escapeHtml(exactTime(job.completed_at || job.started_at))}">${escapeHtml(needsEpisodeMatching(job) ? "Not published" : job.completed_at ? relativeTime(job.completed_at) : elapsedTime(job.started_at))}</strong></div></div>${duplicateBlock}${job.error && !duplicateHold ? `<div class="error-summary"><strong>${escapeHtml(problem[0])}</strong><p>${escapeHtml(problem[1])}</p>${uhdErrorHint(job)}</div>` : ""}${phaseNote ? `<p class="job-note">${escapeHtml(phaseNote)}</p>` : ""}${job.status === "ripping" ? `<div class="detail-stats">${estimates}<div><span>Written</span><strong>${escapeHtml(f.bytes)}</strong></div></div>` : ""}<section class="detail-block"><h3>${job.final_path ? "Saved location" : "Final destination"}</h3><p class="path">${escapeHtml(destination || "Determined after the disc scan")}</p>${job.stage_path && !job.final_path && job.stage_path !== destination ? `<details data-detail-section="staging"${openSections.has("staging") ? " open" : ""}><summary>Temporary staging location</summary><p class="path">${escapeHtml(job.stage_path)}</p></details>` : ""}</section>${readWarningMarkup(f)}<section class="detail-block"><h3>Selected titles · ${selected.length}</h3><div class="detail-list">${selected.length ? selected.map((t) => `<div><strong>${escapeHtml(t.name || `Title ${t.title_index}`)}</strong><small>Title ${t.title_index} · ${escapeHtml(t.playlist || "Source unavailable")} · ${escapeHtml(formatDuration(t.duration_seconds))} · ${escapeHtml(formatBytes(t.size_bytes))}${t.ripped_path ? " · saved" : ""}</small></div>`).join("") : `<p class="detail-empty">${job.status === "queued" ? "Title selection begins when a slot opens." : job.status === "failed" ? "The disc scan did not return usable titles." : "Titles appear after the disc scan finishes."}</p>`}</div></section>${typeof integrationSummary === "function" ? integrationSummary(job) : ""}<section class="detail-block"><h3>Recent events</h3><div class="detail-list">${(
       job.events || []
     )
       .slice(0, 8)
@@ -1532,7 +1946,7 @@ function renderJobDetail(job) {
       )
       .join(
         "",
-      )}</div></section>${job.error ? `<details class="detail-block" data-detail-section="diagnostics"${openSections.has("diagnostics") ? " open" : ""}><summary>Full diagnostic output</summary><pre class="diagnostics">${escapeHtml(job.error)}</pre></details>` : ""}<div class="dialog-actions">${["failed", "cancelled"].includes(job.status) ? `<button class="button" data-action="retry" data-job="${escapeHtml(job.id)}">Retry with original disc</button>` : job.status === "needs_review" ? `<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">${reviewAction(job)}</button>` : ["ripping", "scanning", "queued"].includes(job.status) ? `<button class="button button-danger" data-action="cancel" data-job="${escapeHtml(job.id)}">Cancel rip</button>` : ""}<button class="button" data-action="close-job">Close</button></div>`;
+      )}</div></section>${job.error ? `<details class="detail-block" data-detail-section="diagnostics"${openSections.has("diagnostics") ? " open" : ""}><summary>Full diagnostic output</summary><pre class="diagnostics">${escapeHtml(job.error)}</pre></details>` : ""}<div class="dialog-actions">${primaryAction}<button class="button" data-action="close-job">Close</button></div>`;
   if (prevDiagScroll) {
     const diag = $(".diagnostics", body);
     if (diag) diag.scrollTop = prevDiagScroll;
@@ -1640,6 +2054,65 @@ async function performAction(action, target) {
     return;
   }
 
+  if (action === "duplicate-skip") {
+    const result = await api(`/api/jobs/${target.dataset.job}/duplicate/skip`, {
+      method: "POST",
+      body: JSON.stringify({ eject: true }),
+    });
+    if (appState.detailJobId === target.dataset.job && $("#job-dialog").open) {
+      appState.detailJobId = null;
+      $("#job-dialog").close();
+    }
+    toast(
+      result?.ejected ? "Duplicate skipped and tray opened." : "Duplicate skipped.",
+    );
+    await syncAfterAction();
+    return;
+  }
+  if (action === "duplicate-rerip") {
+    await api(`/api/jobs/${target.dataset.job}/duplicate/rerip`, {
+      method: "POST",
+      body: "{}",
+    });
+    if (appState.detailJobId === target.dataset.job && $("#job-dialog").open) {
+      appState.detailJobId = null;
+      $("#job-dialog").close();
+    }
+    toast("Re-rip queued.");
+    await syncAfterAction();
+    return;
+  }
+  if (action === "encode-up" || action === "encode-down") {
+    const waitingIds = Array.isArray(appState.overview.encode_queue?.waiting)
+      ? [...appState.overview.encode_queue.waiting]
+      : appState.overview.active_jobs
+          .filter((j) => j.status === "encoding_queued")
+          .sort((a, b) => utcDate(a.created_at) - utcDate(b.created_at))
+          .map((j) => j.id);
+    const idx = waitingIds.indexOf(target.dataset.job);
+    const swapIdx = action === "encode-up" ? idx - 1 : idx + 1;
+    if (idx < 0 || swapIdx < 0 || swapIdx >= waitingIds.length) return;
+    [waitingIds[idx], waitingIds[swapIdx]] = [
+      waitingIds[swapIdx],
+      waitingIds[idx],
+    ];
+    await api("/api/encode-queue/reorder", {
+      method: "POST",
+      body: JSON.stringify({ job_ids: waitingIds }),
+    });
+    toast("Encode queue updated.");
+    await syncAfterAction();
+    return;
+  }
+  if (action === "encode-prioritize") {
+    await api(`/api/encode-queue/${target.dataset.job}/prioritize`, {
+      method: "POST",
+      body: "{}",
+    });
+    toast("Moved to the front of the encode queue.");
+    await syncAfterAction();
+    return;
+  }
   if (action === "start-now") {
     await api(`/api/jobs/${target.dataset.job}/start-now`, { method: "POST" });
 
@@ -1870,16 +2343,26 @@ function updateSettingsLockState(data = appState.overview) {
   const p = appState.preferences;
   if (!p) return;
   const busy = data.active_jobs.some((j) =>
-    ["queued", "ripping", "scanning", "publishing", "needs_review"].includes(
-      j.status,
-    ),
+    [
+      "queued",
+      "ripping",
+      "scanning",
+      "publishing",
+      "needs_review",
+      "encoding",
+      "encoding_queued",
+    ].includes(j.status),
   );
   const supported = p.disc_folder_template != null;
   $("#settings-protected").disabled = busy;
   $("#settings-lock-note").textContent = busy
-    ? "Locked while jobs are active. Queue limits and automatic ripping can still change."
+    ? "Locked while jobs are active. Queue limits, minimum free space, and automatic ripping can still change."
     : "These settings apply to new jobs.";
   $("#settings-slots").disabled = p.max_concurrent_rips == null;
+  if ($("#settings-encode-slots"))
+    $("#settings-encode-slots").disabled = p.max_concurrent_encodes == null;
+  if ($("#settings-min-free-gb"))
+    $("#settings-min-free-gb").disabled = p.min_free_gb == null;
   $("#settings-save").disabled = busy && p.max_concurrent_rips == null;
   $$(".advanced-protected").forEach((el) => (el.disabled = busy || !supported));
 }
@@ -1931,6 +2414,10 @@ async function loadSettings() {
   $("#settings-output").value = p.output_mode;
   $("#settings-selection").value = p.rip_mode;
   $("#settings-slots").value = p.max_concurrent_rips ?? 2;
+  if ($("#settings-encode-slots"))
+    $("#settings-encode-slots").value = p.max_concurrent_encodes ?? 1;
+  if ($("#settings-min-free-gb"))
+    $("#settings-min-free-gb").value = p.min_free_gb ?? 5;
   $("#settings-error").textContent = "";
   $("#settings-feedback").textContent = "";
   if (typeof loadAdvancedSettings === "function") loadAdvancedSettings(p);
@@ -1964,6 +2451,16 @@ $("#settings-form").addEventListener("submit", async (e) => {
     };
     if (appState.preferences?.max_concurrent_rips != null)
       values.max_concurrent_rips = Number($("#settings-slots").value);
+    if (
+      appState.preferences?.max_concurrent_encodes != null &&
+      $("#settings-encode-slots")
+    )
+      values.max_concurrent_encodes = Number($("#settings-encode-slots").value);
+    if (
+      appState.preferences?.min_free_gb != null &&
+      $("#settings-min-free-gb")
+    )
+      values.min_free_gb = Number($("#settings-min-free-gb").value);
     if (typeof advancedValues === "function")
       Object.assign(values, advancedValues());
     const normalizedRoot = values.library_root.replace(/[\\/]+$/, "");
