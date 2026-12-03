@@ -12,9 +12,8 @@ from contextlib import suppress
 from pathlib import Path
 
 from .ripper import DriveInfo, drive_id
+from .scsi import ScsiDevice, open_scsi_device
 
-SG_IO = 0x2285
-SG_DXFER_FROM_DEV = -3
 MMC_GET_CONFIGURATION = 0x46
 MMC_FEATURE_PROFILE_LIST = 0x0000
 MMC_FEATURE_DRIVE_SERIAL = 0x0108
@@ -92,9 +91,9 @@ def _parse_mmc_serial(payload: bytes) -> str:
     if len(payload) < 12:
         return ""
     feature, _flags, additional_length = struct.unpack(">HBB", payload[8:12])
-    if feature != MMC_FEATURE_DRIVE_SERIAL or additional_length <= 0:
+    end = 12 + additional_length
+    if feature != MMC_FEATURE_DRIVE_SERIAL or not additional_length or end > len(payload):
         return ""
-    end = min(len(payload), 12 + additional_length)
     raw = payload[12:end].decode("ascii", errors="ignore").strip()
     return raw if raw and raw.isprintable() else ""
 
@@ -103,9 +102,9 @@ def _parse_mmc_profile_prefix(payload: bytes) -> str:
     if len(payload) < 12:
         return ""
     feature, _flags, additional_length = struct.unpack(">HBB", payload[8:12])
-    if feature != MMC_FEATURE_PROFILE_LIST or additional_length <= 0:
+    end = 12 + additional_length
+    if feature != MMC_FEATURE_PROFILE_LIST or additional_length % 4 or end > len(payload):
         return ""
-    end = min(len(payload), 12 + additional_length)
     profiles: set[int] = set()
     for offset in range(12, end - 3, 4):
         profiles.add(struct.unpack(">H", payload[offset : offset + 2])[0])
@@ -115,89 +114,28 @@ def _parse_mmc_profile_prefix(payload: bytes) -> str:
     return ""
 
 
-class _SgIoHdr(ctypes.Structure):
-    _fields_ = [
-        ("interface_id", ctypes.c_int),
-        ("dxfer_direction", ctypes.c_int),
-        ("cmd_len", ctypes.c_ubyte),
-        ("mx_sb_len", ctypes.c_ubyte),
-        ("iovec_count", ctypes.c_ushort),
-        ("dxfer_len", ctypes.c_uint),
-        ("dxferp", ctypes.c_void_p),
-        ("cmdp", ctypes.c_void_p),
-        ("sbp", ctypes.c_void_p),
-        ("timeout", ctypes.c_uint),
-        ("flags", ctypes.c_uint),
-        ("pack_id", ctypes.c_int),
-        ("usr_ptr", ctypes.c_void_p),
-        ("status", ctypes.c_ubyte),
-        ("masked_status", ctypes.c_ubyte),
-        ("msg_status", ctypes.c_ubyte),
-        ("sb_len_wr", ctypes.c_ubyte),
-        ("host_status", ctypes.c_ushort),
-        ("driver_status", ctypes.c_ushort),
-        ("resid", ctypes.c_int),
-        ("duration", ctypes.c_uint),
-        ("info", ctypes.c_uint),
-    ]
-
-
-def _linux_mmc_get_configuration(fd: int, feature: int) -> bytes:
-    import fcntl
-
-    cdb = (ctypes.c_ubyte * 10)(
-        MMC_GET_CONFIGURATION,
-        0x02,  # RT=2: return only the requested single feature descriptor
-        (feature >> 8) & 0xFF,
-        feature & 0xFF,
-        0,
-        0,
-        0,
-        0,
-        0xFF,
-        0,
-    )
-    buf = (ctypes.c_ubyte * 255)()
-    sense = (ctypes.c_ubyte * 32)()
-    hdr = _SgIoHdr(
-        ord("S"),
-        SG_DXFER_FROM_DEV,
-        10,
-        32,
-        0,
-        255,
-        ctypes.addressof(buf),
-        ctypes.addressof(cdb),
-        ctypes.addressof(sense),
-        3000,
-    )
-    fcntl.ioctl(fd, SG_IO, hdr)
-    if hdr.status != 0 or hdr.host_status != 0 or hdr.driver_status != 0:
+def _mmc_get_configuration(drive: ScsiDevice, feature: int) -> bytes:
+    # RT=2 asks for only the requested feature descriptor.
+    allocation_length = 255
+    cdb = struct.pack(">BBH3xHB", MMC_GET_CONFIGURATION, 2, feature, allocation_length, 0)
+    result = drive.execute(cdb, read_length=allocation_length)
+    if result.status or result.host_status or result.driver_status or result.residual < 0:
         return b""
-    return bytes(buf)
+    return result.data
 
 
 def _linux_mmc_identity(device: str, model: str) -> tuple[str, str]:
     """Read standard MMC-5 drive profile prefix and serial number (read-only)."""
-    try:
-        fd = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
-    except OSError:
-        return _infer_drive_prefix(model), ""
-    try:
-        profile_prefix = ""
-        serial = ""
+    profile_prefix = ""
+    serial = ""
+    with suppress(OSError, ValueError), open_scsi_device(device) as drive:
         with suppress(OSError, ImportError):
             profile_prefix = _parse_mmc_profile_prefix(
-                _linux_mmc_get_configuration(fd, MMC_FEATURE_PROFILE_LIST)
+                _mmc_get_configuration(drive, MMC_FEATURE_PROFILE_LIST)
             )
         with suppress(OSError, ImportError):
-            serial = _parse_mmc_serial(
-                _linux_mmc_get_configuration(fd, MMC_FEATURE_DRIVE_SERIAL)
-            )
-        return profile_prefix or _infer_drive_prefix(model), serial
-    finally:
-        with suppress(OSError):
-            os.close(fd)
+            serial = _parse_mmc_serial(_mmc_get_configuration(drive, MMC_FEATURE_DRIVE_SERIAL))
+    return profile_prefix or _infer_drive_prefix(model), serial
 
 
 def format_drive_name(
