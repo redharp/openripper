@@ -494,6 +494,7 @@ class CommandRipperBackend:
         try:
             while True:
                 wait_limit = stall_timeout
+                waiting_on_open = False
                 if not saving_started:
                     open_remaining = open_deadline - loop.time()
                     if open_remaining <= 0:
@@ -501,11 +502,13 @@ class CommandRipperBackend:
                             "Ripper backend timed out opening disc after "
                             f"{self._open_timeout():g} seconds."
                         )
-                    wait_limit = min(wait_limit, open_remaining)
+                    if open_remaining <= wait_limit:
+                        wait_limit = open_remaining
+                        waiting_on_open = True
                 try:
                     raw_line = await asyncio.wait_for(process.stdout.readline(), timeout=wait_limit)
                 except TimeoutError as exc:
-                    if not saving_started and loop.time() >= open_deadline:
+                    if waiting_on_open:
                         raise RipperError(
                             "Ripper backend timed out opening disc after "
                             f"{self._open_timeout():g} seconds."
