@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import errno
 import inspect
+import json
 import os
 import shutil
-import tempfile
 import time
 import uuid
 from collections import Counter
@@ -13,6 +13,9 @@ from collections.abc import AsyncIterator
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from . import __version__
 from .arr import ArrConfig
@@ -25,7 +28,7 @@ from .artwork import (
 )
 from .compatibility import is_uhd_capable
 from .config import Settings
-from .db import Database, now_iso
+from .db import Database, Job, _model_dict, now_iso
 from .discovery import optical_hotplug_events, optical_media_labels
 from .episodes import (
     automatic_episode_assignments,
@@ -47,6 +50,7 @@ from .makemkv import (
     fingerprint_disc,
     unique_titles,
 )
+from .media_servers import MediaServerRefresher
 from .metadata import (
     MetadataResolver,
     disc_media_type,
@@ -56,12 +60,55 @@ from .metadata import (
     resolve_library_series,
 )
 from .naming import clean_component, movie_destination, tv_destination
+from .notifications import NotificationDispatcher
 from .output import render_name
-from .runtime import RipSlots, TransferMeter
+from .runtime import EncodeQueue, RipSlots, TransferMeter
+from .storage import StorageHealthError, preflight_storage, summarize_destinations
 
-ACTIVE_STATUSES = {"awaiting_start", "scanning", "queued", "ripping", "publishing"}
+ACTIVE_STATUSES = {
+    "awaiting_start",
+    "scanning",
+    "queued",
+    "ripping",
+    "encoding_queued",
+    "encoding",
+    "publishing",
+}
 TERMINAL_STATUSES = {"complete", "failed", "cancelled"}
 DIRECT_RIP_MARKER = ".openripper-in-progress"
+STORAGE_CACHE_TTL_SECONDS = 5.0
+
+
+def _enqueue_subscriber(
+    queue: asyncio.Queue[dict[str, Any]],
+    payload: dict[str, Any],
+    *,
+    telemetry_only: bool,
+) -> None:
+    if not telemetry_only:
+        while not queue.empty():
+            with suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
+        queue.put_nowait(payload)
+        return
+    if not queue.full():
+        queue.put_nowait(payload)
+        return
+    pending: list[dict[str, Any]] = []
+    while not queue.empty():
+        with suppress(asyncio.QueueEmpty):
+            pending.append(queue.get_nowait())
+    dropped = False
+    kept: list[dict[str, Any]] = []
+    for item in pending:
+        if not dropped and item.get("type") == "telemetry":
+            dropped = True
+            continue
+        kept.append(item)
+    if dropped:
+        kept.append(payload)
+    for item in kept:
+        queue.put_nowait(item)
 
 
 def _nonempty_file(path: Path) -> bool:
@@ -155,16 +202,24 @@ class RipperService:
         self._watcher: asyncio.Task[None] | None = None
         self._udev_watcher: asyncio.Task[None] | None = None
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._encode_tasks: dict[str, asyncio.Task[None]] = {}
         self._seen_drives: set[str] = set()
         self._media_labels: dict[str, str] = {}
         self._compatibility_checked: set[str] = set()
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._semaphore = RipSlots(settings.max_concurrent_rips)
+        self._encode_queue = EncodeQueue(settings.max_concurrent_encodes)
         self._telemetry: dict[str, dict] = {}
+        self._live_progress: dict[str, tuple[str, float]] = {}
+        self._approved_rerips: set[str] = set()
+        self._storage_cache: tuple[float, tuple[Any, ...], dict[str, dict[str, Any]]] | None = None
+        self._notify_tasks: set[asyncio.Task[None]] = set()
         self._poll_lock = asyncio.Lock()
         self._drive_locks: dict[str, asyncio.Lock] = {}
         self._job_locks: dict[str, asyncio.Lock] = {}
         self.handoffs = Handoffs(settings, database, self.broadcast)
+        self.media_servers = MediaServerRefresher(settings, database, self.broadcast)
+        self.notifications = NotificationDispatcher(settings, database)
 
     def _drive_lock(self, drive_id: str) -> asyncio.Lock:
         return self._drive_locks.setdefault(drive_id, asyncio.Lock())
@@ -172,23 +227,139 @@ class RipperService:
     def _job_lock(self, job_id: str) -> asyncio.Lock:
         return self._job_locks.setdefault(job_id, asyncio.Lock())
 
+    def _update_job(self, job_id: str, **fields: Any) -> None:
+        self.database.update_job(job_id, **fields)
+        if "status" in fields or "progress" in fields:
+            prev_status, prev_progress = self._live_progress.get(job_id, ("", 0.0))
+            status = str(fields.get("status", prev_status))
+            progress = float(fields.get("progress", prev_progress))
+            if status in TERMINAL_STATUSES or status == "dismissed":
+                self._live_progress.pop(job_id, None)
+                self._approved_rerips.discard(job_id)
+            else:
+                self._live_progress[job_id] = (status, progress)
+
+    def _notify(
+        self,
+        event_name: str,
+        *,
+        title: str,
+        message: str,
+        job_id: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> asyncio.Task[None] | None:
+        async def _send() -> None:
+            try:
+                await self.notifications.emit(
+                    event_name,
+                    title=title,
+                    message=message,
+                    job_id=job_id,
+                    details=details,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        task = loop.create_task(_send(), name=f"notify-{event_name}")
+        self._notify_tasks.add(task)
+        task.add_done_callback(self._notify_tasks.discard)
+        return task
+
     def _track_task(self, job_id: str, task: asyncio.Task[None]) -> None:
         self._tasks[job_id] = task
 
         def forget(completed: asyncio.Task[None]) -> None:
             self._semaphore.clear_override(job_id)
-            self._telemetry.pop(job_id, None)
+            if job_id not in self._encode_tasks:
+                self._telemetry.pop(job_id, None)
             if self._tasks.get(job_id) is completed:
                 self._tasks.pop(job_id, None)
 
         task.add_done_callback(forget)
+
+    def _track_encode_task(self, job_id: str, task: asyncio.Task[None]) -> None:
+        self._encode_tasks[job_id] = task
+
+        def forget(completed: asyncio.Task[None]) -> None:
+            self._telemetry.pop(job_id, None)
+            if self._encode_tasks.get(job_id) is completed:
+                self._encode_tasks.pop(job_id, None)
+
+        task.add_done_callback(forget)
+
+    def invalidate_storage_cache(self) -> None:
+        self._storage_cache = None
+
+    def storage_summary(self) -> dict[str, dict[str, Any]]:
+        paths: dict[str, Path] = {
+            "library": self.settings.library_root,
+            "movies": self.settings.movie_root,
+            "tv": self.settings.tv_root,
+        }
+        for drive_id, path in sorted(self.settings.drive_paths.items()):
+            if path:
+                paths[f"drive:{drive_id}"] = Path(path)
+        cache_key = (
+            self.settings.min_free_gb,
+            tuple((name, str(path)) for name, path in paths.items()),
+        )
+        now = time.monotonic()
+        cached = self._storage_cache
+        if (
+            cached is not None
+            and cached[1] == cache_key
+            and (now - cached[0]) < STORAGE_CACHE_TTL_SECONDS
+        ):
+            return {name: dict(entry) for name, entry in cached[2].items()}
+        summary = summarize_destinations(paths, headroom_gb=self.settings.min_free_gb)
+        self._storage_cache = (now, cache_key, summary)
+        return {name: dict(entry) for name, entry in summary.items()}
+
+    def encode_queue_snapshot(self) -> dict[str, Any]:
+        return self._encode_queue.snapshot()
+
+    async def reorder_encode_queue(self, job_ids: list[str]) -> dict[str, Any]:
+        if not job_ids:
+            raise ValueError("Provide at least one encode job to reorder")
+        waiting = self._encode_queue.snapshot()["waiting"]
+        if not waiting:
+            raise ValueError("No encode jobs are currently waiting")
+        if not any(jid in waiting for jid in job_ids):
+            raise ValueError("None of the specified jobs are waiting in the encode queue")
+        await self._encode_queue.reorder(job_ids)
+        await self.broadcast()
+        return self.encode_queue_snapshot()
+
+    async def prioritize_encode_job(self, job_id: str) -> dict[str, Any]:
+        job = self.database.fetchone("SELECT id FROM jobs WHERE id=?", (job_id,))
+        if not job:
+            raise KeyError(job_id)
+        await self._encode_queue.prioritize(job_id)
+        self.database.add_event("Encode job prioritized to front of queue", job_id=job_id)
+        await self.broadcast()
+        return self.encode_queue_snapshot()
+
+    async def set_max_concurrent_encodes(self, limit: int) -> None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 8:
+            raise ValueError("Concurrent encodes must be between 1 and 8")
+        self.settings.max_concurrent_encodes = limit
+        await self._encode_queue.set_limit(limit)
+        await self.broadcast()
 
     async def start(self) -> None:
         self.database.initialize()
         interrupted = self.database.fetchall(
             """
             SELECT id, status, stage_path FROM jobs
-            WHERE status IN ('scanning','queued','ripping','publishing')
+            WHERE status IN (
+                'scanning','queued','ripping','publishing','encoding_queued','encoding'
+            )
             """
         )
         if interrupted:
@@ -198,7 +369,7 @@ class RipperService:
             for row in interrupted:
                 job_id = row["id"]
                 stage_path = row["stage_path"] or ""
-                if row["status"] == "publishing":
+                if row["status"] in {"publishing", "encoding_queued", "encoding"}:
                     detail = self.database.job_detail(job_id)
                     remaining = [
                         Path(title["ripped_path"])
@@ -206,14 +377,19 @@ class RipperService:
                         if title["ripped_path"]
                     ]
                     if any(_nonempty_file(path) for path in remaining):
-                        self.database.update_job(
+                        reason = (
+                            "Interrupted while publishing; review and publish again"
+                            if row["status"] == "publishing"
+                            else "Interrupted while encoding; review and publish or retry"
+                        )
+                        self._update_job(
                             job_id,
                             status="needs_review",
-                            error="Interrupted while publishing; review and publish again",
+                            error=reason,
                         )
                         review_count += 1
                         continue
-                self.database.update_job(
+                self._update_job(
                     job_id,
                     status="failed",
                     error="Interrupted by service restart",
@@ -221,11 +397,11 @@ class RipperService:
                 )
                 self.database.execute("UPDATE titles SET ripped_path='' WHERE job_id=?", (job_id,))
                 if self._cleanup_interrupted_direct(stage_path):
-                    self.database.update_job(job_id, stage_path="")
+                    self._update_job(job_id, stage_path="")
                 else:
                     self._cleanup_staging(stage_path)
                     if stage_path and ".openripper-staging" not in Path(stage_path).parts:
-                        self.database.update_job(job_id, stage_path="")
+                        self._update_job(job_id, stage_path="")
                 failed_count += 1
             if failed_count:
                 self.database.add_event(
@@ -282,12 +458,22 @@ class RipperService:
         if self._watcher:
             self._watcher.cancel()
         tasks = [
-            task for task in [self._watcher, self._udev_watcher, *self._tasks.values()] if task
+            task
+            for task in [
+                self._watcher,
+                self._udev_watcher,
+                *self._tasks.values(),
+                *self._encode_tasks.values(),
+                *self._notify_tasks,
+            ]
+            if task
         ]
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         await self.handoffs.stop()
+        await self.media_servers.stop()
 
     async def _watch_loop(self) -> None:
         while True:
@@ -380,7 +566,7 @@ class RipperService:
             ):
                 loaded = next((d for d in drives if d.id == pending["drive_id"]), None)
                 if loaded is None or loaded.disc_name != pending["disc_name"]:
-                    self.database.update_job(
+                    self._update_job(
                         pending["id"], status="dismissed", completed_at=now_iso()
                     )
             for drive in drives:
@@ -532,6 +718,7 @@ class RipperService:
         media_type = disc_media_type(drive.disc_name)
         title, year = disc_title(drive.disc_name)
         season = disc_season(drive.disc_name) if media_type == "tv" else None
+        initial_status = "awaiting_start" if hold else "queued"
         self.database.create_job(
             {
                 "id": job_id,
@@ -542,12 +729,13 @@ class RipperService:
                 "year": year,
                 "season": season,
                 "media_type": media_type,
-                "status": "awaiting_start" if hold else "queued",
+                "status": initial_status,
                 "stage_path": str(self.staging_folder(drive.id, media_type, job_id)),
             }
         )
+        self._live_progress[job_id] = (initial_status, 0.0)
         if season is not None:
-            self.database.update_job(job_id, season=season)
+            self._update_job(job_id, season=season)
         self.database.add_event(
             f"Detected {drive.disc_name}", job_id=job_id, details={"drive": drive.name}
         )
@@ -595,7 +783,7 @@ class RipperService:
             if media_type == "auto"
             else (disc_season(drive.disc_name) if resolved_type == "tv" else None)
         )
-        self.database.update_job(
+        self._update_job(
             job_id,
             status="queued",
             media_type=resolved_type,
@@ -624,7 +812,7 @@ class RipperService:
         except asyncio.CancelledError:
             job = self.database.job_detail(job_id)
             if job and job["status"] == "queued":
-                self.database.update_job(
+                self._update_job(
                     job_id, status="cancelled", error="Cancelled", completed_at=now_iso()
                 )
                 self.database.add_event("Job cancelled", job_id=job_id, level="warning")
@@ -687,7 +875,7 @@ class RipperService:
             last_progress = progress_rounded
             if text:
                 last_message = text
-            await self.broadcast()
+            await self.broadcast(telemetry_only=True)
 
         try:
             return await _invoke_scan_disc(self.backend.scan_disc, device, report_scan)
@@ -699,7 +887,7 @@ class RipperService:
         self, job_id: str, drive: DriveInfo, *, media_type: str | None = None
     ) -> None:
         try:
-            self.database.update_job(job_id, status="scanning")
+            self._update_job(job_id, status="scanning")
             titles = await self._scan_disc(job_id, drive.device)
             self._confirm_libredrive_if_observed(drive)
             if not titles:
@@ -707,13 +895,14 @@ class RipperService:
             fingerprint = fingerprint_disc(drive.disc_name, titles)
             duplicate = self.database.fetchone(
                 """
-                SELECT id, status, created_at FROM jobs
+                SELECT id, status, title, disc_name, final_path, completed_at, created_at
+                FROM jobs
                 WHERE fingerprint=? AND id<>? AND status='complete'
                 ORDER BY created_at DESC LIMIT 1
                 """,
                 (fingerprint, job_id),
             )
-            self.database.update_job(job_id, fingerprint=fingerprint)
+            self._update_job(job_id, fingerprint=fingerprint)
             match = await self.metadata.resolve(drive.disc_name, titles, media_type=media_type)
             kind = media_type or match.media_type
             if (
@@ -783,7 +972,7 @@ class RipperService:
             self.database.add_event(
                 "Title scan evidence", job_id=job_id, details={"titles": evidence}
             )
-            self.database.update_job(
+            self._update_job(
                 job_id,
                 media_type=kind,
                 title=match.title,
@@ -807,27 +996,62 @@ class RipperService:
                     "confidence": match.confidence,
                 },
             )
-            duplicate_review = duplicate and self.settings.output_mode == "library"
+            duplicate_review = bool(duplicate) and job_id not in self._approved_rerips
             uncertain_selection = self.settings.rip_mode != "all" and ambiguous_title_pairs(
                 selected
             )
             if self.settings.review_before_rip or duplicate_review or uncertain_selection:
-                self.database.update_job(
-                    job_id,
-                    status="needs_review",
-                    error=f"Possible duplicate of job {duplicate['id'][:8]}"
-                    if duplicate_review
-                    else "Same size and runtime: review possible alternate titles before ripping."
-                    if uncertain_selection
-                    else "",
-                )
-                self.database.add_event(
-                    "This disc appears to have been completed before"
-                    if duplicate_review
-                    else "Review selected titles before ripping",
-                    job_id=job_id,
-                    level="warning" if duplicate_review else "info",
-                )
+                if duplicate_review:
+                    assert duplicate is not None
+                    dup_title = duplicate["title"] or duplicate["disc_name"]
+                    error_message = f"Already ripped as {dup_title}"
+                    dup_details = {
+                        "duplicate_job_id": duplicate["id"],
+                        "duplicate_title": dup_title,
+                        "duplicate_final_path": duplicate["final_path"] or "",
+                        "duplicate_completed_at": str(duplicate["completed_at"] or ""),
+                    }
+                    self._update_job(
+                        job_id,
+                        status="needs_review",
+                        error=error_message,
+                    )
+                    self.database.add_event(
+                        "Duplicate disc detected",
+                        job_id=job_id,
+                        level="warning",
+                        details=dup_details,
+                    )
+                    self._notify(
+                        "needs_review",
+                        title=f"Duplicate disc: {dup_title}",
+                        message=error_message,
+                        job_id=job_id,
+                        details=dup_details,
+                    )
+                else:
+                    error_message = (
+                        "Same size and runtime: review possible alternate titles before ripping."
+                        if uncertain_selection
+                        else ""
+                    )
+                    self._update_job(
+                        job_id,
+                        status="needs_review",
+                        error=error_message,
+                    )
+                    self.database.add_event(
+                        "Review selected titles before ripping",
+                        job_id=job_id,
+                        level="info",
+                    )
+                    self._notify(
+                        "needs_review",
+                        title=f"Review required: {match.title or drive.disc_name}",
+                        message=error_message or "Review selected titles before ripping",
+                        job_id=job_id,
+                        details={"disc_name": drive.disc_name},
+                    )
                 await self.broadcast()
                 return
             await self.broadcast()
@@ -839,15 +1063,26 @@ class RipperService:
             await self._record_ingest_end(job_id, "failed", str(exc))
 
     async def _record_ingest_end(self, job_id: str, status: str, error: str) -> None:
-        job = self.database.fetchone("SELECT status FROM jobs WHERE id=?", (job_id,))
+        job = self.database.fetchone(
+            "SELECT status, title, disc_name FROM jobs WHERE id=?", (job_id,)
+        )
         if job and job["status"] == "complete":
             return
-        self.database.update_job(job_id, status=status, error=error, completed_at=now_iso())
+        self._update_job(job_id, status=status, error=error, completed_at=now_iso())
         self.database.add_event(
             "Job cancelled" if status == "cancelled" else error,
             job_id=job_id,
             level="warning" if status == "cancelled" else "error",
         )
+        if status == "failed":
+            label = (job["title"] or job["disc_name"]) if job else job_id
+            self._notify(
+                "rip_failed",
+                title=f"Rip failed: {label}",
+                message=error or "Ingest failed",
+                job_id=job_id,
+                details={"error": error},
+            )
         await self.broadcast()
 
     def _rip_directory(self, job: dict) -> tuple[Path, bool]:
@@ -873,6 +1108,105 @@ class RipperService:
         )
         return stage, False
 
+    async def _eject_after_rip(
+        self, job_id: str, drive: DriveInfo, *, broadcast: bool = True
+    ) -> bool:
+        if not self.settings.eject_on_success:
+            return False
+        ejected = False
+        try:
+            await self.backend.eject(drive.device)
+            ejected = True
+            self.database.add_event("Drive ejected", job_id=job_id)
+        except Exception as exc:
+            self.database.add_event(
+                f"Rip saved, but the tray could not open: {exc}",
+                job_id=job_id,
+                level="warning",
+            )
+        if broadcast:
+            await self.broadcast()
+        return ejected
+
+    async def _finalize_after_rip(self, job_id: str) -> None:
+        job = self.database.job_detail(job_id)
+        assert job
+        can_publish = (
+            bool(job["title"])
+            and job["metadata_confidence"] >= self.settings.auto_publish_confidence
+        )
+        if job["media_type"] == "tv":
+            assignments = (
+                automatic_episode_assignments(
+                    job["titles"], season=job["season"], disc_name=job["disc_name"]
+                )
+                if can_publish
+                else []
+            )
+            if assignments:
+                first = assignments[0]
+                self._update_job(
+                    job_id, season=first["season"], episode_start=first["episode"]
+                )
+                self.database.add_event(
+                    "Episode assignments confirmed",
+                    job_id=job_id,
+                    details={"assignments": assignments, "source": "disc titles"},
+                )
+                await self._publish_automatically(job_id)
+            else:
+                await self.hold_tv_job(job_id)
+        elif self.settings.output_mode == "disc":
+            await self.complete_disc(job_id)
+        elif reason := movie_selection_error(job["titles"]):
+            self._update_job(job_id, status="needs_review", error=reason)
+            self.database.add_event(reason, job_id=job_id, level="warning")
+            self._notify(
+                "needs_review",
+                title=f"Review required: {job['title'] or job['disc_name']}",
+                message=reason,
+                job_id=job_id,
+                details={"media_type": job["media_type"]},
+            )
+            await self.broadcast()
+        elif can_publish:
+            await self._publish_automatically(job_id)
+        else:
+            message = "Rip is safe in staging; confirm the media name to publish it"
+            self._update_job(job_id, status="needs_review")
+            self.database.add_event(
+                message,
+                job_id=job_id,
+                level="warning",
+            )
+            self._notify(
+                "needs_review",
+                title=f"Review required: {job['title'] or job['disc_name']}",
+                message=message,
+                job_id=job_id,
+                details={"media_type": job["media_type"]},
+            )
+            await self.broadcast()
+
+    async def _run_encode_job(self, job_id: str) -> None:
+        try:
+            async with self._encode_queue.slot(job_id):
+                await self._encode_job(job_id)
+            await self._finalize_after_rip(job_id)
+        except asyncio.CancelledError:
+            job = self.database.job_detail(job_id)
+            if job and job["status"] in {"encoding_queued", "encoding"}:
+                stage_path = job["stage_path"] or ""
+                if stage_path and ".openripper-staging" in Path(stage_path).parts:
+                    self._cleanup_staging(stage_path)
+                    self.database.execute(
+                        "UPDATE titles SET ripped_path='' WHERE job_id=?", (job_id,)
+                    )
+                await self._record_ingest_end(job_id, "cancelled", "Cancelled")
+            raise
+        except Exception as exc:
+            await self._record_ingest_end(job_id, "failed", str(exc))
+
     async def _rip(self, job_id: str, drive: DriveInfo, selected_titles: list[TitleInfo]) -> None:
         current = self.database.job_detail(job_id)
         assert current
@@ -885,16 +1219,38 @@ class RipperService:
                 with suppress(OSError):
                     stale.unlink()
         created_dir = not work_dir.exists()
-        work_dir.mkdir(parents=True, exist_ok=True)
         try:
             if not self.settings.simulate:
-                with tempfile.TemporaryFile(dir=work_dir):
-                    pass
                 estimate = sum(title.size_bytes for title in selected_titles)
-                if estimate > 0:
-                    _check_space(work_dir, estimate)
+                preflight_storage(
+                    work_dir,
+                    required_bytes=estimate,
+                    headroom_gb=self.settings.min_free_gb,
+                )
+            work_dir.mkdir(parents=True, exist_ok=True)
             if direct and created_dir:
                 (work_dir / DIRECT_RIP_MARKER).write_text(job_id, encoding="utf-8")
+        except (StorageHealthError, OSError) as exc:
+            if not self.settings.simulate:
+                message = (
+                    exc.strerror
+                    if isinstance(exc, StorageHealthError) and exc.strerror
+                    else str(exc)
+                )
+                self._notify(
+                    "storage_warning",
+                    title="Storage warning",
+                    message=message,
+                    job_id=job_id,
+                    details={"path": str(work_dir), "error": message},
+                )
+            if direct and created_dir:
+                with suppress(OSError):
+                    (work_dir / DIRECT_RIP_MARKER).unlink(missing_ok=True)
+            if created_dir:
+                with suppress(OSError):
+                    work_dir.rmdir()
+            raise
         except BaseException:
             if direct and created_dir:
                 with suppress(OSError):
@@ -903,12 +1259,26 @@ class RipperService:
                 with suppress(OSError):
                     work_dir.rmdir()
             raise
-        self.database.update_job(
+        self._update_job(
             job_id,
             status="ripping",
             progress=0,
             started_at=now_iso(),
             stage_path=str(work_dir),
+        )
+        self._notify(
+            "rip_started",
+            title=f"Ripping {current['title'] or drive.disc_name}",
+            message=(
+                f"Started ripping {len(selected_titles)} "
+                f"title{'s' if len(selected_titles) != 1 else ''} from {drive.name}"
+            ),
+            job_id=job_id,
+            details={
+                "drive_id": drive.id,
+                "disc_name": drive.disc_name,
+                "title_count": len(selected_titles),
+            },
         )
         meter = TransferMeter(time.monotonic(), stage_bytes(work_dir))
         expected_bytes = sum(title.size_bytes for title in selected_titles)
@@ -934,7 +1304,7 @@ class RipperService:
                             telemetry = self._telemetry.setdefault(job_id, {})
                             if telemetry.get("phase_message") != text:
                                 telemetry["phase_message"] = text
-                                await self.broadcast()
+                                await self.broadcast(telemetry_only=True)
                         return
                     measured = max(0.0, min(1.0, value))
                     if measured <= reported_value:
@@ -955,8 +1325,8 @@ class RipperService:
                         return
                     last_progress_update = now
                     last_overall_rounded = rounded
-                    self.database.update_job(job_id, progress=round(overall, 4))
-                    await self.broadcast()
+                    self._update_job(job_id, progress=round(overall, 4))
+                    await self.broadcast(telemetry_only=True)
 
                 before_mkvs = set(work_dir.glob("*.mkv"))
                 baseline_bytes = stage_bytes(work_dir)
@@ -992,7 +1362,7 @@ class RipperService:
                             await report(
                                 min(0.995, attempt_bytes / title.size_bytes), "Ripping title"
                             )
-                        await self.broadcast()
+                        await self.broadcast(telemetry_only=True)
                     output = await rip_task
                     if (
                         output.parent != work_dir
@@ -1034,84 +1404,84 @@ class RipperService:
                     (work_dir / DIRECT_RIP_MARKER).unlink(missing_ok=True)
             self.database.execute("UPDATE titles SET ripped_path='' WHERE job_id=?", (job_id,))
             if direct:
-                self.database.update_job(job_id, stage_path="")
+                self._update_job(job_id, stage_path="")
             if created_dir:
                 with suppress(OSError):
                     work_dir.rmdir()
                     if ".openripper-staging" in work_dir.parts:
                         work_dir.parent.rmdir()
             raise
-        self.database.update_job(job_id, progress=1)
+        self._update_job(job_id, progress=1)
         if self.settings.handbrake_enabled:
-            await self._encode_job(job_id)
-        job = self.database.job_detail(job_id)
-        assert job
-        can_publish = (
-            bool(job["title"])
-            and job["metadata_confidence"] >= self.settings.auto_publish_confidence
-        )
-        if job["media_type"] == "tv":
-            assignments = (
-                automatic_episode_assignments(
-                    job["titles"], season=job["season"], disc_name=job["disc_name"]
-                )
-                if can_publish
-                else []
-            )
-            if assignments:
-                first = assignments[0]
-                self.database.update_job(
-                    job_id, season=first["season"], episode_start=first["episode"]
-                )
-                self.database.add_event(
-                    "Episode assignments confirmed",
-                    job_id=job_id,
-                    details={"assignments": assignments, "source": "disc titles"},
-                )
-                await self._publish_automatically(job_id)
-            else:
-                await self.hold_tv_job(job_id)
-        elif self.settings.output_mode == "disc":
-            await self.complete_disc(job_id)
-        elif reason := movie_selection_error(job["titles"]):
-            self.database.update_job(job_id, status="needs_review", error=reason)
-            self.database.add_event(reason, job_id=job_id, level="warning")
-            await self.broadcast()
-        elif can_publish:
-            await self._publish_automatically(job_id)
-        else:
-            self.database.update_job(job_id, status="needs_review")
-            self.database.add_event(
-                "Rip is safe in staging; confirm the media name to publish it",
+            self._telemetry.pop(job_id, None)
+            self._update_job(job_id, status="encoding_queued", progress=1)
+            self.database.add_event("Queued for HandBrake encoding", job_id=job_id)
+            ejected = await self._eject_after_rip(job_id, drive, broadcast=False)
+            self._notify(
+                "disc_ready_to_swap",
+                title=f"Disc ready to swap: {current['title'] or drive.disc_name}",
+                message=(
+                    f"Finished reading {drive.disc_name}; HandBrake encoding queued in background."
+                ),
                 job_id=job_id,
-                level="warning",
+                details={
+                    "drive_id": drive.id,
+                    "disc_name": drive.disc_name,
+                    "ejected": ejected,
+                },
             )
+            encode_task = asyncio.create_task(
+                self._run_encode_job(job_id), name=f"encode-{job_id}"
+            )
+            self._track_encode_task(job_id, encode_task)
+            await asyncio.sleep(0)
             await self.broadcast()
-
-        if self.settings.eject_on_success:
-            try:
-                await self.backend.eject(drive.device)
-                self.database.add_event("Drive ejected", job_id=job_id)
-            except Exception as exc:
-                self.database.add_event(
-                    f"Rip saved, but the tray could not open: {exc}",
-                    job_id=job_id,
-                    level="warning",
-                )
-            await self.broadcast()
+            return
+        await self._finalize_after_rip(job_id)
+        ejected = await self._eject_after_rip(job_id, drive, broadcast=True)
+        self._notify(
+            "disc_ready_to_swap",
+            title=f"Disc ready to swap: {current['title'] or drive.disc_name}",
+            message=f"Finished reading {drive.disc_name}.",
+            job_id=job_id,
+            details={
+                "drive_id": drive.id,
+                "disc_name": drive.disc_name,
+                "ejected": ejected,
+            },
+        )
 
     async def hold_tv_job(self, job_id: str) -> None:
-        self.database.update_job(job_id, status="needs_review", progress=1, error="")
+        job = self.database.fetchone("SELECT title, disc_name FROM jobs WHERE id=?", (job_id,))
+        label = (job["title"] or job["disc_name"]) if job else job_id
+        message = "Rip finished; match episodes before publishing to the TV library"
+        self._update_job(job_id, status="needs_review", progress=1, error="")
         self.database.add_event(
-            "Rip finished; match episodes before publishing to the TV library",
+            message,
             job_id=job_id,
             level="warning",
+        )
+        self._notify(
+            "needs_review",
+            title=f"Match episodes: {label}",
+            message=message,
+            job_id=job_id,
+            details={"media_type": "tv"},
         )
         await self.broadcast()
 
     async def _hold_publication(self, job_id: str, error: OSError | ValueError) -> None:
-        self.database.update_job(job_id, status="needs_review", error=str(error))
+        job = self.database.fetchone("SELECT title, disc_name FROM jobs WHERE id=?", (job_id,))
+        label = (job["title"] or job["disc_name"]) if job else job_id
+        self._update_job(job_id, status="needs_review", error=str(error))
         self.database.add_event(str(error), job_id=job_id, level="warning")
+        self._notify(
+            "needs_review",
+            title=f"Review required: {label}",
+            message=str(error),
+            job_id=job_id,
+            details={"error": str(error)},
+        )
         await self.broadcast()
 
     async def _publish_automatically(self, job_id: str) -> None:
@@ -1142,7 +1512,7 @@ class RipperService:
         if stage != destination:
             if destination.exists():
                 raise FileExistsError(f"Refusing to overwrite {destination}")
-            self.database.update_job(job_id, status="publishing")
+            self._update_job(job_id, status="publishing")
             await self.broadcast()
             destination.parent.mkdir(parents=True, exist_ok=True)
             if destination.exists():
@@ -1164,9 +1534,16 @@ class RipperService:
                         "UPDATE titles SET ripped_path=? WHERE id=?",
                         (str(destination / Path(title["ripped_path"]).name), title["id"]),
                     )
+        published_paths = [
+            str(destination / Path(title["ripped_path"]).name)
+            if stage != destination
+            else str(title["ripped_path"])
+            for title in job["titles"]
+            if title["ripped_path"]
+        ] or [str(destination)]
         with suppress(OSError):
             (destination / DIRECT_RIP_MARKER).unlink(missing_ok=True)
-        self.database.update_job(
+        self._update_job(
             job_id,
             status="complete",
             final_path=str(destination),
@@ -1179,6 +1556,18 @@ class RipperService:
         )
         await self._save_artwork(job_id)
         await self.handoffs.auto(job_id)
+        await self.media_servers.trigger_for_job(job_id, published_paths, job["media_type"])
+        self._notify(
+            "job_completed",
+            title=f"Completed: {job['title'] or job['disc_name']}",
+            message=f"Saved to {destination}",
+            job_id=job_id,
+            details={
+                "media_type": job["media_type"],
+                "final_path": str(destination),
+                "paths": published_paths,
+            },
+        )
         await self.broadcast()
 
     def destination_folder(self, job: dict) -> Path:
@@ -1339,7 +1728,7 @@ class RipperService:
                 raise ValueError("The naming template produces duplicate filenames")
             plan.append((title, source, destination))
         # Validate the entire batch before exposing even one file to a library scanner.
-        self.database.update_job(job_id, status="publishing", error="")
+        self._update_job(job_id, status="publishing", error="")
         await self.broadcast()
         for title, source, destination in plan:
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1422,7 +1811,8 @@ class RipperService:
                     if ".openripper-staging" in stage.parts:
                         stage.parent.rmdir()
         common = Path(os.path.commonpath([path.parent for path in published]))
-        self.database.update_job(
+        published_paths = [str(path) for path in published]
+        self._update_job(
             job_id,
             status="complete",
             final_path=str(common),
@@ -1433,17 +1823,32 @@ class RipperService:
         self.database.add_event(
             f"Published {len(published)} file{'s' if len(published) != 1 else ''}",
             job_id=job_id,
-            details={"paths": [str(path) for path in published]},
+            details={"paths": published_paths},
         )
         await self._save_artwork(job_id)
         await self.handoffs.auto(job_id)
+        await self.media_servers.trigger_for_job(job_id, published_paths, job["media_type"])
+        self._notify(
+            "job_completed",
+            title=f"Completed: {job['title'] or job['disc_name']}",
+            message=(
+                f"Published {len(published)} "
+                f"file{'s' if len(published) != 1 else ''} to {common}"
+            ),
+            job_id=job_id,
+            details={
+                "media_type": job["media_type"],
+                "final_path": str(common),
+                "paths": published_paths,
+            },
+        )
         await self.broadcast()
         return self.database.job_detail(job_id) or {}
 
     async def _encode_job(self, job_id: str) -> None:
         job = self.database.job_detail(job_id)
         assert job
-        self.database.update_job(job_id, status="publishing")
+        self._update_job(job_id, status="encoding")
         selected = [t for t in job["titles"] if t["selected"] and t["ripped_path"]]
         for index, title in enumerate(selected):
             if Path(title["ripped_path"]).name.endswith(".encoded.mkv"):
@@ -1460,11 +1865,12 @@ class RipperService:
             async def report(progress: float) -> None:
                 nonlocal last_broadcast
                 clamped = max(0.0, min(1.0, progress))
-                self._telemetry[job_id]["encode_progress"] = clamped
+                if telemetry := self._telemetry.get(job_id):
+                    telemetry["encode_progress"] = clamped
                 now = time.monotonic()
                 if clamped <= 0.0 or clamped >= 1.0 or (now - last_broadcast) >= 0.5:
                     last_broadcast = now
-                    await self.broadcast()
+                    await self.broadcast(telemetry_only=True)
 
             await self.broadcast()
             if self.settings.simulate:
@@ -1488,7 +1894,7 @@ class RipperService:
             try:
                 if telemetry is not None:
                     telemetry["phase"] = "verifying_video"
-                    await self.broadcast()
+                    await self.broadcast(telemetry_only=True)
                 await verify_video(ffmpeg, video)
             finally:
                 if telemetry is not None:
@@ -1570,6 +1976,166 @@ class RipperService:
             status_text=drive_row["status_text"],
         )
 
+    def duplicate_info_for_job(self, job: dict[str, Any]) -> dict[str, Any] | None:
+        if not job or job.get("status") != "needs_review":
+            return None
+        titles = job.get("titles")
+        if titles is not None:
+            if any(item.get("ripped_path") for item in titles):
+                return None
+        else:
+            ripped = self.database.fetchone(
+                "SELECT 1 AS has_ripped FROM titles WHERE job_id=? AND ripped_path<>'' LIMIT 1",
+                (job["id"],),
+            )
+            if ripped:
+                return None
+        events = job.get("events")
+        if events is not None:
+            event = next(
+                (ev for ev in events if ev.get("message") == "Duplicate disc detected"),
+                None,
+            )
+            details = event.get("details") if event else None
+        else:
+            row = self.database.fetchone(
+                """
+                SELECT details FROM events
+                WHERE job_id=? AND message='Duplicate disc detected'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (job["id"],),
+            )
+            details = row["details"] if row else None
+            if isinstance(details, str):
+                with suppress(ValueError):
+                    details = json.loads(details)
+        if isinstance(details, dict) and details.get("duplicate_job_id"):
+            return dict(details)
+        return None
+
+    async def skip_duplicate_job(self, job_id: str, *, eject: bool = True) -> dict[str, Any]:
+        async with self._job_lock(job_id):
+            job = self.database.job_detail(job_id)
+            if not job:
+                raise KeyError(job_id)
+            if job["status"] != "needs_review":
+                raise ValueError("Only jobs awaiting review can be skipped")
+            stage_path = job["stage_path"] or ""
+            if stage_path and ".openripper-staging" in Path(stage_path).parts:
+                self._cleanup_staging(stage_path)
+            self.database.execute("UPDATE titles SET ripped_path='' WHERE job_id=?", (job_id,))
+            self._update_job(
+                job_id,
+                status="cancelled",
+                error="Skipped duplicate disc",
+                completed_at=now_iso(),
+            )
+            self.database.add_event("Skipped duplicate disc", job_id=job_id, level="info")
+            self._seen_drives.add(job["drive_id"])
+            self._media_labels[job["drive_id"]] = job["disc_name"]
+            ejected = False
+            if eject:
+                drive = self.database.fetchone(
+                    "SELECT * FROM drives WHERE id=?", (job["drive_id"],)
+                )
+                if drive and drive["online"] and drive["disc_name"] == job["disc_name"]:
+                    lock = self._drive_lock(job["drive_id"])
+                    if not lock.locked():
+                        async with lock:
+                            active = self.database.fetchone(
+                                """
+                                SELECT id FROM jobs
+                                WHERE drive_id=?
+                                  AND status IN ('scanning','queued','ripping','publishing')
+                                LIMIT 1
+                                """,
+                                (job["drive_id"],),
+                            )
+                            if not active:
+                                try:
+                                    await self.backend.eject(drive["device"])
+                                    ejected = True
+                                    self.database.add_event("Drive ejected", job_id=job_id)
+                                except Exception as exc:
+                                    msg = (
+                                        "Skipped duplicate disc, but the tray could not open: "
+                                        f"{exc}"
+                                    )
+                                    self.database.add_event(
+                                        msg,
+                                        job_id=job_id,
+                                        level="warning",
+                                    )
+        await self.broadcast()
+        return {"status": "skipped", "ejected": ejected}
+
+    async def rerip_duplicate_job(self, job_id: str) -> dict[str, Any]:
+        async with self._job_lock(job_id):
+            job = self.database.job_detail(job_id)
+            if not job:
+                raise KeyError(job_id)
+            if job["status"] != "needs_review":
+                raise ValueError("Only jobs awaiting review can be re-ripped")
+            if any(item["ripped_path"] for item in job["titles"]):
+                raise ValueError("This job already has ripped files; publish or cancel it instead")
+            drive = self._validate_drive_ready_for_job(job)
+            selected_rows = [row for row in job["titles"] if row["selected"]]
+            if not selected_rows:
+                raise ValueError("Select at least one title before re-ripping")
+            selected = [
+                TitleInfo(
+                    index=row["title_index"],
+                    name=row["name"],
+                    duration_seconds=row["duration_seconds"],
+                    size_bytes=row["size_bytes"],
+                    chapters=row["chapters"],
+                    playlist=row["playlist"],
+                    source_filename=row["source_filename"],
+                    selected=True,
+                    segment_map=row.get("segment_map", ""),
+                )
+                for row in selected_rows
+            ]
+            for pending in self.database.fetchall(
+                "SELECT id FROM jobs WHERE drive_id=? AND id<>? AND status='awaiting_start'",
+                (job["drive_id"], job_id),
+            ):
+                self._update_job(pending["id"], status="dismissed", completed_at=now_iso())
+            self._approved_rerips.add(job_id)
+            self._seen_drives.add(drive.id)
+            self._media_labels[drive.id] = drive.disc_name
+            self._update_job(
+                job_id,
+                status="queued",
+                progress=0,
+                error="",
+                completed_at=None,
+            )
+            self.database.add_event("Duplicate re-rip approved", job_id=job_id)
+            task = asyncio.create_task(
+                self._run_approved_rerip(job_id, drive, selected),
+                name=f"rerip-{job_id}",
+            )
+            self._track_task(job_id, task)
+        await self.broadcast()
+        return {"status": "queued", "job_id": job_id}
+
+    async def _run_approved_rerip(
+        self,
+        job_id: str,
+        drive: DriveInfo,
+        selected: list[TitleInfo],
+    ) -> None:
+        try:
+            async with self._drive_lock(drive.id), self._semaphore.slot(job_id):
+                await self._rip(job_id, drive, selected)
+        except asyncio.CancelledError:
+            await self._record_ingest_end(job_id, "cancelled", "Cancelled")
+            raise
+        except Exception as exc:
+            await self._record_ingest_end(job_id, "failed", str(exc))
+
     async def update_metadata(
         self,
         job_id: str,
@@ -1614,7 +2180,7 @@ class RipperService:
                 self._validate_drive_ready_for_job(existing)
             if selected_title_ids is not None:
                 self.database.set_selected_titles(job_id, selected_title_ids)
-            self.database.update_job(
+            self._update_job(
                 job_id,
                 media_type=media_type,
                 title=title.strip(),
@@ -1633,7 +2199,7 @@ class RipperService:
                 )
             self.database.add_event("Metadata confirmed", job_id=job_id)
             if not has_files:
-                self.database.update_job(
+                self._update_job(
                     job_id,
                     stage_path=str(self.staging_folder(existing["drive_id"], media_type, job_id)),
                 )
@@ -1664,11 +2230,13 @@ class RipperService:
         ):
             raise ValueError("Only failed or cancelled jobs can be retried")
         drive = self._validate_drive_ready_for_job(job)
+        if approved:
+            self._approved_rerips.add(job_id)
         for pending in self.database.fetchall(
             "SELECT id FROM jobs WHERE drive_id=? AND id<>? AND status='awaiting_start'",
             (job["drive_id"], job_id),
         ):
-            self.database.update_job(pending["id"], status="dismissed", completed_at=now_iso())
+            self._update_job(pending["id"], status="dismissed", completed_at=now_iso())
         selected_rows = [row for row in job["titles"] if row["selected"]]
         selected = [
             TitleInfo(
@@ -1705,7 +2273,7 @@ class RipperService:
                 manual_media_type = job["media_type"]
         self._seen_drives.add(drive.id)
         self._media_labels[drive.id] = drive.disc_name
-        self.database.update_job(
+        self._update_job(
             job_id,
             status="queued",
             progress=0,
@@ -1731,7 +2299,7 @@ class RipperService:
             async with self._drive_lock(drive.id), self._semaphore.slot(job_id):
                 job = self.database.job_detail(job_id)
                 assert job
-                self.database.update_job(job_id, status="scanning")
+                self._update_job(job_id, status="scanning")
                 titles = await self._scan_disc(job_id, drive.device)
                 self._confirm_libredrive_if_observed(drive)
                 if not titles or fingerprint_disc(drive.disc_name, titles) != job["fingerprint"]:
@@ -1764,6 +2332,24 @@ class RipperService:
             raise KeyError(job_id)
         if job["status"] == "publishing":
             raise ValueError("Files are being published; wait for publication to finish")
+        encode_task = self._encode_tasks.get(job_id)
+        if encode_task:
+            await self._encode_queue.remove(job_id)
+            encode_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await encode_task
+            current = self.database.fetchone(
+                "SELECT status, stage_path FROM jobs WHERE id=?", (job_id,)
+            )
+            if current and current["status"] in {"encoding_queued", "encoding"}:
+                stage_path = current["stage_path"] or ""
+                if stage_path and ".openripper-staging" in Path(stage_path).parts:
+                    self._cleanup_staging(stage_path)
+                    self.database.execute(
+                        "UPDATE titles SET ripped_path='' WHERE job_id=?", (job_id,)
+                    )
+                await self._record_ingest_end(job_id, "cancelled", "Cancelled")
+            return
         task = self._tasks.get(job_id)
         if task:
             task.cancel()
@@ -1790,7 +2376,7 @@ class RipperService:
                     self.database.execute(
                         "UPDATE titles SET ripped_path='' WHERE job_id=?", (job_id,)
                     )
-                self.database.update_job(
+                self._update_job(
                     job_id,
                     status="cancelled",
                     error="Cancelled",
@@ -1799,7 +2385,15 @@ class RipperService:
                 self.database.add_event("Job cancelled", job_id=job_id, level="warning")
             await self.broadcast()
             return
-        self.database.update_job(
+        if job["status"] in {"encoding_queued", "encoding"}:
+            await self._encode_queue.remove(job_id)
+            stage_path = job["stage_path"] or ""
+            if stage_path and ".openripper-staging" in Path(stage_path).parts:
+                self._cleanup_staging(stage_path)
+                self.database.execute(
+                    "UPDATE titles SET ripped_path='' WHERE job_id=?", (job_id,)
+                )
+        self._update_job(
             job_id,
             status="cancelled",
             error="Cancelled",
@@ -1831,21 +2425,48 @@ class RipperService:
         self.database.add_event(f"Opened tray for {drive['name']}")
         await self.broadcast()
 
-    async def broadcast(self) -> None:
+    def telemetry_tick(self) -> dict[str, Any]:
+        encode_snapshot = self._encode_queue.snapshot()
+        jobs: dict[str, dict[str, Any]] = {}
+        for job_id, tel in list(self._telemetry.items()):
+            status, progress = self._live_progress.get(job_id, ("", 0.0))
+            jobs[job_id] = {
+                "status": status,
+                "progress": progress,
+                "telemetry": dict(tel),
+            }
+        return {
+            "type": "telemetry",
+            "runtime": {
+                "version": __version__,
+                "max_concurrent_rips": self.settings.max_concurrent_rips,
+                "slots_in_use": self._semaphore.active,
+                "encode_active": self._encode_queue.active,
+                "encode_limit": self._encode_queue.limit,
+                "encode_waiting": encode_snapshot["waiting_count"],
+                "updated_at": now_iso(),
+            },
+            "jobs": jobs,
+        }
+
+    async def overview_async(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self.overview)
+
+    async def broadcast(self, *, telemetry_only: bool = False) -> None:
         if not self._subscribers:
             return
-        snapshot = self.overview()
+        if telemetry_only:
+            payload = self.telemetry_tick()
+        else:
+            payload = {"type": "snapshot", **await self.overview_async()}
         for queue in list(self._subscribers):
-            if queue.full():
-                with suppress(asyncio.QueueEmpty):
-                    queue.get_nowait()
-            queue.put_nowait(snapshot)
+            _enqueue_subscriber(queue, payload, telemetry_only=telemetry_only)
 
     async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1)
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2)
         self._subscribers.add(queue)
         try:
-            yield self.overview()
+            yield {"type": "snapshot", **await self.overview_async()}
             while True:
                 yield await queue.get()
         finally:
@@ -1853,21 +2474,54 @@ class RipperService:
 
     def overview(self) -> dict[str, Any]:
         snapshot = self.database.overview()
+        if hasattr(self.database, "engine"):
+            with Session(self.database.engine) as session:
+                encode_jobs = [
+                    _model_dict(row)
+                    for row in session.scalars(
+                        select(Job)
+                        .where(Job.status.in_(("encoding_queued", "encoding")))
+                        .order_by(Job.created_at.desc())
+                    ).all()
+                ]
+        else:
+            encode_jobs = []
+        if encode_jobs:
+            active_ids = {job["id"] for job in snapshot["active_jobs"]}
+            encode_ids = {job["id"] for job in encode_jobs}
+            for job in encode_jobs:
+                if job["id"] not in active_ids:
+                    snapshot["active_jobs"].append(job)
+            snapshot["active_jobs"].sort(key=lambda job: job["created_at"], reverse=True)
+            snapshot["history"] = [
+                job for job in snapshot["history"] if job["id"] not in encode_ids
+            ]
+        encode_snapshot = self.encode_queue_snapshot()
         queued = sorted(
             (job for job in snapshot["active_jobs"] if job["status"] == "queued"),
             key=lambda job: job["created_at"],
         )
         positions = {job["id"]: index + 1 for index, job in enumerate(queued)}
         for job in snapshot["active_jobs"]:
-            job["telemetry"] = self._telemetry.get(job["id"], {})
+            job["telemetry"] = dict(self._telemetry.get(job["id"], {}))
             job["queue_position"] = positions.get(job["id"])
+            job["encode_queue_position"] = encode_snapshot["positions"].get(job["id"])
             job["slot_override"] = job["id"] in self._semaphore.active_overrides
             if job["stage_path"] and (job["title"] or self.settings.output_mode == "disc"):
                 job["destination_folder"] = str(self.destination_folder(job))
+            if job["status"] == "needs_review":
+                duplicate_info = self.duplicate_info_for_job(job)
+                if duplicate_info is not None:
+                    job["duplicate_info"] = duplicate_info
+        snapshot["storage"] = self.storage_summary()
+        snapshot["encode_queue"] = encode_snapshot
         snapshot["runtime"] = {
             "version": __version__,
             "max_concurrent_rips": self._semaphore.limit,
             "slots_in_use": self._semaphore.active,
+            "encode_active": self._encode_queue.active,
+            "encode_limit": self._encode_queue.limit,
+            "encode_waiting": encode_snapshot["waiting_count"],
             "slot_override_supported": True,
             "queue_controls_supported": True,
             "slot_overrides_active": len(self._semaphore.active_overrides),

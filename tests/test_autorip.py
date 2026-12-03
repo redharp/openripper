@@ -1,4 +1,5 @@
 import asyncio
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,6 +8,7 @@ import pytest
 from openripper.config import Settings
 from openripper.db import Database
 from openripper.makemkv import DriveInfo, MakeMKVError, SimulationBackend, TitleInfo
+from openripper.metadata import MetadataMatch
 from openripper.service import RipperService
 
 
@@ -52,7 +54,14 @@ def make_service(tmp_path, **overrides):
 
 
 async def finish(service):
-    await asyncio.gather(*list(service._tasks.values()))
+    while True:
+        tasks = [
+            *list(service._tasks.values()),
+            *list(getattr(service, "_encode_tasks", {}).values()),
+        ]
+        if not tasks:
+            break
+        await asyncio.gather(*tasks)
 
 
 @pytest.mark.asyncio
@@ -172,6 +181,11 @@ async def test_cancel_before_queued_task_starts(tmp_path):
 async def test_rip_checks_free_space_before_reading_video(tmp_path, monkeypatch):
     service = make_service(tmp_path)
     service.settings.simulate = False
+    emitted: list[tuple[str, str]] = []
+
+    async def fake_emit(event_name, *, title, message, job_id=None, details=None):
+        emitted.append((event_name, message))
+        return []
 
     async def scan(device):
         return [TitleInfo(index=0, duration_seconds=7200, size_bytes=1_000)]
@@ -181,16 +195,21 @@ async def test_rip_checks_free_space_before_reading_video(tmp_path, monkeypatch)
 
     monkeypatch.setattr("openripper.service.optical_media_labels", lambda **_: {})
     monkeypatch.setattr(
-        "openripper.service.shutil.disk_usage", lambda path: SimpleNamespace(free=100)
+        "openripper.storage.shutil.disk_usage",
+        lambda path: SimpleNamespace(free=100, total=1_000),
     )
+    monkeypatch.setattr(service.notifications, "emit", fake_emit)
     monkeypatch.setattr(service.backend, "scan_disc", scan)
     monkeypatch.setattr(service.backend, "rip_title", rip)
     await service.poll_once()
     await finish(service)
+    if service._notify_tasks:
+        await asyncio.gather(*list(service._notify_tasks))
     job = service.overview()["history"][0]
     assert job["status"] == "failed"
-    assert "No space left" in job["error"]
+    assert "Low disk space" in job["error"]
     assert service.settings.movie_root.as_posix() in job["error"]
+    assert any(event == "storage_warning" and "Low disk space" in msg for event, msg in emitted)
 
 
 @pytest.mark.asyncio
@@ -214,7 +233,7 @@ async def test_rip_reports_preparation_real_writes_and_verification(
     async def sample_soon(tasks, *, timeout):
         return await original_wait(tasks, timeout=min(timeout, 0.01))
 
-    async def capture():
+    async def capture(*, telemetry_only: bool = False):
         for job in service.overview()["active_jobs"]:
             if job["status"] != "ripping":
                 continue
@@ -329,6 +348,15 @@ async def test_disc_folder_uses_label_and_duplicate_preserves_both_rips(tmp_path
     await service.poll_once()
     service.backend.label = "MY_DVD"
     await service.poll_once()
+    await finish(service)
+    # In disc mode too, duplicate discs pause in needs_review until explicitly skipped or re-ripped.
+    (pending_dup,) = service.overview()["active_jobs"]
+    assert pending_dup["status"] == "needs_review"
+    assert pending_dup["error"].startswith("Already ripped as ")
+    assert pending_dup["duplicate_info"]["duplicate_job_id"] == first["id"]
+
+    # Even if explicitly approved for re-rip, existing disc folder is never overwritten.
+    await service.rerip_duplicate_job(pending_dup["id"])
     await finish(service)
     jobs = service.database.overview()["history"]
     assert len(jobs) == 2
@@ -566,16 +594,19 @@ async def test_duplicate_review_retains_titles_for_an_explicit_rerip(tmp_path):
     service = make_service(tmp_path)
     await service.poll_once()
     await finish(service)
+    first = service.database.overview()["history"][0]
     service.settings.output_mode = "library"
     service.backend.label = ""
     await service.poll_once()
     service.backend.label = "MY_DVD"
     await service.poll_once()
     await finish(service)
-    job = service.database.overview()["active_jobs"][0]
+    job = service.overview()["active_jobs"][0]
     detail = service.database.job_detail(job["id"])
     assert detail["status"] == "needs_review"
-    assert "duplicate" in detail["error"]
+    assert detail["error"].startswith("Already ripped as ")
+    assert job["duplicate_info"]["duplicate_job_id"] == first["id"]
+    assert service.duplicate_info_for_job(detail)["duplicate_job_id"] == first["id"]
     assert len(detail["titles"]) == 1
     assert not detail["titles"][0]["ripped_path"]
 
@@ -903,7 +934,7 @@ async def test_rip_phase_messages_stream_without_advancing_progress_before_write
     async def sample_soon(tasks, *, timeout):
         return await original_wait(tasks, timeout=min(timeout, 0.01))
 
-    async def capture():
+    async def capture(*, telemetry_only: bool = False):
         for job in service.overview()["active_jobs"]:
             if job["status"] != "ripping":
                 continue
@@ -958,3 +989,204 @@ async def test_rip_phase_messages_stream_without_advancing_progress_before_write
     assert post_write
     assert any(prog >= 0.35 for prog, _ in post_write)
     assert all("phase" not in t and "phase_message" not in t for _, t in post_write)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_mode", ["library", "disc"])
+async def test_duplicate_disc_skip_and_rerip_flows(tmp_path, monkeypatch, output_mode):
+    service = make_service(
+        tmp_path,
+        output_mode=output_mode,
+        eject_on_success=False,
+        artwork_enabled=False,
+    )
+    ejected_devices: list[str] = []
+    emitted: list[str] = []
+
+    async def fake_eject(device):
+        if service.backend.eject_fails:
+            raise OSError("Tray jammed")
+        ejected_devices.append(device)
+
+    async def fake_emit(event_name, *, title, message, job_id=None, details=None):
+        emitted.append(event_name)
+        return []
+
+    async def fake_metadata(disc_name, titles, *, media_type=None):
+        return MetadataMatch("Blade Runner", 1982, confidence=0.98, source="tmdb")
+
+    monkeypatch.setattr(service.backend, "eject", fake_eject)
+    monkeypatch.setattr(service.notifications, "emit", fake_emit)
+    monkeypatch.setattr(service.metadata, "resolve", fake_metadata)
+
+    # First rip completes normally.
+    await service.poll_once()
+    await finish(service)
+    (first,) = service.overview()["history"]
+    assert first["status"] == "complete", first["error"]
+
+    # Re-insert identical disc -> held in needs_review with duplicate_info, then skipped & ejected.
+    service.backend.label = ""
+    await service.poll_once()
+    service.backend.label = "MY_DVD"
+    await service.poll_once()
+    await finish(service)
+    if service._notify_tasks:
+        await asyncio.gather(*list(service._notify_tasks))
+
+    (dup_skip_job,) = service.overview()["active_jobs"]
+    assert dup_skip_job["status"] == "needs_review"
+    assert dup_skip_job["error"] == "Already ripped as Blade Runner"
+    assert dup_skip_job["duplicate_info"]["duplicate_job_id"] == first["id"]
+    assert dup_skip_job["duplicate_info"]["duplicate_title"] == "Blade Runner"
+    assert dup_skip_job["duplicate_info"]["duplicate_final_path"] == first["final_path"]
+    assert "needs_review" in emitted
+
+    skip_result = await service.skip_duplicate_job(dup_skip_job["id"], eject=True)
+    assert skip_result == {"status": "skipped", "ejected": True}
+    assert ejected_devices == ["/dev/sr0"]
+    skipped = service.database.job_detail(dup_skip_job["id"])
+    assert skipped["status"] == "cancelled"
+    assert skipped["error"] == "Skipped duplicate disc"
+
+    # Re-insert again, remove original folder, and verify explicit re-rip succeeds end-to-end.
+    service.backend.label = ""
+    await service.poll_once()
+    service.backend.label = "MY_DVD"
+    await service.poll_once()
+    await finish(service)
+
+    (dup_rerip_job,) = service.overview()["active_jobs"]
+    assert dup_rerip_job["status"] == "needs_review"
+    shutil.rmtree(Path(first["final_path"]))
+
+    rerip_result = await service.rerip_duplicate_job(dup_rerip_job["id"])
+    assert rerip_result == {"status": "queued", "job_id": dup_rerip_job["id"]}
+    await finish(service)
+
+    reripped = service.database.job_detail(dup_rerip_job["id"])
+    assert reripped["status"] == "complete", reripped["error"]
+    assert Path(reripped["final_path"]).is_dir()
+
+
+@pytest.mark.asyncio
+async def test_decoupled_handbrake_encode_queue_frees_drive_and_supports_controls(
+    tmp_path, monkeypatch
+):
+    service = make_service(
+        tmp_path,
+        output_mode="library",
+        handbrake_enabled=True,
+        handbrake_keep_original=True,
+        max_concurrent_encodes=1,
+        eject_on_success=True,
+        verify_video=False,
+        artwork_enabled=False,
+    )
+    service.settings.simulate = False
+    ejected: list[str] = []
+    emitted: list[tuple[str, str | None]] = []
+    encode_order: list[str] = []
+    encode_started = asyncio.Event()
+    encode_gate = asyncio.Event()
+    encode_telemetry_ticks: list[tuple[bool, float]] = []
+    original_broadcast = service.broadcast
+
+    async def spy_broadcast(*, telemetry_only: bool = False) -> None:
+        if telemetry_only:
+            for tel in service._telemetry.values():
+                if tel.get("phase") == "encoding":
+                    encode_telemetry_ticks.append((True, float(tel.get("encode_progress", 0))))
+        await original_broadcast(telemetry_only=telemetry_only)
+
+    async def fake_eject(device):
+        ejected.append(device)
+
+    async def fake_emit(event_name, *, title, message, job_id=None, details=None):
+        emitted.append((event_name, job_id))
+        return []
+
+    async def fake_metadata(disc_name, titles, *, media_type=None):
+        return MetadataMatch(disc_name.title(), 2024, confidence=0.98, source="tmdb")
+
+    async def fake_encode(source: Path, settings, progress, *, verify=None):
+        encode_order.append(source.parent.name)
+        encode_started.set()
+        await progress(0.25)
+        await encode_gate.wait()
+        await progress(1.0)
+        encoded = source.with_name(f"{source.stem}.encoded.mkv")
+        encoded.write_bytes(b"encoded-video")
+        return encoded
+
+    monkeypatch.setattr("openripper.service.optical_media_labels", lambda **_: {})
+    monkeypatch.setattr("openripper.service.encode", fake_encode)
+    monkeypatch.setattr(service, "broadcast", spy_broadcast)
+    monkeypatch.setattr(service.backend, "eject", fake_eject)
+    monkeypatch.setattr(service.notifications, "emit", fake_emit)
+    monkeypatch.setattr(service.metadata, "resolve", fake_metadata)
+
+    # Disc 1 rips, ejects tray immediately, frees optical drive, and starts encoding in background.
+    service.backend.label = "DISC_ONE"
+    await service.poll_once()
+    await asyncio.gather(*list(service._tasks.values()))
+    await asyncio.wait_for(encode_started.wait(), timeout=2)
+    if service._notify_tasks:
+        await asyncio.gather(*list(service._notify_tasks))
+
+    job1_id = service.database.fetchone("SELECT id FROM jobs WHERE disc_name='DISC_ONE'")["id"]
+    assert ejected == ["/dev/sr0"]
+    assert ("disc_ready_to_swap", job1_id) in emitted
+    assert service._semaphore.active == 0
+    assert not service._drive_lock("drive-test").locked()
+
+    # Disc 2 and Disc 3 can rip immediately on the SAME drive while Disc 1 is still encoding!
+    service.backend.label = "DISC_TWO"
+    await service.poll_once()
+    await asyncio.gather(*list(service._tasks.values()))
+    job2_id = service.database.fetchone("SELECT id FROM jobs WHERE disc_name='DISC_TWO'")["id"]
+
+    service.backend.label = "DISC_THREE"
+    await service.poll_once()
+    await asyncio.gather(*list(service._tasks.values()))
+    job3_id = service.database.fetchone("SELECT id FROM jobs WHERE disc_name='DISC_THREE'")["id"]
+
+    # Give queued encode tasks a tick to register in EncodeQueue.
+    await asyncio.sleep(0)
+    overview = service.overview()
+    active_by_id = {job["id"]: job for job in overview["active_jobs"]}
+    history_ids = {job["id"] for job in overview["history"]}
+    assert {job1_id, job2_id, job3_id}.issubset(active_by_id)
+    assert not ({job1_id, job2_id, job3_id} & history_ids)
+    assert active_by_id[job1_id]["status"] == "encoding"
+    assert active_by_id[job2_id]["status"] == "encoding_queued"
+    assert active_by_id[job3_id]["status"] == "encoding_queued"
+    assert overview["encode_queue"]["active"] == [job1_id]
+    assert overview["encode_queue"]["waiting"] == [job2_id, job3_id]
+    assert overview["runtime"]["encode_active"] == 1
+    assert overview["runtime"]["encode_waiting"] == 2
+    assert overview["runtime"]["encode_limit"] == 1
+
+    # Prioritize job3 ahead of job2, then reorder back to [job2, job3].
+    prio = await service.prioritize_encode_job(job3_id)
+    assert prio["waiting"] == [job3_id, job2_id]
+    reordered = await service.reorder_encode_queue([job2_id, job3_id])
+    assert reordered["waiting"] == [job2_id, job3_id]
+
+    # Cancel waiting encode job3 cleanly and verify staging cleanup.
+    job3_stage = Path(service.database.job_detail(job3_id)["stage_path"])
+    await service.cancel_job(job3_id)
+    assert service.database.job_detail(job3_id)["status"] == "cancelled"
+    assert not job3_stage.exists()
+    assert service.encode_queue_snapshot()["waiting"] == [job2_id]
+
+    # Raise encode limit and release gate; job1 and job2 both finish and publish.
+    await service.set_max_concurrent_encodes(2)
+    assert service.overview()["runtime"]["encode_limit"] == 2
+    encode_gate.set()
+    await finish(service)
+
+    assert service.database.job_detail(job1_id)["status"] == "complete"
+    assert service.database.job_detail(job2_id)["status"] == "complete"
+    assert encode_order == [job1_id, job2_id]
+    assert any(is_tel and prog >= 0.25 for is_tel, prog in encode_telemetry_ticks)

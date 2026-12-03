@@ -1,13 +1,19 @@
 import asyncio
+import errno
+import threading
+from contextlib import aclosing
 from pathlib import Path
 
 import pytest
+from sqlalchemy import event
 from test_autorip import finish, make_service
 
 from openripper.config import Settings
 from openripper.db import Database
 from openripper.makemkv import SimulationBackend, TitleInfo
+from openripper.metadata import MetadataMatch
 from openripper.service import RipperService, stage_bytes
+from openripper.storage import StorageHealthError
 
 
 def test_stage_bytes_counts_growing_mkv_files(tmp_path: Path) -> None:
@@ -421,11 +427,11 @@ async def test_scan_disc_streams_progress_telemetry_and_clears_after_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service = make_service(tmp_path, output_mode="library", review_before_rip=True)
-    snapshots: list[tuple[str, dict]] = []
+    snapshots: list[tuple[str, dict, bool]] = []
 
-    async def capture() -> None:
+    async def capture(*, telemetry_only: bool = False) -> None:
         for job in service.overview()["active_jobs"]:
-            snapshots.append((job["status"], dict(job["telemetry"])))
+            snapshots.append((job["status"], dict(job["telemetry"]), telemetry_only))
 
     async def scan_with_progress(device: str, progress=None):
         assert progress is not None
@@ -440,19 +446,299 @@ async def test_scan_disc_streams_progress_telemetry_and_clears_after_scan(
     await service.poll_once()
     await finish(service)
 
-    scanning_frames = [telemetry for status, telemetry in snapshots if status == "scanning"]
+    scanning_frames = [
+        (telemetry, telemetry_only)
+        for status, telemetry, telemetry_only in snapshots
+        if status == "scanning"
+    ]
     assert any(
         frame.get("phase") == "scanning"
         and frame.get("scan_message") == "Opening Blu-ray disc"
         and frame.get("scan_progress") == 0.0
-        for frame in scanning_frames
+        and telemetry_only
+        for frame, telemetry_only in scanning_frames
     )
     assert any(
         frame.get("phase") == "scanning"
         and frame.get("scan_message") == "Processing title sets"
         and frame.get("scan_progress") == pytest.approx(0.42)
-        for frame in scanning_frames
+        and telemetry_only
+        for frame, telemetry_only in scanning_frames
     )
     (review_job,) = service.overview()["active_jobs"]
     assert review_job["status"] == "needs_review"
     assert review_job["telemetry"] == {}
+
+
+@pytest.mark.asyncio
+async def test_storage_summary_caches_and_invalidates_on_settings_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    drive_override = tmp_path / "dedicated"
+    drive_override.mkdir()
+    service = make_service(
+        tmp_path,
+        output_mode="library",
+        auto_rip=False,
+        min_free_gb=5.0,
+        drive_paths={"drive-test": str(drive_override)},
+    )
+    calls: list[tuple[dict[str, Path], float]] = []
+
+    def fake_summarize(paths: dict[str, Path], *, headroom_gb: float = 0.0) -> dict[str, dict]:
+        calls.append((dict(paths), headroom_gb))
+        return {
+            name: {
+                "path": str(path),
+                "ok": True,
+                "writable": True,
+                "mounted": True,
+                "free_bytes": 100 * 1024**3,
+                "total_bytes": 500 * 1024**3,
+                "required_bytes": 0,
+                "headroom_bytes": int(headroom_gb * 1024**3),
+                "status": "ok",
+                "message": "Healthy",
+            }
+            for name, path in paths.items()
+        }
+
+    monkeypatch.setattr("openripper.service.summarize_destinations", fake_summarize)
+
+    first = service.storage_summary()
+    second = service.storage_summary()
+    assert len(calls) == 1
+    assert set(first) == {"library", "movies", "tv", "drive:drive-test"}
+    assert first == second
+    assert service.overview()["storage"] == first
+    assert len(calls) == 1
+
+    # Changing min_free_gb or destination path immediately invalidates the cache.
+    service.settings.min_free_gb = 25.0
+    updated = service.storage_summary()
+    assert len(calls) == 2
+    assert calls[-1][1] == 25.0
+    assert updated["movies"]["headroom_bytes"] == 25 * 1024**3
+
+
+@pytest.mark.asyncio
+async def test_storage_preflight_blocks_unhealthy_share_and_emits_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = make_service(tmp_path, output_mode="library", min_free_gb=10.0)
+    service.settings.simulate = False
+    emitted: list[tuple[str, str, str | None]] = []
+
+    async def fake_emit(event_name, *, title, message, job_id=None, details=None):
+        emitted.append((event_name, message, job_id))
+        return []
+
+    def fail_preflight(folder, *, required_bytes=0, headroom_gb=0.0, **kwargs):
+        assert headroom_gb == 10.0
+        raise StorageHealthError(
+            errno.EIO,
+            f"Network share (cifs) at {folder} is unreachable: Host is down",
+            str(folder),
+        )
+
+    async def fail_if_ripped(*args):
+        pytest.fail("MakeMKV rip_title should not run when storage pre-flight fails")
+
+    monkeypatch.setattr("openripper.service.optical_media_labels", lambda **_: {})
+    monkeypatch.setattr("openripper.service.preflight_storage", fail_preflight)
+    monkeypatch.setattr(service.notifications, "emit", fake_emit)
+    monkeypatch.setattr(service.backend, "rip_title", fail_if_ripped)
+
+    await service.poll_once()
+    await finish(service)
+    if service._notify_tasks:
+        await asyncio.gather(*list(service._notify_tasks))
+
+    (job,) = service.overview()["history"]
+    assert job["status"] == "failed"
+    assert "unreachable" in job["error"]
+    assert any(
+        name == "storage_warning" and "unreachable" in msg and jid == job["id"]
+        for name, msg, jid in emitted
+    )
+    assert any(name == "rip_failed" and jid == job["id"] for name, _, jid in emitted)
+
+
+@pytest.mark.asyncio
+async def test_telemetry_tick_executes_zero_sql_queries_and_preserves_snapshots(
+    tmp_path: Path,
+) -> None:
+    service = make_service(tmp_path, output_mode="library", auto_rip=False)
+    drive = (await service.backend.list_drives())[0]
+    service.database.upsert_drive(drive.to_dict())
+    job_id = service.queue_drive(drive, hold=True)
+    service._update_job(job_id, status="ripping", progress=0.42)
+    service._telemetry[job_id] = {"title_name": "MainFeature", "bytes_written": 12345}
+
+    sql_count = 0
+
+    def count_sql(*args):
+        nonlocal sql_count
+        sql_count += 1
+
+    event.listen(service.database.engine, "before_cursor_execute", count_sql)
+    try:
+        tick = service.telemetry_tick()
+    finally:
+        event.remove(service.database.engine, "before_cursor_execute", count_sql)
+
+    assert sql_count == 0
+    assert tick["type"] == "telemetry"
+    assert tick["runtime"]["max_concurrent_rips"] == service.settings.max_concurrent_rips
+    assert tick["runtime"]["encode_limit"] == service.settings.max_concurrent_encodes
+    assert tick["runtime"]["encode_active"] == 0
+    assert tick["runtime"]["encode_waiting"] == 0
+    assert tick["jobs"][job_id] == {
+        "status": "ripping",
+        "progress": 0.42,
+        "telemetry": {"title_name": "MainFeature", "bytes_written": 12345},
+    }
+
+    # overview_async runs off the event-loop thread.
+    main_thread = threading.get_ident()
+    observed_threads: list[int] = []
+    original_overview = service.overview
+
+    def tracked_overview():
+        observed_threads.append(threading.get_ident())
+        return original_overview()
+
+    service.overview = tracked_overview  # type: ignore[method-assign]
+    async_snap = await service.overview_async()
+    assert observed_threads and observed_threads[0] != main_thread
+    assert "storage" in async_snap and "encode_queue" in async_snap
+    service.overview = original_overview  # type: ignore[method-assign]
+
+    # Subscriber receives initial snapshot and never drops a queued snapshot for telemetry ticks.
+    async with aclosing(service.subscribe()) as stream:
+        initial = await anext(stream)
+        assert initial["type"] == "snapshot"
+        assert "drives" in initial and "active_jobs" in initial and "storage" in initial
+
+        await service.broadcast(telemetry_only=False)
+        service._telemetry[job_id]["bytes_written"] = 20000
+        await service.broadcast(telemetry_only=True)
+        service._telemetry[job_id]["bytes_written"] = 30000
+        await service.broadcast(telemetry_only=True)
+
+        first_queued = await anext(stream)
+        second_queued = await anext(stream)
+        assert first_queued["type"] == "snapshot"
+        assert second_queued["type"] == "telemetry"
+        assert second_queued["jobs"][job_id]["telemetry"]["bytes_written"] == 30000
+
+
+@pytest.mark.asyncio
+async def test_startup_recovery_handles_interrupted_encoding_jobs(tmp_path: Path) -> None:
+    service = make_service(tmp_path, output_mode="library", auto_rip=False)
+    drive = (await service.backend.list_drives())[0]
+    service.database.upsert_drive(drive.to_dict())
+
+    # Interrupted encoding job with a real staged MKV is preserved for review.
+    stage_with_file = service.staging_folder(drive.id, "movie", "job-enc-keep")
+    stage_with_file.mkdir(parents=True)
+    staged_mkv = stage_with_file / "title00.mkv"
+    staged_mkv.write_bytes(b"ripped movie awaiting encode")
+    service.database.create_job(
+        {
+            "id": "job-enc-keep",
+            "drive_id": drive.id,
+            "disc_name": "ENC_KEEP",
+            "fingerprint": "fp-enc-keep",
+            "title": "Encode Keep",
+            "status": "encoding",
+            "stage_path": str(stage_with_file),
+        }
+    )
+    service.database.replace_titles(
+        "job-enc-keep", [TitleInfo(index=0, selected=True).to_dict()]
+    )
+    service.database.execute(
+        "UPDATE titles SET ripped_path=? WHERE job_id=?", (str(staged_mkv), "job-enc-keep")
+    )
+
+    # Interrupted encoding_queued job whose staged file vanished fails cleanly.
+    stage_missing = service.staging_folder(drive.id, "movie", "job-enc-missing")
+    service.database.create_job(
+        {
+            "id": "job-enc-missing",
+            "drive_id": drive.id,
+            "disc_name": "ENC_MISSING",
+            "fingerprint": "fp-enc-missing",
+            "title": "Encode Missing",
+            "status": "encoding_queued",
+            "stage_path": str(stage_missing),
+        }
+    )
+    service.database.replace_titles(
+        "job-enc-missing", [TitleInfo(index=0, selected=True).to_dict()]
+    )
+
+    await service.start()
+    try:
+        kept = service.database.job_detail("job-enc-keep")
+        assert kept is not None
+        assert kept["status"] == "needs_review"
+        assert "encoding" in kept["error"].lower()
+        assert staged_mkv.read_bytes() == b"ripped movie awaiting encode"
+
+        missing = service.database.job_detail("job-enc-missing")
+        assert missing is not None
+        assert missing["status"] == "failed"
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_mode", ["library", "disc"])
+async def test_media_server_refresh_and_notifications_fire_on_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output_mode: str
+) -> None:
+    service = make_service(
+        tmp_path,
+        output_mode=output_mode,
+        eject_on_success=True,
+        artwork_enabled=False,
+    )
+    refreshes: list[tuple[str, list[str], str]] = []
+    notifications: list[tuple[str, str | None]] = []
+
+    async def fake_trigger(job_id: str, paths: list[str], media_type: str = "movie"):
+        refreshes.append((job_id, list(paths), media_type))
+        return []
+
+    async def fake_emit(event_name, *, title, message, job_id=None, details=None):
+        notifications.append((event_name, job_id))
+        if event_name == "rip_started":
+            raise RuntimeError("simulated webhook bug must never break rip")
+        return []
+
+    async def fake_metadata(disc_name, titles, *, media_type=None):
+        return MetadataMatch("Arrival", 2016, confidence=0.98, source="tmdb")
+
+    monkeypatch.setattr(service.media_servers, "trigger_for_job", fake_trigger)
+    monkeypatch.setattr(service.notifications, "emit", fake_emit)
+    monkeypatch.setattr(service.metadata, "resolve", fake_metadata)
+
+    await service.poll_once()
+    await finish(service)
+    if service._notify_tasks:
+        await asyncio.gather(*list(service._notify_tasks))
+
+    (completed,) = service.overview()["history"]
+    assert completed["status"] == "complete", completed["error"]
+    assert len(refreshes) == 1
+    refresh_job_id, refresh_paths, refresh_media_type = refreshes[0]
+    assert refresh_job_id == completed["id"]
+    assert refresh_media_type == "movie"
+    assert len(refresh_paths) == 1 and Path(refresh_paths[0]).is_file()
+
+    event_names = [name for name, jid in notifications if jid == completed["id"]]
+    assert "rip_started" in event_names
+    assert "job_completed" in event_names
+    assert "disc_ready_to_swap" in event_names
