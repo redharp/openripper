@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-mkdir -p "${HOME}/.MakeMKV" /config/data
+data_dir="${OPENRIPPER_MAKEMKV_DATA_DIR:-/config/data}"
+mkdir -p "${HOME}/.MakeMKV" "$data_dir"
 conf="${HOME}/.MakeMKV/settings.conf"
 tmp="${conf}.tmp.$$"
 
@@ -12,7 +13,7 @@ tmp="${conf}.tmp.$$"
   else
     : > "$tmp"
   fi
-  printf 'app_DataDir = "/config/data"\n' >> "$tmp"
+  printf 'app_DataDir = "%s"\n' "$data_dir" >> "$tmp"
 
   if [ -n "${OPENRIPPER_MAKEMKV_KEY:-}" ]; then
     tmp2="${conf}.tmp2.$$"
@@ -20,6 +21,21 @@ tmp="${conf}.tmp.$$"
     printf 'app_Key = "%s"\n' "$OPENRIPPER_MAKEMKV_KEY" >> "$tmp2"
     mv "$tmp2" "$tmp"
   fi
+
+  case "$(printf '%s' "${OPENRIPPER_MAKEMKV_OFFLINE:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on)
+      tmp3="${conf}.tmp3.$$"
+      grep -vE '^[[:space:]]*app_UpdateEnable[[:space:]]*=' "$tmp" > "$tmp3" || true
+      printf 'app_UpdateEnable = "0"\n' >> "$tmp3"
+      mv "$tmp3" "$tmp"
+      ;;
+    0|false|no|off)
+      tmp3="${conf}.tmp3.$$"
+      grep -vE '^[[:space:]]*app_UpdateEnable[[:space:]]*=' "$tmp" > "$tmp3" || true
+      printf 'app_UpdateEnable = "1"\n' >> "$tmp3"
+      mv "$tmp3" "$tmp"
+      ;;
+  esac
 
   chmod 0600 "$tmp"
   mv "$tmp" "$conf"

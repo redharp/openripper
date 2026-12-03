@@ -108,6 +108,11 @@ class Settings:
     tmdb_token: str | None = field(default=None, repr=False)
     makemkv_bin: str = "makemkvcon"
     makemkv_key: str | None = field(default=None, repr=False)
+    ripper_backend: str = "makemkv"
+    ripper_command: str = ""
+    native_discovery: bool = True
+    rip_open_timeout: int = 600
+    rip_stall_timeout: int = 600
     udev_discovery: bool = True
     compatibility_check: bool = True
     sdf_path: Path = Path("/opt/makemkv/appdata/sdf.bin")
@@ -155,6 +160,16 @@ class Settings:
             raise ValueError("OPENRIPPER_OUTPUT_MODE must be disc or library")
         if self.rip_mode not in {"smart", "main_feature", "all"}:
             raise ValueError("OPENRIPPER_RIP_MODE must be smart, main_feature or all")
+        if self.ripper_backend not in {"makemkv", "command", "simulation"}:
+            raise ValueError("OPENRIPPER_RIPPER_BACKEND must be makemkv, command or simulation")
+        if self.ripper_backend == "command" and not self.ripper_command.strip():
+            raise ValueError(
+                "OPENRIPPER_RIPPER_COMMAND is required when OPENRIPPER_RIPPER_BACKEND=command"
+            )
+        if self.rip_open_timeout < 10:
+            raise ValueError("OPENRIPPER_RIP_OPEN_TIMEOUT must be at least 10 seconds")
+        if self.rip_stall_timeout < 10:
+            raise ValueError("OPENRIPPER_RIP_STALL_TIMEOUT must be at least 10 seconds")
         if self.poll_interval < 1:
             raise ValueError("OPENRIPPER_POLL_INTERVAL must be at least 1 second")
         if not 1 <= self.max_concurrent_rips <= 16:
@@ -307,6 +322,11 @@ class Settings:
             tmdb_token=_env_nonempty("OPENRIPPER_TMDB_TOKEN"),
             makemkv_bin=_env_nonempty("OPENRIPPER_MAKEMKV_BIN", "makemkvcon"),
             makemkv_key=_env_nonempty("OPENRIPPER_MAKEMKV_KEY"),
+            ripper_backend=_env_nonempty("OPENRIPPER_RIPPER_BACKEND", "makemkv").lower(),
+            ripper_command=_env_nonempty("OPENRIPPER_RIPPER_COMMAND", ""),
+            native_discovery=_bool("OPENRIPPER_NATIVE_DISCOVERY", True),
+            rip_open_timeout=int(_env_nonempty("OPENRIPPER_RIP_OPEN_TIMEOUT", "600")),
+            rip_stall_timeout=int(_env_nonempty("OPENRIPPER_RIP_STALL_TIMEOUT", "600")),
             udev_discovery=_bool("OPENRIPPER_UDEV_DISCOVERY", True),
             compatibility_check=_bool("OPENRIPPER_COMPATIBILITY_CHECK", True),
             sdf_path=Path(
