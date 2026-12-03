@@ -495,7 +495,7 @@ def preflight_storage(
     )
     if not health.ok:
         code = errno.ENOSPC if health.status == "low_space" else errno.EIO
-        raise StorageHealthError(code, health.message, str(folder))
+        raise StorageHealthError(code, health.message, folder.as_posix())
     return health
 
 
