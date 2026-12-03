@@ -917,3 +917,50 @@ async def test_abbreviated_and_generic_movie_discs_use_unanimous_feature_title(m
     # Never override an abbreviated label that matches another managed movie.
     movies.append({"id": 8, "title": "TDK", "year": 2008, "runtime": 152})
     assert await resolve_library_movie("TDK_UHD", titles, config) is None
+
+
+@pytest.mark.asyncio
+async def test_consonant_abbreviations_and_volume_typos_use_feature_title(monkeypatch):
+    # Regression: real UHD movie volume labels like UHD_LNGL ("Longlegs"),
+    # OUTBRTEAK ("Outbreak"), and HP_DH1 ("Harry Potter and the Deathly Hallows Part 1")
+    # must resolve from MakeMKV's BDMV feature title instead of keeping raw codes.
+    cases = [
+        ("UHD_LNGL", "Longlegs", 6075, 2024, 101),
+        ("OUTBRTEAK", "Outbreak", 7620, 1995, 127),
+        ("HP_DH1", "Harry Potter and the Deathly Hallows Part 1", 8760, 2010, 146),
+        ("BR2049", "Blade Runner 2049", 9840, 2017, 164),
+    ]
+    movies = [
+        {"id": index + 1, "title": feature, "year": year, "runtime": runtime}
+        for index, (_, feature, _, year, runtime) in enumerate(cases)
+    ]
+    movies.append({"id": 99, "title": "Shrek 3", "year": 2007, "runtime": 93})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        "openripper.arr.httpx.AsyncClient",
+        lambda **kw: original(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=movies)), **kw
+        ),
+    )
+    config = ArrConfig(url="https://radarr.example.test", api_key="test-key")
+
+    for label, feature, duration, year, _ in cases:
+        titles = [TitleInfo(index=0, name=feature, duration_seconds=duration)]
+        offline = await MetadataResolver().resolve(label, titles)
+        assert (offline.title, offline.source) == (feature, "feature title")
+
+        radarr_match = await resolve_library_movie(label, titles, config)
+        assert radarr_match is not None
+        assert (radarr_match.title, radarr_match.year, radarr_match.source) == (
+            feature,
+            year,
+            "radarr",
+        )
+
+    # Conflicting sequel numbers must still be rejected.
+    mismatch_titles = [TitleInfo(index=0, name="Shrek 3", duration_seconds=5580)]
+    assert await resolve_library_movie("SHREK2", mismatch_titles, config) is None
+    offline_mismatch = await MetadataResolver().resolve("SHREK2", mismatch_titles)
+    assert offline_mismatch.title == "Shrek2"
+

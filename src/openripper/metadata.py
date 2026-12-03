@@ -270,29 +270,53 @@ def _unanimous_name(
     return chosen, track_year
 
 
+def _is_ordered_subsequence(needle: str, haystack: str) -> bool:
+    it = iter(haystack)
+    return all(char in it for char in needle)
+
+
 def _is_title_abbreviation(label: str, full_title: str) -> bool:
     abbr = normalized_title(label)
     for suffix in ("uhd", "bdmv", "bdrom", "dvd", "bd", "hd", "4k"):
         if abbr.endswith(suffix) and len(abbr) > len(suffix) + 1:
             abbr = abbr[: -len(suffix)]
             break
-    if len(abbr) < 2 or not abbr.isalpha():
+    if len(abbr) < 2:
         return False
+    # Studio volume labels occasionally carry typos (e.g. OUTBRTEAK -> Outbreak).
+    if _title_similarity(label, full_title) >= 0.82:
+        return True
     words = _normalize_compare_title(full_title).split()
-    if len(words) < 2 or len(abbr) > len(words):
+    if not words:
         return False
-    reachable = {0}
-    for word in words:
-        nxt: set[int] = set()
-        for idx in reachable:
-            if idx < len(abbr) and word[0] == abbr[idx]:
-                nxt.add(idx + 1)
-            if word in ABBREVIATION_STOP_WORDS:
-                nxt.add(idx)
-        reachable = nxt
-        if not reachable:
-            return False
-    return len(abbr) in reachable
+    # Multi-word initialisms (e.g. GOTUHD -> Game of Thrones, TDK_UHD -> The Dark Knight).
+    if len(words) >= 2 and abbr.isalpha() and len(abbr) <= len(words):
+        reachable = {0}
+        for word in words:
+            nxt: set[int] = set()
+            for idx in reachable:
+                if idx < len(abbr) and word[0] == abbr[idx]:
+                    nxt.add(idx + 1)
+                if word in ABBREVIATION_STOP_WORDS:
+                    nxt.add(idx)
+            reachable = nxt
+            if not reachable:
+                break
+        if len(abbr) in reachable:
+            return True
+    # Single-word consonant or compressed abbreviations (e.g. UHD_LNGL -> Longlegs,
+    # BR2049 -> Blade Runner 2049, HP_DH1 -> Harry Potter and the Deathly Hallows Part 1).
+    full_compact = normalized_title(full_title)
+    if len(abbr) < 3 or not full_compact or len(abbr) >= len(full_compact):
+        return False
+    first_non_stop = next((w[0] for w in words if w not in ABBREVIATION_STOP_WORDS), words[0][0])
+    if abbr[0] not in {words[0][0], first_non_stop}:
+        return False
+    abbr_digits = re.findall(r"\d+", abbr)
+    full_digits = re.findall(r"\d+", full_compact)
+    if abbr_digits and abbr_digits != full_digits:
+        return False
+    return _is_ordered_subsequence(abbr, full_compact)
 
 
 def _local_identity(
