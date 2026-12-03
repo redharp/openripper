@@ -8,7 +8,8 @@ import subprocess
 from collections import deque
 from pathlib import Path
 
-from .makemkv import MakeMKVError, process_group_options, stop_process
+from .process import process_group_options, stop_process
+from .ripper import RipperError
 
 
 def parse_presets(output: str) -> list[dict[str, str]]:
@@ -49,7 +50,7 @@ async def list_presets(executable: str) -> dict:
             ),
         )
     except OSError as exc:
-        raise MakeMKVError("HandBrakeCLI could not start to list presets") from exc
+        raise RipperError("HandBrakeCLI could not start to list presets") from exc
     try:
         output, _ = await asyncio.wait_for(process.communicate(), timeout=15)
     except BaseException:
@@ -57,7 +58,7 @@ async def list_presets(executable: str) -> dict:
         raise
     presets = parse_presets(output.decode("utf-8", errors="replace"))
     if process.returncode or not presets:
-        raise MakeMKVError("HandBrakeCLI did not return a usable preset list")
+        raise RipperError("HandBrakeCLI did not return a usable preset list")
     return {
         "available": True,
         "presets": presets,
@@ -96,7 +97,7 @@ async def encode(source: Path, settings, progress, *, verify=None) -> Path:
             **process_group_options(),
         )
     except OSError as exc:
-        raise MakeMKVError("HandBrakeCLI could not start. Original retained.") from exc
+        raise RipperError("HandBrakeCLI could not start. Original retained.") from exc
     tail: deque[str] = deque(maxlen=12)
     try:
         assert process.stdout
@@ -113,7 +114,7 @@ async def encode(source: Path, settings, progress, *, verify=None) -> Path:
             buffer = buffer[-8192:]
         await process.wait()
         if process.returncode or not temporary.is_file() or not temporary.stat().st_size:
-            raise MakeMKVError("HandBrake encoding failed. Original retained.\n" + "\n".join(tail))
+            raise RipperError("HandBrake encoding failed. Original retained.\n" + "\n".join(tail))
         if verify is not None:
             await verify(temporary)
         temporary.rename(destination)

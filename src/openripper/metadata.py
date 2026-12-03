@@ -14,8 +14,8 @@ from pathlib import Path
 import httpx
 
 from .arr import ArrClient, ArrConfig, ArrError, normalized_title, series_title_matches
-from .makemkv import TitleInfo
 from .naming import DISC_SUFFIX, NOISE, title_from_disc_label
+from .ripper import TitleInfo
 
 SEASON_WORDS = {
     word: index

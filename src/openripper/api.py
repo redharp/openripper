@@ -26,13 +26,7 @@ from .config import Settings
 from .db import Database
 from .handbrake import list_presets
 from .integrations import handoff_state
-from .makemkv import (
-    DriveInfo,
-    MakeMKVBackend,
-    MakeMKVError,
-    RipperBackend,
-    SimulationBackend,
-)
+from .makemkv import MakeMKVBackend, SimulationBackend
 from .media_servers import (
     MEDIA_SERVER_PROVIDERS,
     MediaServerClient,
@@ -47,6 +41,7 @@ from .notifications import (
     redact_url,
 )
 from .output import validate_template
+from .ripper import CommandRipperBackend, DriveInfo, RipperBackend, RipperError
 from .service import RipperService
 from .storage import summarize_destinations
 
@@ -232,11 +227,12 @@ def create_app(
     settings = settings or Settings.from_env()
     database = Database(settings.database_url)
     if backend is None:
-        backend = (
-            SimulationBackend()
-            if settings.simulate
-            else MakeMKVBackend(settings.makemkv_bin, settings.sdf_path, settings)
-        )
+        if settings.simulate or settings.ripper_backend == "simulation":
+            backend = SimulationBackend()
+        elif settings.ripper_backend == "command":
+            backend = CommandRipperBackend(settings.ripper_command, settings)
+        else:
+            backend = MakeMKVBackend(settings.makemkv_bin, settings.sdf_path, settings)
     service = RipperService(settings, database, backend)
 
     @asynccontextmanager
@@ -288,7 +284,14 @@ def create_app(
             if settings.database_url.startswith("postgresql")
             else "sqlite",
             "database_ready": database_ready,
-            "discovery": "udev+makemkv" if settings.udev_discovery else "makemkv-polling",
+            "backend": "simulation"
+            if settings.simulate or settings.ripper_backend == "simulation"
+            else settings.ripper_backend,
+            "discovery": (
+                ("udev+native" if settings.udev_discovery else "native-polling")
+                if settings.native_discovery
+                else ("udev+makemkv" if settings.udev_discovery else "makemkv-polling")
+            ),
         }
         return JSONResponse(payload, status_code=200 if database_ready else 503)
 
@@ -632,7 +635,7 @@ def create_app(
     async def handbrake_presets():
         try:
             return await list_presets(settings.handbrake_bin)
-        except (MakeMKVError, TimeoutError):
+        except (RipperError, TimeoutError):
             raise HTTPException(
                 422, "Could not load HandBrake presets. Check the executable path and try again"
             ) from None
@@ -868,7 +871,7 @@ def create_app(
             raise HTTPException(404, "Job not found") from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        except MakeMKVError as exc:
+        except RipperError as exc:
             raise HTTPException(503, str(exc)) from exc
 
     @app.post("/api/jobs/{job_id}/duplicate/rerip", status_code=202)
@@ -1003,7 +1006,7 @@ def create_app(
             raise HTTPException(404, "Drive not found") from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        except MakeMKVError as exc:
+        except RipperError as exc:
             raise HTTPException(503, str(exc)) from exc
         return {"status": "tray_opened"}
 
@@ -1022,7 +1025,7 @@ def create_app(
     ) -> dict[str, str]:
         try:
             await service.poll_once()
-        except MakeMKVError as exc:
+        except RipperError as exc:
             raise HTTPException(503, str(exc)) from exc
         return {"status": "complete"}
 

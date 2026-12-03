@@ -39,17 +39,6 @@ from .episodes import (
 )
 from .handbrake import encode
 from .integrations import Handoffs
-from .makemkv import (
-    DriveInfo,
-    MakeMKVError,
-    RipperBackend,
-    TitleInfo,
-    ambiguous_title_pairs,
-    choose_titles,
-    content_key,
-    fingerprint_disc,
-    unique_titles,
-)
 from .media_servers import MediaServerRefresher
 from .metadata import (
     MetadataResolver,
@@ -62,6 +51,17 @@ from .metadata import (
 from .naming import clean_component, movie_destination, tv_destination
 from .notifications import NotificationDispatcher
 from .output import render_name
+from .ripper import (
+    DriveInfo,
+    RipperBackend,
+    RipperError,
+    TitleInfo,
+    choose_titles,
+    content_key,
+    fingerprint_disc,
+    has_ambiguous_selection,
+    unique_titles,
+)
 from .runtime import EncodeQueue, RipSlots, TransferMeter
 from .storage import StorageHealthError, preflight_storage, summarize_destinations
 
@@ -146,9 +146,10 @@ async def _invoke_scan_disc(scan_fn: Any, device: str, progress: Any) -> list[Ti
 
 def stage_bytes(stage: Path) -> int:
     total = 0
-    for candidate in stage.glob("*.mkv"):
-        with suppress(OSError):
-            total += candidate.stat().st_size
+    for pattern in ("*.mkv", "*.mkv.partial"):
+        for candidate in stage.glob(pattern):
+            with suppress(OSError):
+                total += candidate.stat().st_size
     return total
 
 
@@ -588,8 +589,9 @@ class RipperService:
                     drive.state = active_job["status"]
                     drive.status_text = active_job["status"].replace("_", " ").title()
                 data = drive.to_dict()
+                source_backend = "native" if self.settings.native_discovery else "makemkv"
                 data["discovery_source"] = (
-                    "udev+makemkv" if self.settings.udev_discovery else "makemkv"
+                    f"udev+{source_backend}" if self.settings.udev_discovery else source_backend
                 )
                 data["online"] = True
                 self.database.upsert_drive(data)
@@ -891,7 +893,7 @@ class RipperService:
             titles = await self._scan_disc(job_id, drive.device)
             self._confirm_libredrive_if_observed(drive)
             if not titles:
-                raise MakeMKVError("MakeMKV found no usable titles on the disc")
+                raise RipperError("No usable titles were found on the disc")
             fingerprint = fingerprint_disc(drive.disc_name, titles)
             duplicate = self.database.fetchone(
                 """
@@ -933,7 +935,7 @@ class RipperService:
                 media_type=kind,
             )
             if not selected:
-                raise MakeMKVError("No titles passed the configured selection rules")
+                raise RipperError("No titles passed the configured selection rules")
             unique = unique_titles(titles)
             if (
                 kind == "tv"
@@ -997,8 +999,8 @@ class RipperService:
                 },
             )
             duplicate_review = bool(duplicate) and job_id not in self._approved_rerips
-            uncertain_selection = self.settings.rip_mode != "all" and ambiguous_title_pairs(
-                selected
+            uncertain_selection = self.settings.rip_mode != "all" and has_ambiguous_selection(
+                selected, unique, media_type=kind
             )
             if self.settings.review_before_rip or duplicate_review or uncertain_selection:
                 if duplicate_review:
@@ -1370,7 +1372,7 @@ class RipperService:
                         or not output.is_file()
                         or not output.stat().st_size
                     ):
-                        raise MakeMKVError("Ripping finished without a non-empty MKV")
+                        raise RipperError("Ripping finished without a non-empty MKV")
                     await self._verify_video(output, job_id=job_id)
                 except BaseException:
                     if not rip_task.done():
@@ -1874,7 +1876,7 @@ class RipperService:
 
             await self.broadcast()
             if self.settings.simulate:
-                raise MakeMKVError(
+                raise RipperError(
                     "HandBrake needs a real video; simulation files cannot be encoded"
                 )
             output = await encode(
