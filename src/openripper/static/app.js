@@ -958,6 +958,17 @@ function patchEncodeRow(row, job) {
   }
 }
 
+function jobPhaseCategory(job) {
+  return job.telemetry?.phase === "encoding"
+    ? "encoding"
+    : job.status === "ripping" &&
+        transferPhase(job.telemetry?.phase, job.telemetry?.phase_message)
+      ? "phase"
+      : job.status === "scanning" && scanProgressPercent(job) != null
+        ? "scan_progress"
+        : "normal";
+}
+
 function renderQueue(data) {
   syncClearFailedButtons(data);
   $("#service-notice").hidden = Boolean(data.runtime?.queue_controls_supported);
@@ -1009,15 +1020,7 @@ function renderQueue(data) {
   const detail = (job) =>
     `<button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}" aria-label="Details for ${escapeHtml(titleFor(job))}">Details</button>`;
   const prefs = appState.preferences || {};
-  const phaseCategory = (job) =>
-    job.telemetry?.phase === "encoding"
-      ? "encoding"
-      : job.status === "ripping" &&
-          transferPhase(job.telemetry?.phase, job.telemetry?.phase_message)
-        ? "phase"
-        : job.status === "scanning" && scanProgressPercent(job) != null
-          ? "scan_progress"
-          : "normal";
+  const phaseCategory = jobPhaseCategory;
   const layoutKey =
     !sorted.length && !showEncodeQueue
       ? `empty:${prefs.auto_rip === false}`
@@ -1678,10 +1681,13 @@ function applyTelemetryTick(payload) {
     }
   }
   const jobUpdates = payload.jobs || {};
+  let needsQueueRebuild = false;
   for (const [jobId, patch] of Object.entries(jobUpdates)) {
     const job = overview.active_jobs.find((item) => item.id === jobId);
     if (!job || !patch || typeof patch !== "object") continue;
-    if (patch.status != null) job.status = patch.status;
+    const prevStatus = job.status;
+    const prevPhase = jobPhaseCategory(job);
+    if (patch.status) job.status = patch.status;
     if (typeof patch.progress === "number") job.progress = patch.progress;
     if (patch.telemetry && typeof patch.telemetry === "object") {
       job.telemetry = { ...patch.telemetry };
@@ -1706,14 +1712,28 @@ function applyTelemetryTick(payload) {
         }
       }
     }
-    const escaped = cssEscapeId(jobId);
-    const jobRow = $(`#queue .job-row[data-job="${escaped}"]`);
-    if (jobRow) patchJobRow(jobRow, job, overview);
-    const encodeRow = $(`#queue .encode-row[data-job="${escaped}"]`);
-    if (encodeRow) patchEncodeRow(encodeRow, job);
+    if (job.status !== prevStatus || jobPhaseCategory(job) !== prevPhase) {
+      needsQueueRebuild = true;
+    } else {
+      const escaped = cssEscapeId(jobId);
+      const jobRow = $(`#queue .job-row[data-job="${escaped}"]`);
+      if (jobRow) patchJobRow(jobRow, job, overview);
+      const encodeRow = $(`#queue .encode-row[data-job="${escaped}"]`);
+      if (encodeRow) patchEncodeRow(encodeRow, job);
+    }
+  }
+  if (needsQueueRebuild && typeof renderQueue === "function") {
+    renderQueue(overview);
   }
   renderMetrics(overview);
   if (typeof updateTransferFeedback === "function") updateTransferFeedback();
+  if (
+    appState.detailJobId &&
+    Object.prototype.hasOwnProperty.call(jobUpdates, appState.detailJobId) &&
+    typeof scheduleActivityHydration === "function"
+  ) {
+    scheduleActivityHydration();
+  }
   return true;
 }
 
@@ -2323,9 +2343,15 @@ function updateSettingsLockState(data = appState.overview) {
   const p = appState.preferences;
   if (!p) return;
   const busy = data.active_jobs.some((j) =>
-    ["queued", "ripping", "scanning", "publishing", "needs_review"].includes(
-      j.status,
-    ),
+    [
+      "queued",
+      "ripping",
+      "scanning",
+      "publishing",
+      "needs_review",
+      "encoding",
+      "encoding_queued",
+    ].includes(j.status),
   );
   const supported = p.disc_folder_template != null;
   $("#settings-protected").disabled = busy;

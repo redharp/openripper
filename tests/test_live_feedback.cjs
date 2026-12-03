@@ -422,4 +422,37 @@ assert.equal(
   wsCtx.isDuplicateHold({ status: "needs_review", error: "Already ripped as Dune", progress: 1, titles: [{ ripped_path: "/tmp/a.mkv" }] }),
   false,
 );
+
+// Regression: telemetry ticks transitioning out of opening_title must rebuild #queue
+// (revealing percent/speed/ETA), ignore empty status strings, and refresh open Job Details.
+let queueRebuildCalls = 0;
+let detailHydrateCalls = 0;
+wsCtx.renderQueue = () => {
+  queueRebuildCalls += 1;
+};
+wsCtx.scheduleActivityHydration = () => {
+  detailHydrateCalls += 1;
+};
+wsCtx.appState.detailJobId = "rip-1";
+wsCtx.appState.overview.active_jobs[0].status = "ripping";
+wsCtx.appState.overview.active_jobs[0].telemetry = {
+  phase: "opening_title",
+  phase_message: "Opening Blu-ray disc",
+  bytes_written: 0,
+  bytes_expected: 800000,
+};
+wsCtx.applySocketPayload({
+  type: "telemetry",
+  runtime: { slots_in_use: 2 },
+  jobs: {
+    "rip-1": {
+      status: "",
+      progress: 0.05,
+      telemetry: { bytes_written: 40000, bytes_expected: 800000, bytes_per_second: 14000, seconds_since_write: 0 },
+    },
+  },
+});
+assert.equal(wsCtx.appState.overview.active_jobs[0].status, "ripping", "Empty status string must not wipe job status");
+assert.equal(queueRebuildCalls, 1, "Phase transition out of opening_title must rebuild #queue");
+assert.equal(detailHydrateCalls, 1, "Open detail modal must schedule activity hydration on matching telemetry tick");
 console.log("Slim telemetry ticks, encode queue status, and duplicate detection checks passed");

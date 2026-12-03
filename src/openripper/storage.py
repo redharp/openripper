@@ -434,6 +434,19 @@ def check_storage_health(
         writable = True
     else:
         writable = os.access(probe, os.W_OK) and ("ro" not in active_options)
+        if not writable:
+            return StorageHealth(
+                path=display_path,
+                ok=False,
+                writable=False,
+                mounted=True,
+                free_bytes=free_bytes,
+                total_bytes=total_bytes,
+                required_bytes=req_bytes,
+                headroom_bytes=headroom_bytes,
+                status="unwritable",
+                message=f"Storage path is read-only or not writable ({probe})",
+            )
 
     if needed > 0 and free_bytes < needed:
         return StorageHealth(

@@ -269,3 +269,32 @@ def test_summarize_destinations_skips_write_probes_and_never_raises(tmp_path, mo
     assert summary["broken"]["ok"] is False
     assert summary["broken"]["status"] == "unmounted"
     assert summary["broken"]["mounted"] is False
+
+
+def test_readonly_mount_reports_unwritable_even_without_write_probe(tmp_path, monkeypatch):
+    """Dashboard storage summary (check_writable=False) must flag read-only mounts as unwritable."""
+    readonly_dir = tmp_path / "ReadOnlyShare"
+    readonly_dir.mkdir()
+    mounts_file = tmp_path / "mounts"
+    mounts_file.write_text(
+        f"//nas/media {readonly_dir} cifs ro,relatime 0 0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _path: DiskUsage(total=100 * GIB, used=10 * GIB, free=90 * GIB),
+    )
+
+    health = check_storage_health(
+        readonly_dir,
+        headroom_gb=5.0,
+        check_writable=False,
+        mounts_path=mounts_file,
+    )
+    assert health.ok is False
+    assert health.writable is False
+    assert health.mounted is True
+    assert health.status == "unwritable"
+    assert "read-only" in health.message.lower()
+

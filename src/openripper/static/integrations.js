@@ -133,7 +133,7 @@ async function loadMediaServerSettings() {
         <details><summary>Shared-folder path mapping</summary><p class="field-help">Only needed when ${meta.label} sees your library at a different path than OpenRipper.</p>
         <label class="field"><span>Local path (OpenRipper)</span><input name="local_path" value="${escapeHtml(p.local_path || "")}" placeholder="${meta.localPlaceholder}"></label>
         <label class="field"><span>Remote path (${meta.label})</span><input name="remote_path" value="${escapeHtml(p.remote_path || "")}" placeholder="${meta.remotePlaceholder}"></label></details>
-        <p class="field-help">Credentials stay on this server. Changing the server URL requires re-entering the ${meta.keyLabel.toLowerCase()}.</p>
+        <p class="field-help">Credentials stay on this server. Changing the server URL requires re-entering the ${meta.keyLabel}.</p>
         <div class="arr-actions"><button class="button" type="button" data-media-test>Test connection</button><button class="button button-primary" type="submit">Save ${meta.label}</button></div>
         <p class="arr-feedback field-help" role="status"></p></form>`;
       })
