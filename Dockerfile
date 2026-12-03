@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM jlesage/makemkv:v26.09.2@sha256:bfdddd29c5a9958da3003df1e673de7ad6915c846723449c76196d4ef6ca1ca2 AS makemkv
+FROM jlesage/makemkv:v26.11.2@sha256:7c25be39c11ef58af4bd19f9e5fddc351e03b35f0c6ea1aa8a60aaaadedd5a24 AS makemkv
 
 FROM python:3.14-alpine3.22
 ARG VERSION=0.4.1
