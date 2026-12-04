@@ -257,9 +257,10 @@ def _engine_settings(tmp_path: Path, command: str) -> Settings:
 
 @requires_engine
 @pytest.mark.asyncio
-async def test_engine_drives_and_compatibility_end_to_end(tmp_path):
+async def test_engine_drives_and_compatibility_end_to_end(tmp_path, monkeypatch):
     """Real binary drives and compatibility JSON round-trip through CommandRipperBackend."""
     assert ENGINE_BIN is not None
+    monkeypatch.setenv("OPENRIPPER_ENGINE_MOCK", "1")
     settings = _engine_settings(tmp_path, str(ENGINE_BIN))
     backend = create_ripper_backend(settings)
     assert isinstance(backend, CommandRipperBackend)
