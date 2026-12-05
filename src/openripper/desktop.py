@@ -60,6 +60,27 @@ def is_openripper(url: str) -> bool:
         return False
 
 
+def _discover_engine_binary() -> str | None:
+    names = (
+        ("openripper-engine.exe", "openripper-engine")
+        if sys.platform == "win32"
+        else ("openripper-engine",)
+    )
+    search_dirs: list[Path] = [Path(sys.executable).resolve().parent]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if getattr(sys, "frozen", False) and meipass:
+        search_dirs.append(Path(meipass))
+    for directory in search_dirs:
+        for name in names:
+            candidate = directory / name
+            if candidate.is_file():
+                return str(candidate)
+    for name in names:
+        if found := shutil.which(name):
+            return found
+    return None
+
+
 def desktop_settings(data_dir: Path, *, simulate: bool = False) -> Settings:
     """Use per-user state, independent of the install folder or working directory."""
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -92,6 +113,14 @@ def desktop_settings(data_dir: Path, *, simulate: bool = False) -> Settings:
         for key in defaults:
             if key not in previous:
                 os.environ.pop(key, None)
+    # Apply auto-discovered engine path only when neither env nor saved preferences set one.
+    if (
+        not settings.engine_command
+        and not settings.ripper_command
+        and "OPENRIPPER_ENGINE_COMMAND" not in os.environ
+        and (engine := _discover_engine_binary())
+    ):
+        settings.engine_command = engine
     if simulate:
         # Smoke checks must never touch real hardware, shares, or the user's database.
         settings = Settings(
