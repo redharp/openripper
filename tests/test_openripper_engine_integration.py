@@ -1077,3 +1077,87 @@ def test_api_live_backend_switch_capabilities_healthz_and_drive_init(tmp_path):
         assert client.post("/api/drives/missing/init").status_code == 404
         assert client.post("/api/drives/busy/init").status_code == 409
         assert client.post("/api/drives/err/init").status_code == 503
+
+
+@requires_engine
+@pytest.mark.asyncio
+async def test_service_end_to_end_real_engine_binary_scan_rip_verify_and_publish(tmp_path):
+    """Full RipperService -> OpenRipperEngineBackend -> real Rust binary scan/rip/verify-mkv."""
+    assert ENGINE_BIN is not None
+    bdmv_dir = tmp_path / "REAL_ENGINE_DISC"
+    _write_minimal_unencrypted_bdmv(bdmv_dir)
+    argv_log = tmp_path / "rip-argv.txt"
+    wrapper = _make_executable_script(
+        tmp_path,
+        "real-engine-service-wrapper.py",
+        f"""#!{sys.executable}
+import json, pathlib, subprocess, sys
+if len(sys.argv) > 1 and sys.argv[1] == "drives":
+    print(json.dumps({{"drives": [{{
+        "id": "drive-real-bdmv",
+        "disc_index": 0,
+        "name": "BD-RE LOCAL ENGINE",
+        "device": {str(bdmv_dir)!r},
+        "disc_name": "REAL_ENGINE_DISC",
+        "state": "ready",
+        "status_text": "Disc ready",
+    }}]}}))
+    raise SystemExit(0)
+if len(sys.argv) > 1 and sys.argv[1] == "rip":
+    pathlib.Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+res = subprocess.run([{str(ENGINE_BIN)!r}, *sys.argv[1:]], check=False)
+raise SystemExit(res.returncode)
+""",
+    )
+    settings = Settings(
+        library_root=tmp_path / "library",
+        movie_root=tmp_path / "library" / "Movies",
+        tv_root=tmp_path / "library" / "TV",
+        database_url=f"sqlite:///{tmp_path / 'openripper.db'}",
+        preferences_path=tmp_path / "config" / "openripper.json",
+        ripper_backend="openripper-engine",
+        engine_command=wrapper,
+        output_mode="disc",
+        min_title_seconds=1,
+        auto_rip=True,
+        eject_on_success=False,
+        native_discovery=False,
+        udev_discovery=False,
+        compatibility_check=False,
+        artwork_enabled=False,
+        verify_video=True,
+        ffmpeg_bin="__nonexistent_ffmpeg_for_native_verify_test__",
+        poll_interval=999,
+    )
+    database = Database(settings.database_url)
+    database.initialize()
+    backend = create_ripper_backend(settings)
+    assert isinstance(backend, OpenRipperEngineBackend)
+    service = RipperService(settings, database, backend)
+
+    await service.poll_once()
+    while service._tasks:
+        await asyncio.gather(*list(service._tasks.values()), return_exceptions=True)
+
+    jobs = database.fetchall("SELECT id, status, final_path, error FROM jobs")
+    assert len(jobs) == 1
+    job = database.job_detail(jobs[0]["id"])
+    assert job is not None
+    assert job["status"] == "complete", f"unexpected status/error: {job['status']} {job['error']}"
+    assert job["final_path"]
+    published = list(Path(job["final_path"]).glob("*.mkv"))
+    assert len(published) == 1
+    assert published[0].stat().st_size > 0
+
+    events = job["events"]
+    assert any(event["message"] == "MKV structure verified" for event in events)
+    evidence_event = next(event for event in events if event["message"] == "Title scan evidence")
+    selection_id = evidence_event["details"]["titles"]["0"]["selection_id"]
+    assert len(selection_id) == 64
+
+    import json as _json
+
+    rip_argv = _json.loads(argv_log.read_text(encoding="utf-8"))
+    assert "--expected-selection" in rip_argv
+    assert rip_argv[rip_argv.index("--expected-selection") + 1] == selection_id
+
