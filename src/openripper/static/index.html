@@ -245,6 +245,7 @@
         </div>
         <nav class="settings-nav" aria-label="Settings sections">
           <a href="#settings-queue">Queue &amp; automation</a
+          ><a href="#settings-engine">Ripper engine</a
           ><a href="#settings-files">Files &amp; titles</a
           ><a href="#settings-naming">Folders &amp; naming</a
           ><a href="#settings-drives">Drive destinations</a
@@ -303,6 +304,60 @@
                 queue continue. Turning it on starts discs waiting in the drives.
               </p>
             </div>
+          </section>
+          <section class="settings-section" id="settings-engine">
+            <div>
+              <h2>Ripper engine</h2>
+              <p>
+                Choose which backend scans and rips discs. Backend changes apply
+                to new jobs once active rips finish.
+              </p>
+            </div>
+            <fieldset class="settings-fields advanced-protected">
+              <legend class="sr-only">Ripper engine</legend>
+              <label class="field"
+                ><span>Backend</span
+                ><select id="cfg-ripper_backend" data-setting="ripper_backend">
+                  <option value="openripper-engine">
+                    OpenRipper Engine (native Rust)
+                  </option>
+                  <option value="makemkv">MakeMKV</option>
+                  <option value="command">Custom CLI</option>
+                </select></label
+              >
+              <p id="engine-status" class="field-help" role="status">
+                Checking configured ripper backend…
+              </p>
+              <label class="field"
+                ><span>Engine executable</span
+                ><input
+                  id="cfg-engine_command"
+                  data-setting="engine_command"
+                  placeholder="openripper-engine"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-describedby="engine-command-help"
+              /></label>
+              <p id="engine-command-help" class="field-help">
+                Leave blank to use <code>openripper-engine</code> from PATH or
+                the bundled desktop binary.
+              </p>
+              <label class="field"
+                ><span>Optional KEYDB.cfg path</span
+                ><input
+                  id="cfg-keydb_path"
+                  data-setting="keydb_path"
+                  placeholder="/path/to/KEYDB.cfg"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-describedby="keydb-help"
+              /></label>
+              <p id="keydb-help" class="field-help">
+                Leave blank to auto-discover <code>OPENRIPPER_KEYDB</code>,
+                MakeMKV’s key cache, and standard <code>aacs/KEYDB.cfg</code>
+                paths.
+              </p>
+            </fieldset>
           </section>
           <section class="settings-section" id="settings-files">
             <div>
