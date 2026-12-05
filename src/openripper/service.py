@@ -45,6 +45,7 @@ from .metadata import (
     disc_media_type,
     disc_season,
     disc_title,
+    generic_disc_name,
     resolve_library_movie,
     resolve_library_series,
 )
@@ -75,8 +76,20 @@ ACTIVE_STATUSES = {
     "publishing",
 }
 TERMINAL_STATUSES = {"complete", "failed", "cancelled"}
+ACTIVE_TRANSFER_PHASES = ("reading", "decrypting", "muxing", "finalizing", "ripping")
 DIRECT_RIP_MARKER = ".openripper-in-progress"
 STORAGE_CACHE_TTL_SECONDS = 5.0
+
+
+def _ripper_error(message: str, *, code: str | None = None) -> RipperError:
+    if not code:
+        return RipperError(message)
+    try:
+        return RipperError(message, code=code)
+    except TypeError:
+        exc = RipperError(message)
+        exc.code = code  # type: ignore[attr-defined]
+        return exc
 
 
 def _enqueue_subscriber(
@@ -142,6 +155,40 @@ async def _invoke_scan_disc(scan_fn: Any, device: str, progress: Any) -> list[Ti
     ):
         return await scan_fn(device, progress)
     return await scan_fn(device)
+
+
+async def _invoke_rip_title(
+    rip_fn: Any,
+    device: str,
+    title_index: int,
+    destination: Path,
+    progress: Any,
+    *,
+    expected_selection: str | None = None,
+    keydb_path: str | None = None,
+    on_stats: Any = None,
+) -> Path:
+    """Pass optional engine kwargs only when the backend's rip_title accepts them."""
+    try:
+        params = list(inspect.signature(rip_fn).parameters.values())
+    except (TypeError, ValueError):
+        return await rip_fn(device, title_index, destination, progress)
+    has_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params)
+    accepts = {
+        param.name
+        for param in params
+        if param.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    kwargs: dict[str, Any] = {}
+    for name, value in (
+        ("expected_selection", expected_selection),
+        ("keydb_path", keydb_path),
+        ("on_stats", on_stats),
+    ):
+        if value is not None and (has_var_kw or name in accepts):
+            kwargs[name] = value
+    return await rip_fn(device, title_index, destination, progress, **kwargs)
 
 
 def stage_bytes(stage: Path) -> int:
@@ -213,6 +260,7 @@ class RipperService:
         self._telemetry: dict[str, dict] = {}
         self._live_progress: dict[str, tuple[str, float]] = {}
         self._approved_rerips: set[str] = set()
+        self._selection_ids: dict[str, dict[int, str]] = {}
         self._storage_cache: tuple[float, tuple[Any, ...], dict[str, dict[str, Any]]] | None = None
         self._notify_tasks: set[asyncio.Task[None]] = set()
         self._poll_lock = asyncio.Lock()
@@ -237,8 +285,46 @@ class RipperService:
             if status in TERMINAL_STATUSES or status == "dismissed":
                 self._live_progress.pop(job_id, None)
                 self._approved_rerips.discard(job_id)
+                self._selection_ids.pop(job_id, None)
             else:
                 self._live_progress[job_id] = (status, progress)
+
+    def _capture_selection_ids(self, job_id: str, titles: list[TitleInfo]) -> dict[int, str]:
+        mapping: dict[int, str] = {}
+        for title in titles:
+            selection_id = str(getattr(title, "selection_id", "") or "").strip()
+            if selection_id:
+                mapping[title.index] = selection_id
+        if mapping:
+            self._selection_ids[job_id] = mapping
+        return mapping
+
+    def _selection_id_for(self, job_id: str, title_index: int) -> str | None:
+        cached = self._selection_ids.get(job_id, {}).get(title_index)
+        if cached:
+            return cached
+        row = self.database.fetchone(
+            """
+            SELECT details FROM events
+            WHERE job_id=? AND message='Title scan evidence'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (job_id,),
+        )
+        details = row["details"] if row else None
+        if isinstance(details, str):
+            with suppress(ValueError):
+                details = json.loads(details)
+        if isinstance(details, dict):
+            titles_map = details.get("titles")
+            if isinstance(titles_map, dict):
+                entry = titles_map.get(str(title_index))
+                if isinstance(entry, dict):
+                    selection_id = str(entry.get("selection_id") or "").strip()
+                    if selection_id:
+                        self._selection_ids.setdefault(job_id, {})[title_index] = selection_id
+                        return selection_id
+        return None
 
     def _notify(
         self,
@@ -589,7 +675,9 @@ class RipperService:
                     drive.state = active_job["status"]
                     drive.status_text = active_job["status"].replace("_", " ").title()
                 data = drive.to_dict()
-                source_backend = "native" if self.settings.native_discovery else "makemkv"
+                source_backend = (
+                    "native" if self.settings.native_discovery else self.settings.ripper_backend
+                )
                 data["discovery_source"] = (
                     f"udev+{source_backend}" if self.settings.udev_discovery else source_backend
                 )
@@ -676,6 +764,69 @@ class RipperService:
                 )
         await self.broadcast()
         return self.database.fetchone("SELECT * FROM drives WHERE id=?", (drive_id,)) or {}
+
+    async def init_drive(self, drive_id: str, *, prepare_read: bool = False) -> dict[str, Any]:
+        row = self.database.fetchone("SELECT * FROM drives WHERE id=?", (drive_id,))
+        if not row:
+            raise KeyError(drive_id)
+        init_fn = getattr(self.backend, "init_drive", None)
+        if not callable(init_fn):
+            raise ValueError("Drive initialization requires the openripper-engine backend")
+        lock = self._drive_lock(drive_id)
+        if lock.locked():
+            raise ValueError("The drive has an active operation")
+        async with lock:
+            active = self.database.fetchone(
+                """
+                SELECT id FROM jobs
+                WHERE drive_id=? AND status IN ('scanning','queued','ripping')
+                LIMIT 1
+                """,
+                (drive_id,),
+            )
+            if active:
+                raise ValueError("The drive has an active ingest job")
+            result = await init_fn(row["device"], prepare_read=prepare_read)
+            if not isinstance(result, dict):
+                raise _ripper_error("Drive initialization returned an invalid response")
+            outcome = str(result.get("outcome") or "").strip().lower()
+            firmware_version = str(result.get("firmware") or row["firmware_version"] or "")
+            libredrive_status = (
+                "Active" if outcome in {"activated", "already_active"} else "Supported"
+            )
+            read_setup = bool(result.get("read_setup_completed", False))
+            if outcome == "activated":
+                message = "Runtime drive initialization activated"
+            elif outcome == "already_active":
+                message = "Runtime drive initialization already active"
+            elif outcome == "compatible":
+                message = "Drive compatible with bundled runtime initialization"
+            else:
+                message = f"Drive initialized ({outcome})" if outcome else "Drive initialized"
+            if read_setup:
+                message = f"{message}; read setup completed"
+            self.database.update_drive(
+                drive_id,
+                firmware_version=firmware_version,
+                libredrive_status=libredrive_status,
+                uhd_status="ready",
+                firmware_message=message,
+            )
+            self._compatibility_checked.add(drive_id)
+            self.database.add_event(
+                "Optical drive initialized",
+                details={
+                    "drive_id": drive_id,
+                    "model": str(result.get("model") or row["name"] or ""),
+                    "firmware": firmware_version,
+                    "outcome": outcome,
+                    "payload_submitted": bool(result.get("payload_submitted", False)),
+                    "read_setup_completed": read_setup,
+                },
+            )
+        await self.broadcast()
+        updated = self.database.fetchone("SELECT * FROM drives WHERE id=?", (drive_id,)) or {}
+        return {"drive": updated, "result": result}
 
     def media_root(self, drive_id: str, media_type: str) -> Path:
         override = self.settings.drive_paths.get(drive_id)
@@ -894,6 +1045,15 @@ class RipperService:
             self._confirm_libredrive_if_observed(drive)
             if not titles:
                 raise RipperError("No usable titles were found on the disc")
+            selection_map = self._capture_selection_ids(job_id, titles)
+            metadata_disc_name = drive.disc_name
+            last_name_fn = getattr(self.backend, "last_scan_disc_name", None)
+            if callable(last_name_fn) and generic_disc_name(metadata_disc_name):
+                scanned_name = str(last_name_fn(drive.device) or "").strip()
+                if scanned_name and (
+                    not metadata_disc_name.strip() or not generic_disc_name(scanned_name)
+                ):
+                    metadata_disc_name = scanned_name
             fingerprint = fingerprint_disc(drive.disc_name, titles)
             duplicate = self.database.fetchone(
                 """
@@ -905,7 +1065,9 @@ class RipperService:
                 (fingerprint, job_id),
             )
             self._update_job(job_id, fingerprint=fingerprint)
-            match = await self.metadata.resolve(drive.disc_name, titles, media_type=media_type)
+            match = await self.metadata.resolve(
+                metadata_disc_name, titles, media_type=media_type
+            )
             kind = media_type or match.media_type
             if (
                 self.settings.output_mode == "library"
@@ -915,7 +1077,7 @@ class RipperService:
                     radarr := self.settings.integrations.get("radarr", {})
                 ).get("enabled"):
                     catalog_match = await resolve_library_movie(
-                        drive.disc_name, titles, ArrConfig(**radarr)
+                        metadata_disc_name, titles, ArrConfig(**radarr)
                     )
                     if catalog_match:
                         match = catalog_match
@@ -923,11 +1085,11 @@ class RipperService:
                     sonarr := self.settings.integrations.get("sonarr", {})
                 ).get("enabled"):
                     catalog_match = await resolve_library_series(
-                        drive.disc_name, titles, ArrConfig(**sonarr)
+                        metadata_disc_name, titles, ArrConfig(**sonarr)
                     )
                     if catalog_match:
                         match = catalog_match
-            season = disc_season(drive.disc_name, titles) if kind == "tv" else None
+            season = disc_season(metadata_disc_name, titles) if kind == "tv" else None
             selected = choose_titles(
                 titles,
                 min_seconds=self.settings.min_title_seconds,
@@ -944,7 +1106,7 @@ class RipperService:
             ):
                 for title in unique:
                     if not title.selected and has_explicit_episode(
-                        title.name, season=season, disc_name=drive.disc_name
+                        title.name, season=season, disc_name=metadata_disc_name
                     ):
                         title.selected = True
                         selected.append(title)
@@ -969,13 +1131,15 @@ class RipperService:
             self.database.replace_titles(job_id, [title.to_dict() for title in titles])
 
             canonical = {content_key(t): t.index for t in unique if content_key(t) is not None}
-            evidence = {
-                str(t.index): {
+            evidence: dict[str, dict[str, Any]] = {}
+            for t in titles:
+                entry: dict[str, Any] = {
                     "segment_map": t.segment_map,
                     "duplicate_of": canonical.get(content_key(t)) if t not in unique else None,
                 }
-                for t in titles
-            }
+                if selection_id := selection_map.get(t.index):
+                    entry["selection_id"] = selection_id
+                evidence[str(t.index)] = entry
             self.database.add_event(
                 "Title scan evidence", job_id=job_id, details={"titles": evidence}
             )
@@ -1064,28 +1228,45 @@ class RipperService:
             await self._record_ingest_end(job_id, "cancelled", "Cancelled")
             raise
         except Exception as exc:
-            await self._record_ingest_end(job_id, "failed", str(exc))
+            await self._record_ingest_end(
+                job_id,
+                "failed",
+                str(exc),
+                error_code=str(getattr(exc, "code", None) or "").strip() or None,
+            )
 
-    async def _record_ingest_end(self, job_id: str, status: str, error: str) -> None:
+    async def _record_ingest_end(
+        self,
+        job_id: str,
+        status: str,
+        error: str,
+        *,
+        error_code: str | None = None,
+    ) -> None:
         job = self.database.fetchone(
             "SELECT status, title, disc_name FROM jobs WHERE id=?", (job_id,)
         )
         if job and job["status"] == "complete":
             return
         self._update_job(job_id, status=status, error=error, completed_at=now_iso())
+        event_details = {"error_code": error_code} if error_code else None
         self.database.add_event(
             "Job cancelled" if status == "cancelled" else error,
             job_id=job_id,
             level="warning" if status == "cancelled" else "error",
+            details=event_details,
         )
         if status == "failed":
             label = (job["title"] or job["disc_name"]) if job else job_id
+            notify_details: dict[str, Any] = {"error": error}
+            if error_code:
+                notify_details["error_code"] = error_code
             self._notify(
                 "rip_failed",
                 title=f"Rip failed: {label}",
                 message=error or "Ingest failed",
                 job_id=job_id,
-                details={"error": error},
+                details=notify_details,
             )
         await self.broadcast()
 
@@ -1209,7 +1390,12 @@ class RipperService:
                 await self._record_ingest_end(job_id, "cancelled", "Cancelled")
             raise
         except Exception as exc:
-            await self._record_ingest_end(job_id, "failed", str(exc))
+            await self._record_ingest_end(
+                job_id,
+                "failed",
+                str(exc),
+                error_code=str(getattr(exc, "code", None) or "").strip() or None,
+            )
 
     async def _rip(self, job_id: str, drive: DriveInfo, selected_titles: list[TitleInfo]) -> None:
         current = self.database.job_detail(job_id)
@@ -1286,14 +1472,29 @@ class RipperService:
         )
         meter = TransferMeter(time.monotonic(), stage_bytes(work_dir))
         expected_bytes = sum(title.size_bytes for title in selected_titles)
+        completed_bytes = stage_bytes(work_dir)
         created_files: list[Path] = []
         try:
             for offset, title in enumerate(selected_titles):
                 reported_value = 0.0
                 last_progress_update = 0.0
                 last_overall_rounded = -1.0
+                title_stats: dict[str, Any] = {
+                    "seen": False,
+                    "last_at": time.monotonic(),
+                    "last_broadcast": 0.0,
+                    "last_phase": "",
+                    "bytes_done": 0,
+                    "last_reported_bytes": -1,
+                }
 
-                async def report(value: float, message: str, *, current: int = offset) -> None:
+                async def report(
+                    value: float,
+                    message: str,
+                    *,
+                    current: int = offset,
+                    stats_state: dict[str, Any] = title_stats,
+                ) -> None:
                     nonlocal reported_value, last_progress_update, last_overall_rounded
                     text = str(message or "").strip()
                     if text.startswith("Disc read error"):
@@ -1314,7 +1515,7 @@ class RipperService:
                     if measured <= reported_value:
                         return
                     reported_value = measured
-                    if telemetry := self._telemetry.get(job_id):
+                    if (telemetry := self._telemetry.get(job_id)) and not stats_state["seen"]:
                         telemetry.pop("phase_message", None)
                     overall = (current + reported_value) / len(selected_titles)
                     rounded = round(overall, 3)
@@ -1333,7 +1534,9 @@ class RipperService:
                     await self.broadcast(telemetry_only=True)
 
                 before_mkvs = set(work_dir.glob("*.mkv"))
+                before_partials = set(work_dir.glob("*.mkv.partial"))
                 baseline_bytes = stage_bytes(work_dir)
+                title_base_bytes = max(baseline_bytes, completed_bytes)
                 telemetry = {
                     "title_number": offset + 1,
                     "title_count": len(selected_titles),
@@ -1343,29 +1546,114 @@ class RipperService:
                     telemetry["phase"] = "opening_title"
                 self._telemetry[job_id] = telemetry
                 await self.broadcast()
+
+                async def on_stats(
+                    stats: dict[str, Any],
+                    *,
+                    current_telemetry: dict[str, Any] = telemetry,
+                    base_bytes: int = title_base_bytes,
+                    stats_state: dict[str, Any] = title_stats,
+                ) -> None:
+                    now = time.monotonic()
+                    phase_text = str(stats.get("phase") or "").strip()
+                    raw_bytes_done = stats.get("bytes_done")
+                    raw_total_bytes = stats.get("total_bytes")
+                    raw_bps = stats.get("bytes_per_sec")
+                    raw_eta = stats.get("eta_seconds")
+                    has_byte_metrics = any(
+                        val is not None
+                        for val in (raw_bytes_done, raw_total_bytes, raw_bps, raw_eta)
+                    )
+                    if has_byte_metrics:
+                        first_stats = not stats_state["seen"]
+                        stats_state["seen"] = True
+                        if raw_bytes_done is not None:
+                            bytes_done = max(0, int(raw_bytes_done))
+                            stats_state["bytes_done"] = max(stats_state["bytes_done"], bytes_done)
+                            current_telemetry["bytes_written"] = base_bytes + bytes_done
+                            if first_stats or bytes_done > stats_state["last_reported_bytes"]:
+                                stats_state["last_at"] = now
+                                stats_state["last_reported_bytes"] = bytes_done
+                                current_telemetry["seconds_since_write"] = 0
+                            else:
+                                current_telemetry["seconds_since_write"] = round(
+                                    max(0.0, now - stats_state["last_at"])
+                                )
+                        else:
+                            stats_state["last_at"] = now
+                            current_telemetry["seconds_since_write"] = 0
+                    if raw_total_bytes is not None:
+                        total_bytes = max(0, int(raw_total_bytes))
+                        current_telemetry["bytes_expected"] = (
+                            max(expected_bytes, base_bytes + total_bytes)
+                            if expected_bytes
+                            else base_bytes + total_bytes
+                        )
+                    elif has_byte_metrics and "bytes_expected" not in current_telemetry:
+                        current_telemetry["bytes_expected"] = expected_bytes
+                    if raw_bps is not None:
+                        current_telemetry["bytes_per_second"] = round(float(raw_bps))
+                    if raw_eta is not None:
+                        current_telemetry["eta_seconds"] = round(float(raw_eta))
+                    if phase_text:
+                        current_telemetry["phase_message"] = phase_text
+                    lowered_phase = phase_text.casefold()
+                    active_transfer = (
+                        raw_bytes_done is not None and int(raw_bytes_done) > 0
+                    ) or any(token in lowered_phase for token in ACTIVE_TRANSFER_PHASES)
+                    if active_transfer:
+                        current_telemetry.pop("phase", None)
+                        current_telemetry.pop("read_warning", None)
+                    phase_changed = bool(phase_text) and phase_text != stats_state["last_phase"]
+                    if (
+                        phase_changed
+                        or stats_state["last_broadcast"] == 0.0
+                        or (now - stats_state["last_broadcast"]) >= 0.5
+                    ):
+                        stats_state["last_broadcast"] = now
+                        if phase_text:
+                            stats_state["last_phase"] = phase_text
+                        await self.broadcast(telemetry_only=True)
+
                 previous_attempt_bytes = 0
+                expected_selection = self._selection_id_for(job_id, title.index)
+                keydb_path = str(getattr(self.settings, "keydb_path", "") or "").strip() or None
                 rip_task = asyncio.create_task(
-                    self.backend.rip_title(drive.device, title.index, work_dir, report),
-                    name=f"makemkv-{job_id}-{title.index}",
+                    _invoke_rip_title(
+                        self.backend.rip_title,
+                        drive.device,
+                        title.index,
+                        work_dir,
+                        report,
+                        expected_selection=expected_selection,
+                        keydb_path=keydb_path,
+                        on_stats=on_stats,
+                    ),
+                    name=f"rip-title-{job_id}-{title.index}",
                 )
                 try:
                     while not rip_task.done():
                         await asyncio.wait({rip_task}, timeout=2)
-                        attempt_bytes = max(0, stage_bytes(work_dir) - baseline_bytes)
-                        telemetry.update(
-                            meter.sample(
-                                time.monotonic(), baseline_bytes + attempt_bytes, expected_bytes
+                        if title_stats["seen"]:
+                            telemetry["seconds_since_write"] = round(
+                                max(0.0, time.monotonic() - title_stats["last_at"])
                             )
-                        )
-                        if attempt_bytes > previous_attempt_bytes:
-                            telemetry.pop("phase", None)
-                            telemetry.pop("phase_message", None)
-                            telemetry.pop("read_warning", None)
-                        previous_attempt_bytes = attempt_bytes
-                        if attempt_bytes > 0 and title.size_bytes > 0:
-                            await report(
-                                min(0.995, attempt_bytes / title.size_bytes), "Ripping title"
+                        else:
+                            attempt_bytes = max(0, stage_bytes(work_dir) - baseline_bytes)
+                            telemetry.update(
+                                meter.sample(
+                                    time.monotonic(), baseline_bytes + attempt_bytes, expected_bytes
+                                )
                             )
+                            if attempt_bytes > previous_attempt_bytes:
+                                telemetry.pop("phase", None)
+                                telemetry.pop("phase_message", None)
+                                telemetry.pop("read_warning", None)
+                            previous_attempt_bytes = attempt_bytes
+                            if attempt_bytes > 0 and title.size_bytes > 0:
+                                await report(
+                                    min(0.995, attempt_bytes / title.size_bytes), "Ripping title"
+                                )
                         await self.broadcast(telemetry_only=True)
                     output = await rip_task
                     if (
@@ -1381,11 +1669,19 @@ class RipperService:
                         rip_task.cancel()
                         with suppress(asyncio.CancelledError):
                             await rip_task
-                    for partial in set(work_dir.glob("*.mkv")) - before_mkvs:
+                    for partial in (set(work_dir.glob("*.mkv")) - before_mkvs) | (
+                        set(work_dir.glob("*.mkv.partial")) - before_partials
+                    ):
                         with suppress(OSError):
                             partial.unlink()
                     raise
                 created_files.append(output)
+                output_size = 0
+                with suppress(OSError):
+                    output_size = output.stat().st_size
+                completed_bytes = title_base_bytes + max(
+                    title_stats["bytes_done"], title.size_bytes, output_size
+                )
                 self.database.execute(
                     "UPDATE titles SET ripped_path=? WHERE job_id=? AND title_index=?",
                     (str(output), job_id, title.index),
@@ -1893,16 +2189,54 @@ class RipperService:
     async def _verify_video(self, video: Path, *, job_id: str | None = None) -> None:
         if self.settings.simulate or not self.settings.verify_video:
             return
-        if ffmpeg := shutil.which(self.settings.ffmpeg_bin):
-            telemetry = self._telemetry.get(job_id) if job_id is not None else None
-            try:
-                if telemetry is not None:
-                    telemetry["phase"] = "verifying_video"
-                    await self.broadcast(telemetry_only=True)
+        verify_mkv_fn = getattr(self.backend, "verify_mkv", None)
+        has_verify_mkv = callable(verify_mkv_fn)
+        ffmpeg = shutil.which(self.settings.ffmpeg_bin)
+        if not has_verify_mkv and not ffmpeg:
+            return
+        telemetry = self._telemetry.get(job_id) if job_id is not None else None
+        try:
+            if telemetry is not None:
+                telemetry["phase"] = "verifying_video"
+                await self.broadcast(telemetry_only=True)
+            if has_verify_mkv:
+                report = await verify_mkv_fn(video)
+                if not isinstance(report, dict) or not report.get("passed", False):
+                    issues = report.get("issues", []) if isinstance(report, dict) else []
+                    formatted: list[str] = []
+                    if isinstance(issues, list):
+                        for issue in issues[:5]:
+                            if isinstance(issue, dict):
+                                code = str(issue.get("code") or "issue").strip()
+                                msg = str(issue.get("message") or "").strip()
+                                formatted.append(f"{code}: {msg}" if msg else code)
+                            elif issue:
+                                formatted.append(str(issue))
+                    summary = "; ".join(formatted) or "structural check did not pass"
+                    raise _ripper_error(f"MKV verification failed: {summary}", code="mux_error")
+                if job_id is not None:
+                    tracks = report.get("tracks", [])
+                    track_list = tracks if isinstance(tracks, list) else []
+                    codecs = [
+                        str(track.get("codec_id") or track.get("codec") or "")
+                        for track in track_list
+                        if isinstance(track, dict)
+                        and (track.get("codec_id") or track.get("codec"))
+                    ]
+                    self.database.add_event(
+                        "MKV structure verified",
+                        job_id=job_id,
+                        details={
+                            "file": video.name,
+                            "tracks": len(track_list),
+                            "codecs": codecs,
+                        },
+                    )
+            if ffmpeg:
                 await verify_video(ffmpeg, video)
-            finally:
-                if telemetry is not None:
-                    telemetry.pop("phase", None)
+        finally:
+            if telemetry is not None:
+                telemetry.pop("phase", None)
 
     async def _save_artwork(self, job_id: str) -> None:
         if not self.settings.artwork_enabled:
@@ -2138,7 +2472,12 @@ class RipperService:
             await self._record_ingest_end(job_id, "cancelled", "Cancelled")
             raise
         except Exception as exc:
-            await self._record_ingest_end(job_id, "failed", str(exc))
+            await self._record_ingest_end(
+                job_id,
+                "failed",
+                str(exc),
+                error_code=str(getattr(exc, "code", None) or "").strip() or None,
+            )
 
     async def update_metadata(
         self,
@@ -2311,12 +2650,18 @@ class RipperService:
                         "Insert the original disc before retrying. The scanned titles differ "
                         "from this job, even though the disc label matches."
                     )
+                self._capture_selection_ids(job_id, titles)
                 await self._rip(job_id, drive, selected)
         except asyncio.CancelledError:
             await self._record_ingest_end(job_id, "cancelled", "Cancelled")
             raise
         except Exception as exc:
-            await self._record_ingest_end(job_id, "failed", str(exc))
+            await self._record_ingest_end(
+                job_id,
+                "failed",
+                str(exc),
+                error_code=str(getattr(exc, "code", None) or "").strip() or None,
+            )
 
     async def start_queued_now(self, job_id: str) -> None:
         job = self.database.job_detail(job_id)

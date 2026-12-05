@@ -784,8 +784,25 @@ main {
 }
 .drive-actions {
   display: flex;
-  gap: 10px;
-  margin-top: 5px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 8px;
+}
+.drive-feedback {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+.drive-feedback.ok {
+  color: var(--success);
+  background: var(--success-soft);
+}
+.drive-feedback.error {
+  color: var(--danger);
+  background: var(--danger-soft);
 }
 .destination {
   margin-top: 26px;

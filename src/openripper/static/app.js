@@ -40,6 +40,8 @@ const appState = {
   presetRequest: 0,
   destroyed: false,
   preferences: null,
+  capabilities: null,
+  driveInitFeedback: new Map(),
   settingsBaseline: {
     library_root: "",
     movie_root: "",
@@ -244,10 +246,45 @@ function driveUpgrade(drive) {
   if (!drive.online || drive.uhd_status !== "needs_firmware") return "";
   return `<p class="drive-upgrade">4K UHD needs LibreDrive firmware · <a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">Check flashing support at trev.bot</a></p>`;
 }
+function activeBackendLabel() {
+  const backend =
+    typeof appState !== "undefined"
+      ? appState.capabilities?.ripper_backend ||
+        appState.preferences?.ripper_backend ||
+        ""
+      : "";
+  if (backend === "openripper-engine") return "OpenRipper Engine";
+  if (backend === "makemkv") return "MakeMKV";
+  return "Ripper backend";
+}
+function jobErrorCode(job) {
+  if (!job) return "";
+  if (job.error_code) return String(job.error_code);
+  const events = Array.isArray(job.events) ? job.events : [];
+  for (const event of events) {
+    if (event?.details?.error_code) return String(event.details.error_code);
+  }
+  return "";
+}
 function uhdErrorHint(job) {
-  if (!job?.error || !/LibreDrive compatible|AACS|KEY EXCHANGE/i.test(job.error))
+  if (!job?.error) return "";
+  const text = `${jobErrorCode(job)}\n${job.error}`;
+  if (
+    /\bkey_unavailable\b|no usable MakeMKV cache or KEYDB\.cfg|\bkeydb_invalid\b|local KEYDB must be a regular file/i.test(
+      text,
+    )
+  ) {
     return "";
+  }
   if (driveFor(job)?.uhd_status === "ready") return "";
+  if (
+    /\bunsupported_drive\b|no bundled (?:runtime )?profile|unsupported drive firmware/i.test(
+      text,
+    )
+  ) {
+    return `<p class="error-hint">This drive or firmware does not have a bundled 4K UHD runtime profile. <a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">Check drive &amp; firmware compatibility at trev.bot</a>.</p>`;
+  }
+  if (!/LibreDrive compatible|AACS|KEY EXCHANGE/i.test(text)) return "";
   return `<p class="error-hint">Ripping a 4K UHD disc requires a LibreDrive-enabled drive. <a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">Check drive &amp; firmware compatibility at trev.bot</a>.</p>`;
 }
 function shortDrive(drive) {
@@ -256,38 +293,82 @@ function shortDrive(drive) {
     .replace(/\s+[\d.]+\s+\S+$/, "")
     .replace(/\s+/g, " ");
 }
-function problemCopy(text) {
-  if (/LibreDrive compatible|AACS|KEY EXCHANGE/.test(text))
+function problemCopy(text, errorCode = "") {
+  const message = String(text || "");
+  const haystack = errorCode ? `${errorCode}\n${message}` : message;
+  if (/\bkeydb_invalid\b|local KEYDB must be a regular file/i.test(haystack))
     return [
-      "MakeMKV could not open this disc",
-      "The drive reported a disc protection or compatibility error. Check this disc in MakeMKV before retrying.",
+      "Invalid KEYDB.cfg path",
+      "Check the KEYDB.cfg path in Settings → Ripper engine.",
     ];
-  if (/activation|evaluation|shareware/i.test(text))
+  if (/\bkey_unavailable\b|no usable MakeMKV cache or KEYDB\.cfg/i.test(haystack))
+    return [
+      "Disc key unavailable",
+      "Add a matching KEYDB.cfg path in Settings → Ripper engine or place one in your standard aacs directory.",
+    ];
+  if (
+    /\bstale_selection\b|selected title is no longer available|selected playlist or disc changed/i.test(
+      haystack,
+    )
+  )
+    return [
+      "Disc changed after scan",
+      "Re-scan the disc before starting this rip.",
+    ];
+  if (/\bdrive_busy\b|drive is busy|device or resource busy/i.test(haystack))
+    return [
+      "Drive is busy",
+      "Another process is currently using this optical drive.",
+    ];
+  if (
+    /\bunsupported_drive\b|no bundled (?:runtime )?profile|unsupported drive firmware/i.test(
+      haystack,
+    )
+  )
+    return [
+      "Unsupported drive firmware",
+      "This drive model or firmware does not have a bundled runtime profile.",
+    ];
+  if (/MKV verification failed/i.test(haystack))
+    return [
+      "Output verification failed",
+      "The ripped MKV failed structural checks. Open details for the exact issue.",
+    ];
+  if (/LibreDrive compatible|AACS|KEY EXCHANGE/i.test(haystack)) {
+    const backend = activeBackendLabel();
+    return [
+      `${backend} could not open this disc`,
+      backend === "MakeMKV"
+        ? "The drive reported a disc protection or compatibility error. Check this disc in MakeMKV before retrying."
+        : "The drive reported a disc protection or compatibility error. Check drive readiness and KEYDB.cfg before retrying.",
+    ];
+  }
+  if (/activation|evaluation|shareware/i.test(haystack))
     return [
       "MakeMKV needs activation",
       "Activate MakeMKV on this server, then retry with the original disc inserted.",
     ];
-  if (/Permission|Access is denied/i.test(text))
+  if (/Permission|Access is denied/i.test(haystack))
     return [
       "Destination access denied",
       "Check that the server account can write to this folder or share.",
     ];
-  if (/overwrite/i.test(text))
+  if (/overwrite/i.test(haystack))
     return [
       "Output already exists",
       "Existing files were preserved. Check the destination and staged files before retrying.",
     ];
-  if (/No space|disk full/i.test(text))
+  if (/No space|disk full/i.test(haystack))
     return [
       "Destination is full",
       "Free space on the destination before retrying.",
     ];
-  if (/^(Already ripped|Possible duplicate)/i.test(String(text || "")))
+  if (/^(Already ripped|Possible duplicate)/i.test(message))
     return [
       "Duplicate disc detected",
       "This disc matches a previously completed rip. Choose Skip & eject or Re-rip anyway.",
     ];
-  if (/Interrupted by service restart/i.test(text))
+  if (/Interrupted by service restart/i.test(haystack))
     return [
       "Interrupted by a restart",
       "Reinsert the same disc and retry from the beginning.",
@@ -299,20 +380,36 @@ function problemCopy(text) {
 }
 function conciseEvent(event) {
   return event.level === "error"
-    ? problemCopy(event.message)[0]
+    ? problemCopy(event.message, event.details?.error_code || "")[0]
     : event.message.split("\n")[0];
 }
 function transferPhase(phase, phaseMessage = "") {
+  const backend =
+    typeof activeBackendLabel === "function"
+      ? activeBackendLabel()
+      : "MakeMKV";
   if (phase === "opening_title")
     return {
       label: "Preparing title",
       detail: phaseMessage
-        ? `MakeMKV: ${phaseMessage}`
-        : "MakeMKV is opening the disc",
+        ? `${backend}: ${phaseMessage}`
+        : `${backend} is opening the disc`,
     };
   if (phase === "verifying_video")
     return { label: "Verifying video", detail: "Checking the saved video" };
   return null;
+}
+function enginePhaseCopy(phaseMessage = "") {
+  const raw = String(phaseMessage || "").trim();
+  if (!raw) return "";
+  const map = {
+    preparing: "Preparing optical drive",
+    reading: "Reading disc",
+    decrypting: "Reading & decrypting",
+    muxing: "Reading, decrypting & muxing",
+    finalizing: "Finalizing Matroska",
+  };
+  return map[raw.toLowerCase()] || raw;
 }
 
 function scanProgressPercent(job) {
@@ -442,13 +539,17 @@ function transferActivity(job, snapshotAge) {
       detail: `Server updated ${age}s ago · ${phase.detail}`,
     };
 
+  const phaseCopy = enginePhaseCopy(t.phase_message);
+
   if (t.seconds_since_write == null || !t.bytes_written)
     return {
-      kind: "waiting",
+      kind: phaseCopy ? "working" : "waiting",
 
-      label: "Waiting for data",
+      label: phaseCopy || "Waiting for data",
 
-      detail: `Server updated ${age}s ago · no measured write yet`,
+      detail: phaseCopy
+        ? `Server updated ${age}s ago`
+        : `Server updated ${age}s ago · no measured write yet`,
     };
 
   const since = Math.floor(t.seconds_since_write + age);
@@ -466,7 +567,7 @@ function transferActivity(job, snapshotAge) {
     return {
       kind: "waiting",
 
-      label: "Waiting for data",
+      label: phaseCopy || "Waiting for data",
 
       detail: `Last write ${since}s ago · server updated ${age}s ago`,
     };
@@ -474,7 +575,7 @@ function transferActivity(job, snapshotAge) {
   return {
     kind: "writing",
 
-    label: "Receiving data",
+    label: phaseCopy || "Receiving data",
 
     detail: `Last write ${since < 2 ? "just now" : `${since}s ago`} · server updated ${age}s ago`,
   };
@@ -692,6 +793,12 @@ function renderStorageHealth(data) {
 }
 
 function renderDrives(data) {
+  const driveIds = new Set(data.drives.map((drive) => drive.id));
+  for (const id of appState.driveInitFeedback.keys()) {
+    if (!driveIds.has(id)) appState.driveInitFeedback.delete(id);
+  }
+  const driveInitSupported = Boolean(appState.capabilities?.drive_init_supported);
+  const backendLabel = activeBackendLabel();
   const driveEntries = data.drives.map((drive) => {
     const driveJobs = data.active_jobs.filter(
       (j) =>
@@ -701,24 +808,35 @@ function renderDrives(data) {
     const job =
       driveJobs.find((j) => j.status !== "needs_review") ||
       driveJobs.find((j) => j.disc_name === drive.disc_name);
-    return { drive, job };
+    const driveBusy =
+      job &&
+      ["queued", "scanning", "ripping", "publishing"].includes(job.status);
+    if (driveBusy) appState.driveInitFeedback.delete(drive.id);
+    return { drive, job, driveBusy };
   });
   const signature = JSON.stringify([
     Boolean(data.runtime?.slot_override_supported),
-    driveEntries.map(({ drive, job }) => [
-      drive.id,
-      drive.device,
-      drive.disc_index,
-      drive.disc_name || "",
-      drive.name,
-      drive.online !== false,
-      drive.uhd_status || "",
-      drive.firmware_message || "",
-      job?.id || "",
-      job?.status || "",
-      job ? needsEpisodeMatching(job) : false,
-      job ? isDuplicateHold(job) : false,
-    ]),
+    driveInitSupported,
+    backendLabel,
+    driveEntries.map(({ drive, job }) => {
+      const feedback = appState.driveInitFeedback.get(drive.id);
+      return [
+        drive.id,
+        drive.device,
+        drive.disc_index,
+        drive.disc_name || "",
+        drive.name,
+        drive.online !== false,
+        drive.uhd_status || "",
+        drive.firmware_message || "",
+        job?.id || "",
+        job?.status || "",
+        job ? needsEpisodeMatching(job) : false,
+        job ? isDuplicateHold(job) : false,
+        feedback?.tone || "",
+        feedback?.message || "",
+      ];
+    }),
   ]);
   if (signature === appState.renderedSignatures.drives) return;
   appState.renderedSignatures.drives = signature;
@@ -733,10 +851,7 @@ function renderDrives(data) {
     : "No drives detected";
   $("#drive-grid").innerHTML = driveEntries.length
     ? driveEntries
-        .map(({ drive, job }) => {
-          const driveBusy =
-            job &&
-            ["queued", "scanning", "ripping", "publishing"].includes(job.status);
+        .map(({ drive, job, driveBusy }) => {
           const hasJob =
             job &&
             [
@@ -747,15 +862,27 @@ function renderDrives(data) {
               "publishing",
               "needs_review",
             ].includes(job.status);
+          const canInit =
+            driveInitSupported && drive.online !== false && !driveBusy;
+          const feedback = appState.driveInitFeedback.get(drive.id);
+          const initTitle = drive.disc_name
+            ? "Initialize drive runtime profile and prepare disc read setup"
+            : "Initialize drive runtime profile for optical reads";
+          const initButton = canInit
+            ? `<button class="mini-button" data-action="init-drive" data-drive="${escapeHtml(drive.id)}" title="${escapeHtml(initTitle)}" aria-label="Initialize drive ${escapeHtml(drive.device || drive.disc_index)}: ${escapeHtml(initTitle)}">Initialize drive</button>`
+            : "";
+          const feedbackMarkup = feedback?.message
+            ? `<p class="drive-feedback ${escapeHtml(feedback.tone || "ok")}" role="status">${escapeHtml(feedback.message)}</p>`
+            : "";
 
           const standardHint =
             drive.online && drive.uhd_status === "standard"
               ? `<p class="field-help">Looking to rip 4K UHD? Browse compatible drives at <a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">trev.bot</a>.</p>`
               : "";
-          return `<article class="drive-row" data-drive="${escapeHtml(drive.id)}"><div class="drive-heading"><strong>Drive ${escapeHtml(drive.device || drive.disc_index)}</strong><span class="state-pill ${escapeHtml(job?.status || "")}">${escapeHtml(job ? jobStatus(job) : drive.disc_name ? "Disc loaded" : "Empty")}</span></div><div class="drive-meta-row"><span class="drive-name">${escapeHtml(shortDrive(drive))}</span>${driveCompatBadge(drive)}</div>${driveUpgrade(drive)}<details><summary>Drive details</summary><p>${escapeHtml(drive.name)}</p><p>${escapeHtml(drive.firmware_message || COMPATIBILITY_LABELS[drive.uhd_status] || "Compatibility not checked")}</p>${standardHint}</details><div class="drive-actions">${job?.status === "queued" ? startNowButton(job) : ""}${!hasJob && drive.disc_name ? `<button class="text-button" data-action="rip" data-drive="${escapeHtml(drive.id)}">Rip now</button>` : ""}${!driveBusy ? `<button class="text-button" data-action="eject" data-drive="${escapeHtml(drive.id)}">Open tray</button>` : ""}</div></article>`;
+          return `<article class="drive-row" data-drive="${escapeHtml(drive.id)}"><div class="drive-heading"><strong>Drive ${escapeHtml(drive.device || drive.disc_index)}</strong><span class="state-pill ${escapeHtml(job?.status || "")}">${escapeHtml(job ? jobStatus(job) : drive.disc_name ? "Disc loaded" : "Empty")}</span></div><div class="drive-meta-row"><span class="drive-name">${escapeHtml(shortDrive(drive))}</span>${driveCompatBadge(drive)}</div>${driveUpgrade(drive)}<details><summary>Drive details</summary><p>${escapeHtml(drive.name)}</p><p>${escapeHtml(drive.firmware_message || COMPATIBILITY_LABELS[drive.uhd_status] || "Compatibility not checked")}</p>${standardHint}</details><div class="drive-actions">${job?.status === "queued" ? startNowButton(job) : ""}${!hasJob && drive.disc_name ? `<button class="text-button" data-action="rip" data-drive="${escapeHtml(drive.id)}">Rip now</button>` : ""}${initButton}${!driveBusy ? `<button class="text-button" data-action="eject" data-drive="${escapeHtml(drive.id)}">Open tray</button>` : ""}</div>${feedbackMarkup}</article>`;
         })
         .join("")
-    : `<p class="muted">Connect an optical drive, then refresh. MakeMKV must be able to see it.<br><small>Need a 4K UHD-compatible drive? See tested models at <a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">trev.bot</a>.</small></p>`;
+    : `<p class="muted">Connect an optical drive, then refresh. ${escapeHtml(backendLabel)} must be able to see it.<br><small>Need a 4K UHD-compatible drive? See tested models at <a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">trev.bot</a>.</small></p>`;
 
   expandedDrives.forEach((id) => {
     if (id) {
@@ -1830,6 +1957,11 @@ async function refresh() {
       renderPreferences(preferences);
     } catch {}
   }
+  if (!appState.capabilities) {
+    try {
+      appState.capabilities = await api("/api/capabilities");
+    } catch {}
+  }
   render(overview);
 
   if (appState.socket?.readyState === WebSocket.OPEN)
@@ -1876,7 +2008,7 @@ function renderJobDetail(job) {
       ? { ...job, telemetry: liveJob.telemetry }
       : job;
   const f = jobFeedback(mergedJob),
-    problem = problemCopy(job.error);
+    problem = problemCopy(job.error, jobErrorCode(job));
   const selected = (job.titles || []).filter((t) => t.selected);
   const encoding = job.status === "encoding" || telemetry.phase === "encoding";
   const duplicateHold = isDuplicateHold(job);
@@ -1909,7 +2041,9 @@ function renderJobDetail(job) {
     f.phase?.detail ||
     (job.status === "scanning" && telemetry.scan_message
       ? telemetry.scan_message
-      : "");
+      : job.status === "ripping" && telemetry.phase_message
+        ? enginePhaseCopy(telemetry.phase_message)
+        : "");
 
   const duplicateBlock =
     duplicateInfo || duplicateHold
@@ -2007,8 +2141,51 @@ async function openReview(jobId) {
   $("#review-dialog").showModal();
 }
 
+function formatDriveInitFeedback(payload) {
+  const result = payload?.result || {};
+  const outcome = String(result.outcome || "").toLowerCase();
+  const parts = [];
+  if (outcome === "activated") parts.push("Drive initialized");
+  else if (outcome === "already_active") parts.push("Drive already initialized");
+  else if (outcome === "compatible") parts.push("Drive ready");
+  else parts.push("Drive initialized");
+  if (result.read_setup_completed) parts.push("disc read setup complete");
+  else if (result.firmware) parts.push(`firmware ${result.firmware}`);
+  return `${parts.join(" · ")}.`;
+}
+
 async function performAction(action, target) {
   if (action === "refresh-presets") { await loadHandbrakePresets(); return; }
+  if (action === "init-drive") {
+    const driveId = target.dataset.drive;
+    if (!driveId) return;
+    const drive = appState.overview.drives.find((d) => d.id === driveId);
+    const originalLabel = target.textContent;
+    target.textContent = "Initializing…";
+    appState.driveInitFeedback.delete(driveId);
+    try {
+      const payload = await api(
+        `/api/drives/${encodeURIComponent(driveId)}/init`,
+        {
+          method: "POST",
+          body: JSON.stringify({ prepare_read: Boolean(drive?.disc_name) }),
+        },
+      );
+      const message = formatDriveInitFeedback(payload);
+      appState.driveInitFeedback.set(driveId, { tone: "ok", message });
+      toast(message);
+      await refresh();
+    } catch (error) {
+      const message = error.message || "Drive initialization failed.";
+      appState.driveInitFeedback.set(driveId, { tone: "error", message });
+      appState.renderedSignatures.drives = "";
+      renderDrives(appState.overview);
+      toast(message, "error");
+    } finally {
+      if (target.isConnected) target.textContent = originalLabel;
+    }
+    return;
+  }
   if (action === "start-pending") {
     const job = appState.overview.active_jobs.find(j => j.id === target.dataset.job);
     if (!job) return;
@@ -2246,12 +2423,14 @@ $("#review-form").addEventListener("submit", async (event) => {
 
 async function boot() {
   try {
-    const [health, overview, preferences] = await Promise.all([
+    const [health, overview, preferences, capabilities] = await Promise.all([
       api("/healthz"),
       api("/api/overview"),
       api("/api/settings"),
+      api("/api/capabilities").catch(() => null),
     ]);
     appState.serverVersion = health.version || appState.serverVersion;
+    if (capabilities) appState.capabilities = capabilities;
     renderPreferences(preferences);
     $("#simulation-notice").hidden = !health.simulation;
     $("#footer-library").textContent = health.simulation
@@ -2488,6 +2667,7 @@ $("#settings-form").addEventListener("submit", async (e) => {
     });
     renderPreferences(p);
     syncSettingsRoots(p);
+    await refreshCapabilities();
     $("#settings-feedback").textContent = "Settings saved.";
     await syncAfterAction();
   } catch (err) {
@@ -2570,6 +2750,113 @@ async function loadHandbrakePresets() {
   }
 }
 
+function updateEngineStatus(c = appState.capabilities) {
+  const statusEl = $("#engine-status");
+  const cmdHelpEl = $("#engine-command-help");
+  const selected =
+    $("#cfg-ripper_backend")?.value ||
+    c?.ripper_backend ||
+    appState.preferences?.ripper_backend ||
+    "makemkv";
+  if (cmdHelpEl) {
+    cmdHelpEl.innerHTML =
+      selected === "openripper-engine"
+        ? "Leave blank to use <code>openripper-engine</code> from PATH or the bundled desktop binary."
+        : "Used when OpenRipper Engine is selected. You can configure it before switching.";
+  }
+  if (!statusEl) return;
+  if (!c) {
+    statusEl.textContent = "Checking configured ripper backend…";
+    return;
+  }
+  if (
+    typeof c.engine_available !== "boolean" &&
+    typeof c.makemkv_available !== "boolean"
+  ) {
+    statusEl.textContent =
+      "Backend capability details will appear after the server updates.";
+    return;
+  }
+  const active = c.ripper_backend;
+  const switchNote =
+    active && active !== "simulation" && active !== selected
+      ? " Save settings to switch the active backend."
+      : active === "simulation"
+        ? " Preview simulation mode is currently active."
+        : "";
+  if (selected === "openripper-engine") {
+    const cmd = c.engine_command || "openripper-engine";
+    statusEl.textContent = c.engine_available
+      ? `openripper-engine found at ${cmd}.${switchNote}`
+      : `openripper-engine was not found in PATH${cmd && cmd !== "openripper-engine" ? ` (${cmd})` : ""}. Set an executable path below or install it on this host.${switchNote}`;
+    return;
+  }
+  if (selected === "makemkv") {
+    statusEl.textContent = c.makemkv_available
+      ? `makemkvcon found on this host.${switchNote}`
+      : `makemkvcon was not found in PATH on this host.${switchNote}`;
+    return;
+  }
+  statusEl.textContent = `Uses the custom command configured in OPENRIPPER_RIPPER_COMMAND.${switchNote}`;
+}
+
+function renderCapabilityStatuses(c) {
+  if (!c) return;
+  const artworkStatus = $("#artwork-status");
+  if (artworkStatus) {
+    const posters = c.tmdb_configured
+      ? "TMDB is configured."
+      : "Add a TMDB token for posters.";
+    const thumbnails = c.ffmpeg_available
+      ? "FFmpeg is available for cached dashboard previews."
+      : "Install FFmpeg on the server for cached dashboard previews.";
+    artworkStatus.textContent = `${posters} ${thumbnails}`;
+  }
+  const handbrakeStatus = $("#handbrake-status");
+  if (handbrakeStatus) {
+    handbrakeStatus.textContent = c.handbrake_available
+      ? "Configured HandBrake CLI found on this server."
+      : "Configured HandBrake CLI not found. Install it separately, then set the executable path.";
+  }
+  updateEngineStatus(c);
+}
+
+async function refreshCapabilities() {
+  try {
+    const c = await api("/api/capabilities");
+    const prevDriveInit = Boolean(appState.capabilities?.drive_init_supported);
+    const prevBackend = appState.capabilities?.ripper_backend || "";
+    appState.capabilities = c;
+    renderCapabilityStatuses(c);
+    if (
+      prevDriveInit !== Boolean(c.drive_init_supported) ||
+      prevBackend !== (c.ripper_backend || "")
+    ) {
+      appState.renderedSignatures.drives = "";
+      appState.renderedSignatures.attention = "";
+      appState.renderedSignatures.history = "";
+      if (appState.overview?.drives) {
+        renderDrives(appState.overview);
+        updateTransferFeedback();
+        if (appState.view === "history") renderHistory(appState.overview);
+      }
+    }
+    return c;
+  } catch {
+    const hb = $("#handbrake-status");
+    if (hb) {
+      hb.textContent =
+        "Restart the service after current rips finish to use the new integration settings.";
+    }
+    const engineStatus = $("#engine-status");
+    if (engineStatus) {
+      engineStatus.textContent =
+        "Could not check backend availability. Restart the service if it was recently updated.";
+    }
+    return null;
+  }
+}
+
 function loadAdvancedSettings(p) {
   const preset = $("#cfg-handbrake_preset");
   const savedPreset = p.handbrake_preset || "Fast 1080p30";
@@ -2582,6 +2869,10 @@ function loadAdvancedSettings(p) {
     if (input.dataset.setting === "min_title_seconds")
       value = (value ?? 1200) / 60;
     if (input.dataset.setting === "handbrake_preset") value = savedPreset;
+    if (input.dataset.setting === "ripper_backend") {
+      const allowed = [...input.options].map((o) => o.value);
+      value = allowed.includes(value) ? value : "makemkv";
+    }
     if (input.type === "checkbox") input.checked = Boolean(value);
     else input.value = value ?? "";
   });
@@ -2603,21 +2894,8 @@ function loadAdvancedSettings(p) {
       )
       .join("");
   $("#alert-mode").value = localStorage.getItem("openripper-alerts") || "muted";
-  api("/api/capabilities")
-    .then((c) => {
-      const posters = c.tmdb_configured ? "TMDB is configured." : "Add a TMDB token for posters.";
-      const thumbnails = c.ffmpeg_available
-        ? "FFmpeg is available for cached dashboard previews."
-        : "Install FFmpeg on the server for cached dashboard previews.";
-      $("#artwork-status").textContent = `${posters} ${thumbnails}`;
-      $("#handbrake-status").textContent = c.handbrake_available
-        ? "Configured HandBrake CLI found on this server."
-        : "Configured HandBrake CLI not found. Install it separately, then set the executable path.";
-    })
-    .catch(() => {
-      $("#handbrake-status").textContent =
-        "Restart the service after current rips finish to use the new integration settings.";
-    });
+  updateEngineStatus();
+  refreshCapabilities();
   updateNamingPreview();
 }
 function advancedValues() {
@@ -2668,6 +2946,7 @@ function updateNamingPreview() {
 ["#cfg-movie_name_template", "#cfg-tv_name_template", "#cfg-disc_folder_template"].forEach(
   (selector) => $(selector)?.addEventListener("input", updateNamingPreview),
 );
+$("#cfg-ripper_backend")?.addEventListener("change", () => updateEngineStatus());
 
 // Theme switcher (Auto -> Light -> Dark)
 const THEME_MODES = ["auto", "light", "dark"];
