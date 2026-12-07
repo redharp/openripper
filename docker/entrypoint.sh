@@ -41,6 +41,13 @@ tmp="${conf}.tmp.$$"
   mv "$tmp" "$conf"
 )
 
+# Expose MakeMKV's Docker data_dir key files where openripper-engine auto-discovers them.
+for keyfile in _private_data.tar KEYDB.cfg; do
+  if [ -f "${data_dir}/${keyfile}" ] && [ ! -e "${HOME}/.MakeMKV/${keyfile}" ]; then
+    ln -s "${data_dir}/${keyfile}" "${HOME}/.MakeMKV/${keyfile}"
+  fi
+done
+
 if [ "${1:-}" = "openripper" ]; then
   alembic upgrade head
 fi

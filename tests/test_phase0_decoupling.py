@@ -337,7 +337,7 @@ elif cmd == "compatibility":
         assert resp.status_code == 200
         body = resp.json()
         assert body["backend"] == "command"
-        assert body["discovery"] == "makemkv-polling"
+        assert body["discovery"] == "command-polling"
 
     with pytest.raises(RipperError):
         await CommandRipperBackend(str(tmp_path / "does-not-exist"), settings).scan_disc("/dev/sr0")

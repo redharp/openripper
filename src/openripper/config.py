@@ -110,6 +110,8 @@ class Settings:
     makemkv_key: str | None = field(default=None, repr=False)
     ripper_backend: str = "makemkv"
     ripper_command: str = ""
+    engine_command: str = ""
+    keydb_path: str = ""
     native_discovery: bool = True
     rip_open_timeout: int = 600
     rip_stall_timeout: int = 600
@@ -160,8 +162,14 @@ class Settings:
             raise ValueError("OPENRIPPER_OUTPUT_MODE must be disc or library")
         if self.rip_mode not in {"smart", "main_feature", "all"}:
             raise ValueError("OPENRIPPER_RIP_MODE must be smart, main_feature or all")
-        if self.ripper_backend not in {"makemkv", "command", "simulation"}:
-            raise ValueError("OPENRIPPER_RIPPER_BACKEND must be makemkv, command or simulation")
+        self.ripper_backend = self.ripper_backend.strip().lower()
+        self.engine_command = str(self.engine_command or "").strip()
+        self.keydb_path = str(self.keydb_path or "").strip()
+        if self.ripper_backend not in {"makemkv", "openripper-engine", "command", "simulation"}:
+            raise ValueError(
+                "OPENRIPPER_RIPPER_BACKEND must be makemkv, openripper-engine, command or "
+                "simulation"
+            )
         if self.ripper_backend == "command" and not self.ripper_command.strip():
             raise ValueError(
                 "OPENRIPPER_RIPPER_COMMAND is required when OPENRIPPER_RIPPER_BACKEND=command"
@@ -277,6 +285,13 @@ class Settings:
             **{name: getattr(self, name) for name in ADVANCED_PREFERENCES},
         }
 
+    def resolved_engine_command(self) -> str:
+        return (
+            self.engine_command.strip()
+            or self.ripper_command.strip()
+            or "openripper-engine"
+        )
+
     @property
     def staging_root(self) -> Path:
         return self.library_root / ".openripper-staging"
@@ -324,6 +339,8 @@ class Settings:
             makemkv_key=_env_nonempty("OPENRIPPER_MAKEMKV_KEY"),
             ripper_backend=_env_nonempty("OPENRIPPER_RIPPER_BACKEND", "makemkv").lower(),
             ripper_command=_env_nonempty("OPENRIPPER_RIPPER_COMMAND", ""),
+            engine_command=_env_nonempty("OPENRIPPER_ENGINE_COMMAND", ""),
+            keydb_path=_env_nonempty("OPENRIPPER_KEYDB", ""),
             native_discovery=_bool("OPENRIPPER_NATIVE_DISCOVERY", True),
             rip_open_timeout=int(_env_nonempty("OPENRIPPER_RIP_OPEN_TIMEOUT", "600")),
             rip_stall_timeout=int(_env_nonempty("OPENRIPPER_RIP_STALL_TIMEOUT", "600")),
@@ -373,6 +390,9 @@ class Settings:
                 "rip_mode",
                 "max_concurrent_rips",
             ) + ADVANCED_PREFERENCES:
+                env_vars = _ENV_PREFERENCE_OVERRIDES.get(name, ())
+                if any(_env_nonempty(var) is not None for var in env_vars):
+                    continue
                 if name in preferences and preferences[name] is not None:
                     setattr(settings, name, preferences[name])
             settings.__post_init__()
@@ -493,6 +513,12 @@ class Settings:
         return settings
 
 
+_ENV_PREFERENCE_OVERRIDES: dict[str, tuple[str, ...]] = {
+    "ripper_backend": ("OPENRIPPER_RIPPER_BACKEND",),
+    "engine_command": ("OPENRIPPER_ENGINE_COMMAND", "OPENRIPPER_RIPPER_COMMAND"),
+    "keydb_path": ("OPENRIPPER_KEYDB",),
+}
+
 ADVANCED_PREFERENCES = (
     "review_before_rip",
     "drive_paths",
@@ -512,4 +538,7 @@ ADVANCED_PREFERENCES = (
     "handbrake_keep_original",
     "min_free_gb",
     "max_concurrent_encodes",
+    "ripper_backend",
+    "engine_command",
+    "keydb_path",
 )
