@@ -400,6 +400,21 @@ async def test_engine_real_bdmv_scan_rip_and_verify_mkv_end_to_end(tmp_path):
         await backend.verify_mkv(tmp_path / "does-not-exist.mkv")
 
 
+def test_verify_mkv_timeout_scales_for_uhd_remux_files_and_caps_cleanly(tmp_path):
+    """Regression: 84 GB 4K UHD remuxes over SMB exceeded the old fixed 120s verify-mkv timeout."""
+    from openripper.ripper import VERIFY_MKV_MAX_TIMEOUT, VERIFY_MKV_TIMEOUT, _verify_mkv_timeout
+
+    small = tmp_path / "small.mkv"
+    small.write_bytes(b"\x1a\x45\xdf\xa3")
+    assert VERIFY_MKV_TIMEOUT <= _verify_mkv_timeout(small) < VERIFY_MKV_TIMEOUT + 1.0
+
+    uhd = tmp_path / "uhd-84gb.mkv"
+    with uhd.open("wb") as fh:
+        fh.truncate(84 * 1024 * 1024 * 1024)
+    assert _verify_mkv_timeout(uhd) == float(VERIFY_MKV_MAX_TIMEOUT)
+    assert _verify_mkv_timeout(tmp_path / "missing.mkv") == float(VERIFY_MKV_TIMEOUT)
+
+
 @requires_engine
 @pytest.mark.asyncio
 async def test_engine_cancel_closes_stdin_and_cleans_partial_files(tmp_path):

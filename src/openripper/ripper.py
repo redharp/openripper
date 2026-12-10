@@ -23,7 +23,20 @@ DISCOVERY_TIMEOUT = 30
 COMPATIBILITY_TIMEOUT = 45
 DRIVE_INIT_TIMEOUT = 120
 KEY_CHECK_TIMEOUT = 120
-VERIFY_MKV_TIMEOUT = 120
+VERIFY_MKV_TIMEOUT = 300
+VERIFY_MKV_MAX_TIMEOUT = 3600
+VERIFY_MKV_MIN_BYTES_PER_SECOND = 25 * 1024 * 1024
+
+
+def _verify_mkv_timeout(path: Path) -> float:
+    """Scale MKV verification timeout with file size for large UHD remuxes over NAS."""
+    base = float(VERIFY_MKV_TIMEOUT)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return base
+    scaled = base + (size / VERIFY_MKV_MIN_BYTES_PER_SECOND)
+    return min(float(VERIFY_MKV_MAX_TIMEOUT), scaled) if base <= VERIFY_MKV_MAX_TIMEOUT else base
 DEFAULT_RIP_OPEN_TIMEOUT = 600
 DEFAULT_RIP_STALL_TIMEOUT = 600
 SUBPROCESS_STREAM_LIMIT = 1_048_576
@@ -860,14 +873,15 @@ class CommandRipperBackend:
             raise RipperError(
                 f"Failed to start ripper backend for MKV verification: {exc}"
             ) from exc
+        timeout = _verify_mkv_timeout(path)
         try:
             stdout, stderr = await asyncio.wait_for(
-                process.communicate(), timeout=VERIFY_MKV_TIMEOUT
+                process.communicate(), timeout=timeout
             )
         except TimeoutError as exc:
             await stop_process(process)
             raise RipperError(
-                f"Ripper backend MKV verification timed out after {VERIFY_MKV_TIMEOUT} seconds."
+                f"Ripper backend MKV verification timed out after {int(round(timeout))} seconds."
             ) from exc
         except BaseException:
             await stop_process(process)
