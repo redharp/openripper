@@ -782,6 +782,9 @@ main {
   font-size: 0.77rem;
   overflow-wrap: anywhere;
 }
+.drive-detail-actions {
+  margin-top: 8px;
+}
 .drive-actions {
   display: flex;
   flex-wrap: wrap;

@@ -866,10 +866,10 @@ function renderDrives(data) {
             driveInitSupported && drive.online !== false && !driveBusy;
           const feedback = appState.driveInitFeedback.get(drive.id);
           const initTitle = drive.disc_name
-            ? "Initialize drive runtime profile and prepare disc read setup"
-            : "Initialize drive runtime profile for optical reads";
-          const initButton = canInit
-            ? `<button class="mini-button" data-action="init-drive" data-drive="${escapeHtml(drive.id)}" title="${escapeHtml(initTitle)}" aria-label="Initialize drive ${escapeHtml(drive.device || drive.disc_index)}: ${escapeHtml(initTitle)}">Initialize drive</button>`
+            ? "Drives initialize automatically on rip; click to pre-initialize and prepare disc read setup now"
+            : "Drives initialize automatically on rip; click to pre-initialize manually";
+          const initAction = canInit
+            ? `<div class="drive-detail-actions"><button class="mini-button" data-action="init-drive" data-drive="${escapeHtml(drive.id)}" title="${escapeHtml(initTitle)}" aria-label="Initialize drive ${escapeHtml(drive.device || drive.disc_index)}: ${escapeHtml(initTitle)}">Initialize drive</button></div>`
             : "";
           const feedbackMarkup = feedback?.message
             ? `<p class="drive-feedback ${escapeHtml(feedback.tone || "ok")}" role="status">${escapeHtml(feedback.message)}</p>`
@@ -879,7 +879,7 @@ function renderDrives(data) {
             drive.online && drive.uhd_status === "standard"
               ? `<p class="field-help">Looking to rip 4K UHD? Browse compatible drives at <a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">trev.bot</a>.</p>`
               : "";
-          return `<article class="drive-row" data-drive="${escapeHtml(drive.id)}"><div class="drive-heading"><strong>Drive ${escapeHtml(drive.device || drive.disc_index)}</strong><span class="state-pill ${escapeHtml(job?.status || "")}">${escapeHtml(job ? jobStatus(job) : drive.disc_name ? "Disc loaded" : "Empty")}</span></div><div class="drive-meta-row"><span class="drive-name">${escapeHtml(shortDrive(drive))}</span>${driveCompatBadge(drive)}</div>${driveUpgrade(drive)}<details><summary>Drive details</summary><p>${escapeHtml(drive.name)}</p><p>${escapeHtml(drive.firmware_message || COMPATIBILITY_LABELS[drive.uhd_status] || "Compatibility not checked")}</p>${standardHint}</details><div class="drive-actions">${job?.status === "queued" ? startNowButton(job) : ""}${!hasJob && drive.disc_name ? `<button class="text-button" data-action="rip" data-drive="${escapeHtml(drive.id)}">Rip now</button>` : ""}${initButton}${!driveBusy ? `<button class="text-button" data-action="eject" data-drive="${escapeHtml(drive.id)}">Open tray</button>` : ""}</div>${feedbackMarkup}</article>`;
+          return `<article class="drive-row" data-drive="${escapeHtml(drive.id)}"><div class="drive-heading"><strong>Drive ${escapeHtml(drive.device || drive.disc_index)}</strong><span class="state-pill ${escapeHtml(job?.status || "")}">${escapeHtml(job ? jobStatus(job) : drive.disc_name ? "Disc loaded" : "Empty")}</span></div><div class="drive-meta-row"><span class="drive-name">${escapeHtml(shortDrive(drive))}</span>${driveCompatBadge(drive)}</div>${driveUpgrade(drive)}<details><summary>Drive details</summary><p>${escapeHtml(drive.name)}</p><p>${escapeHtml(drive.firmware_message || COMPATIBILITY_LABELS[drive.uhd_status] || "Compatibility not checked")}</p>${standardHint}${initAction}</details><div class="drive-actions">${job?.status === "queued" ? startNowButton(job) : ""}${!hasJob && drive.disc_name ? `<button class="text-button" data-action="rip" data-drive="${escapeHtml(drive.id)}">Rip now</button>` : ""}${!driveBusy ? `<button class="text-button" data-action="eject" data-drive="${escapeHtml(drive.id)}">Open tray</button>` : ""}</div>${feedbackMarkup}</article>`;
         })
         .join("")
     : `<p class="muted">Connect an optical drive, then refresh. ${escapeHtml(backendLabel)} must be able to see it.<br><small>Need a 4K UHD-compatible drive? See tested models at <a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">trev.bot</a>.</small></p>`;
