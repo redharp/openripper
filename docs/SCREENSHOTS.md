@@ -1,17 +1,24 @@
 # OpenRipper screenshots
 
-These browser captures show the dashboard in Chromium. The queue uses fictional
-titles and simulated transfers. The settings screens come from a local Docker
-build running the public UVRIP executable without a physical drive.
+These Chromium captures show the running app. The [three-drive demo](../README.md#try-it-without-a-drive)
+uses original artwork, fictional titles and simulated transfers. The settings
+screens come from a local Docker build running the public UVRIP executable.
 
 ## Rip queue
 
-Monitor two transfers while a third disc waits for a slot. The write indicator
-uses observed progress. The destination meters show how much space is in use.
+Select a second film to follow its progress. Both drives keep working.
+Select the large disc or **Details** to inspect the current title and output path.
 
-![Two active rips and one waiting disc](screenshots/rip-queue.jpg)
+![Afterlight in focus with two other Blu-rays in the queue](screenshots/rip-queue.jpg)
 
-[Dark appearance](screenshots/rip-queue-dark.png) · [Phone layout](screenshots/rip-queue-mobile.png)
+[Northbound in focus](screenshots/rip-queue-dark.png) · [Light appearance](screenshots/rip-queue-light.jpg) · [Phone layout](screenshots/rip-queue-mobile.png)
+
+## Before inserting a disc
+
+The metallic disc also appears when artwork is unavailable. **Drives** opens
+hardware details, tray controls and destination storage.
+
+![A connected drive awaiting a Blu-ray](screenshots/ready.png)
 
 ## Check UVRIP
 

@@ -5,8 +5,10 @@ import errno
 import os
 import re
 import tempfile
+import time
+from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -545,9 +547,68 @@ async def resolve_library_series(
     )
 
 
+@dataclass(slots=True)
+class _DiscArt:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    path: str = ""
+    jpeg: bytes | None = None
+    retry_at: float = 0
+
+
 class MetadataResolver:
     def __init__(self, tmdb_token: str | None = None):
         self.tmdb_token = tmdb_token
+        self._backdrops: OrderedDict[tuple[str, int, str], _DiscArt] = OrderedDict()
+
+    def _disc_art(self, title: str, year: int, kind: str) -> _DiscArt:
+        key = (title.strip().casefold(), year, kind)
+        if key in self._backdrops:
+            self._backdrops.move_to_end(key)
+            return self._backdrops[key]
+        # Up to 16 concurrent rips. Keep dashboard art out of the media library.
+        if len(self._backdrops) >= 16:
+            self._backdrops.popitem(last=False)
+        entry = _DiscArt()
+        self._backdrops[key] = entry
+        return entry
+
+    async def disc_art(self, title: str, year: int, kind: str) -> bytes | None:
+        """Fetch only on dashboard demand. Concurrent viewers share one download."""
+        if not self.tmdb_token or not title.strip() or not year or kind not in {"movie", "tv"}:
+            return None
+        entry = self._disc_art(title, year, kind)
+        async with entry.lock:
+            if entry.jpeg or entry.retry_at > time.monotonic():
+                return entry.jpeg
+            try:
+                async with asyncio.timeout(8), httpx.AsyncClient(timeout=5) as client:
+                    if not entry.path:
+                        # Manual edits, library matches and restarts lack the original
+                        # TMDB search result. Only an exact identity populates this entry.
+                        await self._search_tmdb(client, title, year, kind)
+                    if entry.path:
+                        entry.jpeg = await self._download_backdrop(client, entry.path)
+            except (httpx.HTTPError, TimeoutError, ValueError, TypeError, OSError):
+                pass
+            if not entry.jpeg:
+                entry.retry_at = time.monotonic() + 60
+            return entry.jpeg
+
+    @staticmethod
+    async def _download_backdrop(client: httpx.AsyncClient, path: str) -> bytes | None:
+        # Never forward the TMDB API token to the image host.
+        async with client.stream("GET", f"https://image.tmdb.org/t/p/w1280{path}") as image:
+            image.raise_for_status()
+            if image.headers.get("content-type", "").split(";")[0].lower() != "image/jpeg":
+                return None
+            data = bytearray()
+            async for chunk in image.aiter_bytes(65536):
+                if len(data) + len(chunk) > 4_000_000:
+                    return None
+                data.extend(chunk)
+            if data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"):
+                return bytes(data)
+            return None
 
     async def save_poster(
         self, folder: Path, title: str, year: int | None, media_type: str
@@ -695,6 +756,17 @@ class MetadataResolver:
         candidate_year = int(release_date[:4]) if release_date[:4].isdigit() else query_year
         year_bonus = 0.08 if query_year and query_year == candidate_year else 0
         confidence = min(0.99, 0.72 + similarity * 0.2 + year_bonus)
+        backdrop = candidate.get("backdrop_path")
+        if candidate_year:
+            entry = self._disc_art(candidate_title, candidate_year, kind)
+            if not isinstance(backdrop, str) or not re.fullmatch(r"/[A-Za-z0-9_-]+\.jpg", backdrop):
+                entry.path = ""
+                entry.jpeg = None
+                entry.retry_at = time.monotonic() + 60
+            elif entry.path != backdrop:
+                entry.path = backdrop
+                entry.jpeg = None
+                entry.retry_at = 0
         return (
             "matched",
             MetadataMatch(

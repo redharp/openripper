@@ -3,8 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#f5f6f8" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#151619" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#0e0e10" />
     <meta
       name="description"
       content="OpenRipper — your Blu-ray rip queue."
@@ -12,14 +11,17 @@
     <title>OpenRipper · Rip queue</title>
     <script>
       (function () {
-        var t = localStorage.getItem("openripper-theme");
+        var t = localStorage.getItem("openripper-theme") || "dark";
         if (t === "light" || t === "dark") {
           document.documentElement.dataset.theme = t;
         }
       })();
     </script>
-    <link rel="stylesheet" href="/assets/styles.css?v=0.7.0" />
-    <script src="/assets/app.js?v=0.7.0" defer></script>
+    <link rel="stylesheet" href="/assets/styles.css?v=0.8.0" />
+    <link rel="stylesheet" href="/assets/player.css?v=0.8.0" />
+    <link rel="stylesheet" href="/assets/library.css?v=0.8.0" />
+    <link rel="stylesheet" href="/assets/preferences.css?v=0.8.0" />
+    <script src="/assets/app.js?v=0.8.0" defer></script>
     <script src="/assets/episodes.js?v=0.2.0" defer></script>
     <script src="/assets/integrations.js?v=0.2.0" defer></script>
   </head>
@@ -28,36 +30,31 @@
     <header class="topbar">
       <a class="brand" href="/" aria-label="OpenRipper home">
         <svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
-          <circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" stroke-width="5" stroke-dasharray="70 12" transform="rotate(-21 16 16)"/>
-          <circle cx="16" cy="16" r="6" fill="none" stroke="currentColor" stroke-width="4"/>
-          <path d="M18 14 29 3" stroke="currentColor" stroke-width="3.4" stroke-linecap="round"/>
+          <path fill="currentColor" fill-rule="evenodd" d="M16 1a15 15 0 1 0 15 15A15 15 0 0 0 16 1Zm0 9a6 6 0 1 0 6 6 6 6 0 0 0-6-6Z"/>
+          <path stroke="var(--canvas)" stroke-width="3" d="M16 16 29 3"/>
+          <circle cx="16" cy="16" r="2.5" fill="currentColor"/>
         </svg>
         <strong>OpenRipper</strong>
       </a>
       <nav aria-label="Main navigation">
-        <button
-          class="nav-button selected"
-          data-view="queue"
-          aria-current="page"
-        >
-          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1"/></svg> Queue <span id="queue-count">0</span>
-        </button>
-        <button class="nav-button" data-view="history"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 1.7 7.5M12 7v5l3 2"/></svg> History</button>
-        <button class="nav-button" data-view="activity"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg> Activity</button>
-        <button class="nav-button" data-view="settings" id="settings-button">
-          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h3m4 0h9M4 17h9m4 0h3M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg> Settings
-        </button>
+        <button class="nav-button selected" data-view="queue" aria-current="page">Queue <span id="queue-count" class="sr-only">0</span></button>
+        <button class="nav-button" data-view="history">History</button>
+        <button class="nav-button" data-view="activity">Activity</button>
       </nav>
       <div class="topbar-meta">
+        <span id="socket-state" class="connection"><i></i><span>Connecting</span></span>
         <span id="simulation-notice" title="Simulated drives write placeholder files" hidden>Simulation</span>
         <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Color theme">
           <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24">
             <circle cx="12" cy="12" r="9"/><path fill="currentColor" stroke="none" d="M12 3a9 9 0 1 1 0 18Z"/>
           </svg>
         </button>
-        <span id="socket-state" class="connection"
-          ><i></i><span>Connecting</span></span
-        >
+        <button class="nav-button" data-view="settings" id="settings-button" aria-label="Settings" title="Settings">
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24">
+            <path d="m9.7 4 .6-2h3.4l.6 2 2.1.9 2-.9 2.4 2.5-.9 2 .9 2.1 2 .6v3.4l-2 .6-.9 2.1.9 2-2.4 2.4-2-.9-2.1.9-.6 2h-3.4l-.6-2-2.1-.9-2 .9-2.4-2.4.9-2-.9-2.1-2-.6v-3.4l2-.6.9-2.1-.9-2L5.6 4l2 .9Z" transform="translate(1.2 .4) scale(.9)"/>
+            <circle cx="12" cy="12" r="3.5"/>
+          </svg>
+        </button>
       </div>
     </header>
     <main id="main-content" tabindex="-1">
@@ -69,54 +66,62 @@
         restart after active rips finish to enable them.
       </p>
       <section id="view-queue" class="view">
-        <div class="page-heading">
-          <div>
-            <h1>Rip queue</h1>
-            <p id="queue-summary">Connecting to your ripper…</p>
-          </div>
-          <div class="queue-toolbar">
-            <button id="automation-status" type="button" role="switch" aria-checked="false" disabled>Auto-rip</button>
-            <button class="button" data-view="settings" id="capacity-button" title="Change concurrent rips">Concurrent rips</button>
-          </div>
-        </div>
+        <h1 class="sr-only">Rip queue</h1>
+        <p id="queue-summary" class="sr-only">Connecting to your ripper…</p>
         <div id="engine-warning" class="notice warning" role="status" hidden>
           UVRIP couldn’t be found. <button class="text-button" data-view="settings" data-section="settings-engine">Check engine settings</button>
         </div>
-        <div class="workspace">
-          <div class="queue-column">
-            <div id="queue">
-              <div class="loading-state">Loading your rip queue…</div>
-            </div>
-            <section id="attention-section" class="attention-section" hidden>
-              <div class="section-heading">
-                <h2>Needs attention</h2>
-                <div class="section-heading-actions">
-                  <button class="text-button" data-action="clear-failed" title="Clear failed entries from the list">Clear failed rips</button>
-                  <button class="text-button" data-view="history">
-                    View history
-                  </button>
-                </div>
-              </div>
-              <div id="attention-list"></div>
-            </section>
-            <section class="recent-section">
-              <div class="section-heading">
-                <h2>Recently completed</h2>
-                <button class="text-button" data-view="history">
-                  View all history
-                </button>
-              </div>
-              <div id="completed-list">
-                <p class="muted">
-                  Completed rips will appear here with their saved location.
-                </p>
-              </div>
-            </section>
+        <button class="notice warning" id="storage-alert" data-action="drives" hidden></button>
+        <div id="queue">
+          <div id="feature"><div class="loading-state">Loading your rip queue…</div></div>
+          <div class="queue-toolbar">
+            <h2 id="lineup-heading">Queue</h2>
+            <button id="storage-button" data-action="drives" aria-haspopup="dialog" hidden>
+              <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v11H3ZM3 10h18"/></svg>
+              <span>Storage</span>
+            </button>
+            <button id="automation-status" type="button" role="switch" aria-checked="false" disabled>Auto-rip</button>
+            <button id="drives-button" data-action="drives" aria-haspopup="dialog">
+              <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 14 5 5h14l3 9M4 13h16a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2ZM6 16.5h.2M15 16.5h3"/></svg>
+              Drives <span id="drive-count"></span>
+            </button>
           </div>
-          <aside class="sidebar" aria-label="Drives and destination">
+          <div id="lineup"></div>
+        </div>
+        <section id="attention-section" class="attention-section" hidden>
+          <div class="section-heading">
+            <h2>Needs attention</h2>
+            <div class="section-heading-actions">
+              <button class="text-button" data-action="clear-failed" title="Clear failed entries from the list">Clear failed rips</button>
+              <button class="text-button" data-view="history">
+                View history
+              </button>
+            </div>
+          </div>
+          <div id="attention-list"></div>
+        </section>
+        <section class="recent-section">
+          <div class="section-heading">
+            <h2>Recently completed</h2>
+            <button class="text-button" data-view="history">
+              View all history
+            </button>
+          </div>
+          <div id="completed-list">
+            <p class="muted">
+              Completed rips will appear here with their saved location.
+            </p>
+          </div>
+        </section>
+        <dialog id="drives-dialog" aria-label="Drives and destinations">
+          <form method="dialog" class="inspector-heading">
+            <h2>Drives &amp; storage</h2>
+            <button class="mini-button">Done</button>
+          </form>
+          <div class="sidebar">
             <section>
               <div class="section-heading">
-                <h2>Drives <span id="drive-count"></span></h2>
+                <h2>Drives</h2>
                 <button id="scan-button" class="text-button" type="button">
                   <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 5v6h-6M3 19v-6h6M21 11a9 9 0 0 0-16-4M3 13a9 9 0 0 0 16 4"/></svg> Refresh
                 </button>
@@ -125,6 +130,7 @@
                 Looking for connected drives…
               </p>
               <div id="drive-grid"></div>
+              <button class="text-button" data-view="settings" id="capacity-button" title="Change concurrent rips">Concurrent rips</button>
             </section>
             <section class="destination">
               <div class="section-heading">
@@ -159,8 +165,8 @@
               <span id="engine-label">UVRIP</span>
               <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
             </button>
-          </aside>
-        </div>
+          </div>
+        </dialog>
       </section>
       <section id="view-history" class="view" hidden>
         <div class="page-heading">
@@ -301,36 +307,39 @@
                 Run a simulated scan with the saved executable. No drive or disc needed.
               </p>
             </div>
-            <fieldset class="settings-fields advanced-protected">
-              <legend class="sr-only">UVRIP engine</legend>
-              <label class="field"
-                ><span>Engine executable</span
-                ><input
-                  id="cfg-engine_command"
-                  data-setting="engine_command"
-                  placeholder="uvrip"
-                  autocomplete="off"
-                  spellcheck="false"
-                  aria-describedby="engine-command-help"
-              /></label>
-              <p id="engine-command-help" class="field-help">
-                Leave blank to use <code>uvrip</code> from PATH or
-                the bundled desktop binary.
-              </p>
-              <label class="field"
-                ><span>Optional KEYDB.cfg path</span
-                ><input
-                  id="cfg-keydb_path"
-                  data-setting="keydb_path"
-                  placeholder="/path/to/KEYDB.cfg"
-                  autocomplete="off"
-                  spellcheck="false"
-                  aria-describedby="keydb-help"
-              /></label>
-              <p id="keydb-help" class="field-help">
-                Use an absolute path on this host. Leave blank to use the default UVRIP configuration.
-              </p>
-            </fieldset>
+            <details class="engine-options">
+              <summary>Advanced engine settings</summary>
+              <fieldset class="settings-fields advanced-protected">
+                <legend class="sr-only">UVRIP engine</legend>
+                <label class="field"
+                  ><span>Engine executable</span
+                  ><input
+                    id="cfg-engine_command"
+                    data-setting="engine_command"
+                    placeholder="uvrip"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-describedby="engine-command-help"
+                /></label>
+                <p id="engine-command-help" class="field-help">
+                  Leave blank to use <code>uvrip</code> from PATH or
+                  the bundled desktop binary.
+                </p>
+                <label class="field"
+                  ><span>Optional KEYDB.cfg path</span
+                  ><input
+                    id="cfg-keydb_path"
+                    data-setting="keydb_path"
+                    placeholder="/path/to/KEYDB.cfg"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-describedby="keydb-help"
+                /></label>
+                <p id="keydb-help" class="field-help">
+                  Use an absolute path on this host. Leave blank to use the default UVRIP configuration.
+                </p>
+              </fieldset>
+            </details>
           </section>
           <section class="settings-section" id="settings-files">
             <div>

@@ -51,6 +51,10 @@ def main() -> None:
             "episodes.js",
             "integrations.js",
             "styles.css",
+            "player.css",
+            "preferences.css",
+            "library.css",
+            "showcase.webp",
             "geist.woff2",
             "Geist-LICENSE.txt",
         ):

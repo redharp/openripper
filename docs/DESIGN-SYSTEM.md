@@ -6,16 +6,21 @@ a public CDN. The bundled Geist variable font and its license ship together.
 
 ## Queue
 
-Put the disc, title, progress and drive identity first. Reserve blue for active
-work and actions. Green marks confirmed writes and successful results. Amber
+Put the disc, title, progress and drive identity first. Use warm orange for
+active work and actions. Green marks a live connection and successful results. Amber
 calls for a decision or warns about a delay. Keep cancellation secondary to
 job details. The drive disclosure contains hardware checks and manual
 initialization so they do not compete with the next disc.
 
-The disc reflection uses CSS, with a transparent-looking hub and a surface
-color at its center. Rotate it only for visible transfers with fresh writes.
+The featured disc opens job details. Select another active disc in the list
+to bring it into focus without changing the order of jobs. Keep the title
+and progress legible even if there is no metadata or artwork.
+
+The label sits over a reflective CSS surface. Keep it upright and animate
+only the highlight and write indicator while fresh writes are visible.
 Stop motion on stale data, hidden tabs and reduced-motion systems. Progress
 and warning text must still tell the complete story with motion disabled.
+Only the explicit showcase simulation uses the bundled fictional artwork.
 
 - Patch telemetry through `patchJobRow` and `patchEncodeRow`. A transition
   between opening, writing and verification can change which fields exist.
@@ -29,9 +34,8 @@ and warning text must still tell the complete story with motion disabled.
 
 ## Settings and appearance
 
-Use the surface, text, border and semantic tokens in `styles.css`. Keep
-automatic dark appearance in sync with the explicit dark theme. The theme
-button cycles through Auto, Light and Dark using `openripper-theme`.
+Use the surface, text, border and semantic tokens in `styles.css`. Start in
+dark mode. The theme button cycles through Dark, Auto and Light using `openripper-theme`.
 
 One settings section is visible at a time. Keep unsaved fields mounted when
 switching sections, surface invalid fields in their own section, and keep

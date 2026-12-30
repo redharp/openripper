@@ -1,6 +1,7 @@
 """Simulated optical drives and placeholder output for the dashboard demo."""
 
 import asyncio
+from dataclasses import dataclass
 from pathlib import Path
 
 from .compatibility import CompatibilityInfo
@@ -9,8 +10,45 @@ from .ripper import DriveInfo, ProgressCallback, StatsCallback, TitleInfo
 _TITLE_BYTES = (81_250_000_000, 7_200_000_000)
 
 
+@dataclass(frozen=True)
+class _Disc:
+    drive: str
+    title: str
+    year: int
+    duration: int
+    size: int
+    transfer_seconds: int
+
+    @property
+    def label(self) -> str:
+        return f"{self.title.upper().replace(' ', '_')}_{self.year}"
+
+
+_SHOWCASE = {
+    "/dev/sr0": _Disc("PIONEER BD-RW BDR-212U", "Afterlight", 2025, 7416, 44_100_000_000, 140),
+    "/dev/sr1": _Disc("HL-DT-ST BD-RE WH16NS60", "Northbound", 2023, 6642, 65_400_000_000, 330),
+    "/dev/sr2": _Disc("ASUS BW-16D1HT", "Night Run", 2024, 5889, 38_600_000_000, 184),
+}
+
+
 class SimulationBackend:
+    def __init__(self, *, showcase: bool = False):
+        self._discs = _SHOWCASE if showcase else {}
+
     async def list_drives(self) -> list[DriveInfo]:
+        if self._discs:
+            return [
+                DriveInfo(
+                    id=f"drive-showcase-{index}",
+                    disc_index=index,
+                    name=disc.drive,
+                    device=device,
+                    disc_name=disc.label,
+                    state="ready",
+                    status_text="Disc ready",
+                )
+                for index, (device, disc) in enumerate(self._discs.items())
+            ]
         return [
             DriveInfo(
                 id="drive-demo-pioneer",
@@ -43,6 +81,19 @@ class SimulationBackend:
             await progress(1.0, "Scanning titles")
         else:
             await asyncio.sleep(0.8)
+        if disc := self._discs.get(device):
+            return [
+                TitleInfo(
+                    index=0,
+                    name=disc.title,
+                    duration_seconds=disc.duration,
+                    size_bytes=disc.size,
+                    chapters=18,
+                    playlist="00800.mpls",
+                    source_filename="title_00.mkv",
+                    recommended=True,
+                )
+            ]
         return [
             TitleInfo(
                 index=0,
@@ -76,15 +127,21 @@ class SimulationBackend:
         on_stats: StatsCallback | None = None,
     ) -> Path:
         destination.mkdir(parents=True, exist_ok=True)
-        total = _TITLE_BYTES[title_index]
-        for step in range(1, 21):
-            await asyncio.sleep(0.125)
-            fraction = step / 20
-            phase = "Reading Blu-ray" if step < 20 else "Finalizing MKV"
+        disc = self._discs.get(device)
+        total = disc.size if disc else _TITLE_BYTES[title_index]
+        steps, interval = (disc.transfer_seconds * 2, 0.5) if disc else (20, 0.125)
+        for step in range(1, steps + 1):
+            await asyncio.sleep(interval)
+            fraction = step / steps
+            phase = "Reading Blu-ray" if step < steps else "Finalizing MKV"
             if on_stats is not None:
-                # The demo advances an optical transfer clock faster than wall time.
                 done = round(total * fraction)
-                rate = 18_000_000 + 350_000 * step
+                # Each wall second in the showcase represents 12 seconds of optical reads.
+                rate = (
+                    round(total / (disc.transfer_seconds * 12))
+                    if disc
+                    else 18_000_000 + 350_000 * step
+                )
                 await on_stats(
                     {
                         "phase": phase,
@@ -106,6 +163,14 @@ class SimulationBackend:
 
     async def compatibility_info(self, device: str, product_hint: str = "") -> CompatibilityInfo:
         await asyncio.sleep(0.1)
+        if disc := self._discs.get(device):
+            manufacturer, product = disc.drive.split(" ", 1)
+            return CompatibilityInfo(
+                manufacturer=manufacturer,
+                product=product,
+                status="ready",
+                message="Simulated Blu-ray drive",
+            )
         if device == "/dev/sr0":
             return CompatibilityInfo(
                 manufacturer="PIONEER",

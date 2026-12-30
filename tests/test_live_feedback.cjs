@@ -461,3 +461,36 @@ assert.equal(wsCtx.appState.overview.active_jobs[0].status, "ripping", "Empty st
 assert.equal(queueRebuildCalls, 1, "Phase transition out of opening_title must rebuild #queue");
 assert.equal(detailHydrateCalls, 1, "Open detail modal must schedule activity hydration on matching telemetry tick");
 console.log("Slim telemetry ticks, encode queue status, and duplicate detection checks passed");
+
+const queue = {
+  appState: {
+    simulation: false,
+    capabilities: { tmdb_configured: true },
+    preferences: { artwork_enabled: true },
+  },
+  titleFor: (job) => job.title,
+  escapeHtml: (value) => String(value).replaceAll('"', "&quot;"),
+};
+vm.createContext(queue);
+vm.runInContext(source.slice(
+  source.indexOf("function timeRemaining("),
+  source.indexOf("function driveNumber("),
+), queue);
+const film = { id: "a1", title: "Afterlight", year: 2025, media_type: "movie", drive_id: "drive-showcase-0" };
+const label = queue.discMarkup(film);
+assert.match(label, /\/api\/jobs\/a1\/disc-art\?v=[^"]+" hidden>/);
+assert.doesNotMatch(label, /platter afterlight/);
+assert.notEqual(label, queue.discMarkup({ ...film, year: 2024 }));
+assert.doesNotMatch(queue.discMarkup({ ...film, year: null }), /<img/);
+queue.appState.preferences.artwork_enabled = false;
+assert.doesNotMatch(queue.discMarkup(film), /<img/);
+queue.appState.preferences.artwork_enabled = true;
+queue.appState.capabilities.tmdb_configured = false;
+assert.doesNotMatch(queue.discMarkup(film), /<img/);
+queue.appState.simulation = true;
+assert.match(queue.discMarkup(film), /platter afterlight/);
+assert.doesNotMatch(queue.discMarkup(film), /<img/);
+assert.doesNotMatch(queue.discMarkup({ ...film, drive_id: "ordinary-simulation" }), /platter afterlight/);
+assert.equal(queue.timeRemaining("~12m"), "12m left");
+assert.equal(queue.timeRemaining("Waiting for data"), "Waiting for data");
+console.log("Artwork fallback, showcase isolation and time remaining checks passed");

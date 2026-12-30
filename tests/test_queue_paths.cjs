@@ -4,7 +4,7 @@ const vm = require("node:vm");
 
 const source = fs.readFileSync("src/openripper/static/app.js", "utf8");
 const start = source.indexOf("function finalFolder(job)");
-const end = source.indexOf("function ripLocation(job)", start);
+const end = source.indexOf("function driveLabel(job)", start);
 const context = {
   appState: { preferences: {
     output_mode: "disc", disc_folder_template: "{disc} - {job_id}",

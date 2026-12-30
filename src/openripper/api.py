@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 from sqlalchemy.exc import IntegrityError
@@ -245,7 +245,7 @@ def websocket_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
 
 def create_ripper_backend(settings: Settings) -> RipperBackend:
     if settings.simulate:
-        return SimulationBackend()
+        return SimulationBackend(showcase=settings.showcase)
     return UVRIPBackend(settings.resolved_engine_command(), settings)
 
 
@@ -979,6 +979,33 @@ def create_app(
             raise HTTPException(409, str(exc)) from exc
         except IntegrityError as exc:
             raise HTTPException(409, "Another job is already active on this drive") from exc
+
+    @app.get("/api/jobs/{job_id}/disc-art")
+    async def disc_art(job_id: str) -> Response:
+        if (
+            settings.simulate
+            or not settings.tmdb_token
+            or not settings.artwork_enabled
+            or not JOB_ID_RE.fullmatch(job_id)
+        ):
+            raise HTTPException(404, "No disc artwork")
+        job = database.fetchone(
+            "SELECT title, year, media_type, metadata_confidence FROM jobs WHERE id=?", (job_id,)
+        )
+        if (
+            not job
+            or not job["year"]
+            or job["metadata_confidence"] < settings.auto_publish_confidence
+        ):
+            raise HTTPException(404, "No disc artwork")
+        image = await service.metadata.disc_art(job["title"], job["year"], job["media_type"])
+        if not image:
+            raise HTTPException(404, "No disc artwork")
+        return Response(
+            image,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff"},
+        )
 
     @app.get("/api/jobs/{job_id}/artwork")
     async def artwork(job_id: str) -> FileResponse:

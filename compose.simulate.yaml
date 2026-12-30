@@ -1,4 +1,4 @@
-# Hardware-free demo: two fake drives, real image, real PostgreSQL and migrations.
+# Hardware-free demo: simulated drives, real image, real PostgreSQL and migrations.
 #   docker compose -f compose.yaml -f compose.simulate.yaml up -d --build
 name: openripper-demo
 services:
@@ -15,6 +15,9 @@ services:
       - ./data/demo-library:/media/library
     environment:
       OPENRIPPER_SIMULATE: "true"
+      OPENRIPPER_SHOWCASE: "${OPENRIPPER_SHOWCASE:-false}"
+      OPENRIPPER_TMDB_TOKEN: ""
+      OPENRIPPER_DATABASE_URL: "postgresql+psycopg://${POSTGRES_USER:-openripper}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-openripper}"
       OPENRIPPER_UDEV_DISCOVERY: "false"
 volumes:
   openripper-demo-postgres:

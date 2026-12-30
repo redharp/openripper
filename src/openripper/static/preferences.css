@@ -1,0 +1,354 @@
+/* Settings */
+.settings-view {
+  max-width: 1120px;
+  grid-template-columns: 215px minmax(0, 1fr);
+  column-gap: clamp(24px, 5vw, 76px);
+}
+.settings-view h1 {
+  font-weight: 610;
+  letter-spacing: -.04em;
+}
+.settings-nav {
+  max-height: calc(100dvh - 40px);
+  overflow: auto;
+  padding: 4px;
+  margin: -4px;
+  scrollbar-width: thin;
+}
+.settings-nav a {
+  padding: 11px 14px;
+  letter-spacing: -.01em;
+}
+.settings-nav a[aria-current] {
+  color: var(--accent-ink);
+  font-weight: 630;
+}
+.settings-section {
+  border: none;
+  background: transparent;
+  padding: 6px 0 0;
+  gap: 24px;
+  min-width: 0;
+}
+.settings-section h2 {
+  font-size: 1.52rem;
+  font-weight: 610;
+  letter-spacing: -.035em;
+}
+.settings-section > div:first-child > p,
+.settings-fields .field-help {
+  margin-top: 7px;
+  font-size: .92rem;
+  line-height: 1.55;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.settings-fields {
+  gap: 20px;
+}
+.settings-section > .settings-fields,
+.settings-section > .engine-options {
+  padding-top: 22px;
+  border-top: 1px solid var(--line);
+}
+.settings-section .field,
+.settings-section .check-field {
+  font-size: .98rem;
+  font-weight: 540;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.settings-section .field input,
+.settings-section .field select {
+  min-width: 0;
+  background: var(--surface);
+  border-color: var(--line-strong);
+  border-radius: var(--radius-sm);
+  padding: 11px 14px;
+}
+.settings-section .field input:enabled:hover,
+.settings-section .field select:enabled:hover {
+  border-color: var(--muted);
+}
+.settings-fields > .field-help {
+  margin-top: -14px;
+  font-size: .88rem;
+}
+.settings-fields .field-help:empty,
+.settings-actions span:empty {
+  display: none;
+}
+.settings-view summary {
+  cursor: pointer;
+  color: var(--ink);
+  font-size: .96rem;
+  font-weight: 540;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.settings-view summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border: solid var(--muted);
+  border-width: 2px 2px 0 0;
+  transform: rotate(45deg);
+  flex: none;
+}
+.settings-view details[open] summary::before { transform: rotate(135deg); }
+.settings-view summary:hover {
+  color: var(--accent-ink);
+}
+.engine-options[open] summary { margin-bottom: 20px; }
+.engine-test {
+  padding-top: 22px;
+  border-top: 1px solid var(--line);
+  margin: 24px 0 0;
+}
+#engine-status {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  padding: 0;
+  font-size: .97rem;
+  font-weight: 560;
+  background: none;
+}
+#engine-status.missing { background: none; }
+#engine-status::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.settings-actions {
+  margin-top: 26px;
+  padding: 20px 0;
+  gap: 14px;
+  flex-flow: row-reverse wrap;
+  align-items: center;
+}
+.settings-view .button,
+#job-dialog .button {
+  font-weight: 560;
+  border-radius: var(--radius-pill);
+  font-size: .95rem;
+  padding: 11px 21px;
+}
+.settings-fields:disabled { opacity: .83; }
+.settings-fields :disabled { cursor: not-allowed; }
+.settings-view :is(input, select, summary, button) { scroll-margin-block: 85px; }
+#settings-queue .settings-fields {
+  gap: 0;
+}
+#settings-queue :is(.field, .check-field) {
+  margin-top: 24px;
+  position: relative;
+  padding-right: 108px;
+}
+#settings-queue .field:first-child { margin-top: 0; }
+#settings-queue .field-help {
+  margin-top: 5px;
+  margin-right: 108px;
+  font-size: .92rem;
+}
+#settings-queue input {
+  position: absolute;
+  top: 0;
+  right: 0;
+  margin: 0;
+}
+#settings-queue input[type="number"] {
+  width: 84px;
+  font-variant-numeric: tabular-nums;
+}
+@media (forced-colors: none) {
+  #settings-auto {
+    appearance: none;
+    width: 40px;
+    height: 24px;
+    padding: 3px;
+    border-radius: var(--radius-pill);
+    background: var(--line-strong);
+    cursor: pointer;
+    transition: background var(--ease);
+  }
+  #settings-auto::before {
+    display: block;
+    content: "";
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--ink);
+    transition: transform var(--ease);
+  }
+  #settings-auto:checked { background: var(--accent); }
+  #settings-auto:checked::before {
+    transform: translateX(16px);
+    background: var(--button-ink);
+  }
+}
+
+/* Job inspector */
+#job-dialog {
+  width: min(690px, calc(100vw - 24px));
+  max-height: 90dvh;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  --inset: clamp(19px, 4vw, 32px);
+}
+#job-dialog::backdrop { backdrop-filter: blur(6px); }
+#job-dialog .dialog-head,
+#job-dialog .dialog-actions {
+  position: sticky;
+  background: var(--surface);
+  z-index: 1;
+  align-items: center;
+  padding: 18px var(--inset);
+}
+#job-dialog .dialog-head {
+  top: 0;
+  margin: 0;
+  padding-top: 24px;
+  padding-bottom: 10px;
+}
+#job-dialog-title {
+  font-size: clamp(1.32rem, 3vw, 1.62rem);
+  letter-spacing: -.035em;
+  font-weight: 610;
+}
+#job-dialog .icon-button {
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  border: 0;
+  border-radius: 50%;
+  background: var(--surface-subtle);
+}
+#job-dialog .icon-button:hover { color: var(--ink); }
+#job-dialog .icon-button:focus-visible { outline-width: 2px; outline-offset: 2px; }
+.job-dialog-body {
+  padding-inline: var(--inset);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.job-dialog-body > * { grid-column: 1 / -1; min-width: 0; }
+.job-dialog-body > .status-pill { grid-area: 1 / 1; }
+.job-dialog-body > .job-note:not(.warning) {
+  grid-area: 1 / 2;
+  margin: 0 0 0 12px;
+  padding-left: 12px;
+  border-left: 1px solid var(--line-strong);
+  align-self: center;
+}
+#job-dialog .status-pill {
+  background: transparent;
+  padding: 0;
+  font-size: .9rem;
+}
+#job-dialog .status-pill::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  background: currentColor;
+  border-radius: 50%;
+}
+#job-dialog .detail-stats {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 20px 0 0;
+  gap: 16px;
+}
+#job-dialog .detail-stats span { font-size: .86rem; }
+#job-dialog .detail-stats strong {
+  font-size: 1.12rem;
+  letter-spacing: -.02em;
+  font-weight: 570;
+  font-variant-numeric: tabular-nums;
+}
+#job-dialog .detail-block {
+  margin-top: 20px;
+  padding-top: 18px;
+  font-size: .92rem;
+}
+#job-dialog .detail-block h3 {
+  font-size: 1rem;
+  margin-bottom: 8px;
+  font-weight: 600;
+}
+#job-dialog .detail-block .path { font-size: .87rem; }
+#job-dialog summary { color: var(--muted); }
+#job-dialog summary:hover { color: var(--accent-ink); }
+#job-dialog .detail-list > div {
+  padding: 5px 0;
+  border: 0;
+}
+#job-dialog .detail-list > div:has(small[title]) {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 20px;
+}
+#job-dialog .detail-list strong {
+  font-size: .91rem;
+  font-weight: 450;
+}
+#job-dialog .detail-list small { font-size: .86rem; }
+#job-dialog .detail-list small[title] {
+  margin-top: 0;
+  flex-shrink: 0;
+}
+#job-dialog .dialog-actions {
+  bottom: 0;
+  border-top: 1px solid var(--line);
+  margin-inline: calc(-1 * var(--inset));
+}
+#job-dialog .button-danger {
+  margin-right: auto;
+  border-color: transparent;
+}
+
+@media (max-width: 780px) {
+  .settings-nav {
+    flex-wrap: nowrap;
+    gap: 6px;
+    margin: -4px -4vw 20px;
+    padding: 4px 4vw 8px;
+    white-space: nowrap;
+    font-size: .94rem;
+    scroll-padding-inline: 4vw;
+    mask-image: linear-gradient(to right, transparent, var(--ink) 4vw calc(100% - 4vw), transparent);
+  }
+  .settings-nav a { padding: 11px 13px; }
+  .settings-section { gap: 20px; }
+  .settings-section h2 { font-size: 1.28rem; }
+  .settings-section > .settings-fields { padding-top: 18px; }
+  .settings-section .field :is(input, select) { font-size: 16px; }
+  .settings-actions { padding: 14px 0; }
+}
+@media (max-width: 540px) {
+  #settings-queue :is(.field, .check-field) {
+    padding-right: 92px;
+    min-height: 46px;
+    justify-content: center;
+  }
+  #settings-queue .check-field { justify-content: flex-start; padding-right: 58px; }
+  #settings-queue .field-help { margin-right: 0; }
+  #settings-queue :is(.field, .check-field):not(:first-child) { margin-top: 18px; }
+  #settings-queue input[type="number"] { width: 72px; }
+  #job-dialog .detail-stats { gap: 8px; grid-template-columns: 1fr 1fr 1.4fr; }
+  #job-dialog .detail-stats strong { font-size: .98rem; }
+  #job-dialog .detail-stats:has(> div:only-child) { grid-template-columns: 1fr; }
+  #job-dialog .dialog-actions { padding-block: 14px; }
+  #job-dialog .button { white-space: normal; }
+}
+@media (max-width: 360px) {
+  #job-dialog .detail-stats { grid-template-columns: 1fr; }
+  #job-dialog .detail-stats > div { display: flex; align-items: baseline; gap: 8px; }
+  #job-dialog .detail-stats strong { margin: 0 0 0 auto; text-align: right; }
+}

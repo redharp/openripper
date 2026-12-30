@@ -123,6 +123,7 @@ class Settings:
     udev_discovery: bool = True
     compatibility_check: bool = True
     simulate: bool = False
+    showcase: bool = False
     output_mode: str = "library"
     preferences_path: Path = Path("config/openripper.json")
     drive_paths: dict[str, str] = field(default_factory=dict)
@@ -359,6 +360,7 @@ class Settings:
             udev_discovery=_bool("OPENRIPPER_UDEV_DISCOVERY", True),
             compatibility_check=_bool("OPENRIPPER_COMPATIBILITY_CHECK", True),
             simulate=_bool("OPENRIPPER_SIMULATE", False),
+            showcase=_bool("OPENRIPPER_SHOWCASE", False),
             ffmpeg_bin=_env_nonempty("OPENRIPPER_FFMPEG_BIN", "ffmpeg"),
             verify_video=_bool("OPENRIPPER_VERIFY_VIDEO", True),
             output_mode=_env_nonempty("OPENRIPPER_OUTPUT_MODE", "library").lower(),
@@ -523,6 +525,17 @@ class Settings:
                 settings._env_notification_fields[provider] = overridden
             settings.notifications[provider] = _normalize_notification(provider, values)
 
+        if settings.simulate and settings.showcase:
+            # Keep the fictional discs offline without overwriting saved integrations.
+            settings.tmdb_token = None
+            for configs, overrides in (
+                (settings.integrations, settings._env_integration_fields),
+                (settings.media_servers, settings._env_media_server_fields),
+                (settings.notifications, settings._env_notification_fields),
+            ):
+                for provider, config in configs.items():
+                    config["enabled"] = False
+                    overrides.setdefault(provider, set()).add("enabled")
         return settings
 
 

@@ -11,6 +11,7 @@ Interactive API documentation is available at `/api/docs`. Core endpoints:
 - `PUT /api/settings`
 - `PATCH /api/settings` accepts only `{"auto_rip": false}` or `{"auto_rip": true}` and returns public preferences.
 - `GET /api/jobs/{id}`
+- `GET /api/jobs/{id}/disc-art` returns a JPEG for a confident match or HTTP 404.
 - `POST /api/jobs/{id}/metadata`
 - `POST /api/jobs/{id}/retry`
 - `POST /api/jobs/{id}/cancel`
@@ -47,7 +48,7 @@ a simulated scan with the saved CLI and reports how many titles it found.
 It leaves the queue and connected drives alone. A successful scan confirms
 the CLI and protocol work together. Physical drives need a separate check.
 The Docker and Windows desktop packages include the CLI. For a custom
-installation, specify the executable path without arguments. An explicit
+installation, expand **Advanced engine settings** and specify the executable path without arguments. An explicit
 `OPENRIPPER_ENGINE_COMMAND` overrides the saved path at startup. See
 [UVRIP packaging](UVRIP-PACKAGING.md) to verify a native installation.
 
@@ -57,15 +58,22 @@ keep existing jobs, preferences and media in place. Old backend selections
 migrate to UVRIP. Remove obsolete executable overrides from the environment
 before restarting.
 
+### Using the queue
+
+Select the name or disc of another active rip to bring it into focus. Open
+**Details** to see the drive, output folder and individual titles. Open
+**Drives** to refresh hardware, open a tray or check destination storage.
+Storage warnings stay visible on the queue.
+
 ### Starting a disc
 
 New installations start ripping on insertion, use **Library** naming, and
 enable artwork. Use **Auto-rip** in the queue to pause new starts without
 interrupting work already queued or running. With automatic ripping off,
-inserted discs appear under **Ready to start**.
-Media type defaults to **Auto**; check the destination and press **Start**.
+inserted discs wait for you. Check the destination, leave **Save as** on
+**Auto** and press **Start rip**.
 Use **Movie** or **TV show** only to override detection.
-They do not scan or rip until started, and still respect the slot limit. Removing
+Manual starts respect the slot limit. Removing
 the disc removes its waiting entry. Waiting entries survive a service restart
 and begin automatically if automatic ripping is turned on while the disc is loaded.
 Explicit season markers (such as `EXAMPLE_SHOW_S1_D1`), episode labels and episode
@@ -163,7 +171,7 @@ Important knobs:
 | `OPENRIPPER_LIBRARY_ROOT` | `/media/library` | Base storage root; Movies and TV subfolders are the defaults |
 | `OPENRIPPER_OUTPUT_MODE` | `library` | Canonical media library filenames, or `disc` for raw disc folders |
 | `OPENRIPPER_AUTO_RIP` | `true` | Start on insertion; when off, loaded discs wait for Start |
-| `OPENRIPPER_ARTWORK_ENABLED` | `true` | Generate available artwork for published rips |
+| `OPENRIPPER_ARTWORK_ENABLED` | `true` | Show matched disc artwork and generate artwork for published rips |
 | `OPENRIPPER_MOVIE_ROOT` | `/media/library/Movies` | Movie destination in both output modes |
 | `OPENRIPPER_TV_ROOT` | `/media/library/TV` | TV destination in both output modes |
 | `OPENRIPPER_DATABASE_URL` | PostgreSQL DSN | Durable app state |
@@ -177,9 +185,30 @@ Important knobs:
 | `OPENRIPPER_VERIFY_VIDEO` | `true` | Verify MKV structure and decode a frame when FFmpeg is available |
 | `OPENRIPPER_UDEV_DISCOVERY` | `true` | Trigger immediate discovery on Linux hotplug events |
 | `OPENRIPPER_COMPATIBILITY_CHECK` | `true` | Read-only check showing whether each drive can rip 4K UHD |
-| `OPENRIPPER_SIMULATE` | `false` | Use two fake drives and a tiny fake rip |
+| `OPENRIPPER_SIMULATE` | `false` | Use simulated drives and write tiny placeholder files |
+| `OPENRIPPER_SHOWCASE` | `false` | In simulation, run three fictional discs with accelerated transfers |
+
+### Three-drive demo
+
+Use the [demo Compose override](../README.md#try-it-without-a-drive) for a
+separate database, settings and library. The standard simulation finishes
+in seconds. With `OPENRIPPER_SHOWCASE=1`, *Afterlight* (2025), *Northbound*
+(2023) and *Night Run* (2024) take several minutes each. Displayed speeds
+and remaining times use a simulated clock that advances 12 seconds per real
+second. Job history and start times use the server clock.
+
+The queue follows your concurrency and automatic start preferences.
+Showcase mode disables TMDB and previously configured integrations, media
+refreshes and notifications at startup. It only applies when simulation
+is enabled. For a native demo, use a separate database, preferences file
+and library to keep placeholder files out of your real library.
 
 ## Posters and thumbnails
+
+With artwork enabled and TMDB configured, the queue can display a matched
+backdrop on the disc. OpenRipper caches up to 16 of these images in memory.
+Missing artwork leaves the reflective disc visible. The queue never saves
+these backdrops to the movie or TV folder.
 
 Control artwork in **Settings → Artwork → Save posters and video thumbnails**. With a
 TMDB token, OpenRipper downloads a poster for a confidently identified movie

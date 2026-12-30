@@ -9,7 +9,7 @@ or TV library. Anything uncertain waits for your review.
 - Set separate movie and TV folders, including per-drive destinations.
 - Hand completed files to Sonarr or Radarr, or optionally encode with HandBrake.
 
-[![OpenRipper demo queue showing active rips, transfer speeds, destinations and waiting discs](docs/screenshots/rip-queue.jpg)](docs/SCREENSHOTS.md)
+[![OpenRipper showing Afterlight and Northbound ripping while Night Run waits](docs/screenshots/rip-queue.jpg)](docs/SCREENSHOTS.md)
 
 [More screenshots](docs/SCREENSHOTS.md) · Demo data shown.
 
@@ -23,6 +23,16 @@ docker compose -f compose.yaml -f compose.simulate.yaml up -d --build
 
 Open [localhost:8081](http://localhost:8081). The simulation uses separate
 storage and history. It writes small placeholders instead of playable movies.
+
+For a longer demo, run the same command with the three-drive showcase enabled.
+
+```sh
+OPENRIPPER_SHOWCASE=1 docker compose -f compose.yaml -f compose.simulate.yaml up -d --build
+```
+
+With default settings, *Afterlight* and *Northbound* start together while
+*Night Run* waits for a free slot. The simulated drive clock runs at 12× speed.
+For manual starts on a fresh demo, also set `OPENRIPPER_AUTO_RIP=false`.
 
 ## Linux with Docker
 
