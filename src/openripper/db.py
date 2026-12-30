@@ -511,7 +511,7 @@ class Database:
                 session.execute(select(Job.status, func.count()).group_by(Job.status)).all()
             )
             latest_handoffs = {}
-            for event in session.scalars(
+            for handoff in session.scalars(
                 select(Event)
                 .where(
                     Event.job_id.in_([job["id"] for job in history]),
@@ -519,7 +519,7 @@ class Database:
                 )
                 .order_by(Event.id.desc())
             ):
-                latest_handoffs.setdefault(event.job_id, event.details)
+                latest_handoffs.setdefault(handoff.job_id, handoff.details)
             for job in history:
                 if job["id"] in latest_handoffs:
                     state = latest_handoffs[job["id"]]
