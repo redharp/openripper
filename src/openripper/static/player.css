@@ -391,3 +391,102 @@ html, body { overflow-x: clip; }
   .topbar-meta { gap: 0; }
   .queue-toolbar h2 { max-width: 65px; }
 }
+
+/* Clearing a review is separate from cancelling a transfer or closing a dialog. */
+#clear-reviews, .discard, .feature .discard, .film-row .job-actions .discard {
+  font-weight: 500;
+  color: var(--muted);
+  min-height: 40px;
+}
+#clear-reviews:hover, .discard:hover, .feature .discard:hover, .film-row .job-actions .discard:hover {
+  color: var(--danger);
+}
+.feature .job-actions:has(.discard) { flex-wrap: wrap; gap: 16px; }
+.feature .job-actions:has(.discard) .mini-button {
+  background: var(--surface-subtle);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--ink);
+}
+.feature .job-actions [data-action="review"] { order: -1; }
+.film-row:has(.discard) .job-actions, .pending-row:has(.discard) .job-actions {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.film-row .job-actions [data-action="review"], .pending-row .job-actions [data-action="review"] {
+  font-size: .88rem;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 30px;
+}
+#queue .job-actions:has(.discard) .mini-button .glyph { display: none; }
+#queue .job-actions:has(.discard) .mini-button { border-radius: 30px; padding-inline: 14px; }
+#review-form .discard, #job-dialog .discard { margin-right: auto; }
+#clear-dialog {
+  width: min(490px, calc(100% - 24px));
+  border: 1px solid var(--line-strong);
+  padding: clamp(18px, 4vw, 30px);
+  overscroll-behavior: contain;
+}
+#clear-dialog::backdrop { backdrop-filter: blur(6px); }
+#clear-title { font-size: 1.45rem; letter-spacing: -.03em; font-weight: 590; }
+#clear-description, #clear-dialog small { color: var(--muted); }
+#clear-description { margin: 9px 0 18px; font-size: .94rem; }
+#clear-list:not(:empty) {
+  max-height: 32dvh;
+  overflow: auto;
+  border-block: 1px solid var(--line);
+}
+#clear-list label, #clear-files {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 13px 0;
+  font-weight: 530;
+  overflow-wrap: anywhere;
+}
+#clear-list label + label { border-top: 1px solid var(--line); }
+#clear-dialog input { accent-color: var(--accent); margin: 0; align-self: start; margin-top: 3px; width: 16px; height: 16px; flex: none; }
+#clear-list label:has(input), #clear-files { cursor: pointer; }
+#clear-dialog small { margin-top: 4px; line-height: 1.45; font-weight: 420; display: block; }
+#clear-files { padding-bottom: 0; }
+#clear-files:has(:checked) small { color: var(--danger); }
+#clear-dialog .button { border-radius: 24px; min-height: 42px; }
+#clear-dialog .button-danger { background: var(--danger); color: var(--button-ink); border-color: transparent; }
+#clear-dialog .button-danger:hover { filter: brightness(1.1); }
+#settings-lock-banner {
+  display: flex;
+  gap: 10px 20px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 22px;
+  padding: 14px 18px;
+  font-size: .9rem;
+  line-height: 1.5;
+  color: var(--ink);
+  background: var(--surface-subtle);
+  border-radius: var(--radius-sm);
+}
+#settings-clear-reviews { flex-shrink: 0; }
+@media(min-width: 1101px) {
+  .film-row:has(.discard) { grid-template-columns: 64px minmax(0,1fr) 150px minmax(0,1fr) 280px; }
+}
+@media(max-width: 800px) {
+  .queue-toolbar:has(#clear-reviews:not([hidden])) { flex-wrap: wrap; gap: 4px 15px; }
+  #clear-reviews { order: 5; text-align: left; padding-left: 0; flex-basis: 100%; }
+  #settings-lock-banner { flex-wrap: wrap; }
+  #settings-clear-reviews { padding: 0; }
+  .pending-row:has(.discard) { flex-direction: column; align-items: stretch; }
+  #review-form > .dialog-actions { gap: 8px; align-items: center; }
+  #review-form > .dialog-actions .button { font-size: .85rem; padding: 8px 11px; }
+}
+@media(max-width: 500px) {
+  .feature .job-actions:has(.discard) { gap: 8px; }
+  .feature .job-actions [data-action="review"] { padding-inline: 15px; }
+  .film-row:has(.discard) .job-actions { grid-column: 1/-1; }
+  .film-row:has(.discard) .mini-progress { grid-column: 1/-1; }
+  .film-row:has(.discard) .row-title { grid-column: 2/-1; }
+  .film-row:has(.discard) .row-status { display: none; }
+}
+#staging-locations { margin-top: 14px; overflow-wrap: anywhere; }
+#staging-locations summary { cursor: pointer; color: var(--muted); font-size: .88rem; }
+#staging-locations small { padding-block: 4px; }

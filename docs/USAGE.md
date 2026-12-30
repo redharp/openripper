@@ -16,8 +16,11 @@ Interactive API documentation is available at `/api/docs`. Core endpoints:
 - `POST /api/jobs/{id}/retry`
 - `POST /api/jobs/{id}/cancel`
 - `POST /api/jobs/{id}/start` (loaded disc awaiting a manual start)
-- `POST /api/jobs/{id}/dismiss` (hide one failure from history)
+- `POST /api/jobs/{id}/dismiss` (hide one failed or cancelled entry)
 - `POST /api/jobs/failed/clear` (hide all failures from history)
+- `POST /api/jobs/terminal/clear` (hide all failed and cancelled entries)
+- `POST /api/jobs/reviews/discard` accepts `job_ids` and an optional `delete_staged` boolean.
+  It rejects the whole selection if a job is no longer awaiting review.
 - `GET /api/handbrake/presets`
 - `POST /api/drives/{id}/rip`
 - `POST /api/drives/{id}/eject`
@@ -64,6 +67,26 @@ Select the name or disc of another active rip to bring it into focus. Open
 **Details** to see the drive, output folder and individual titles. Open
 **Drives** to refresh hardware, open a tray or check destination storage.
 Storage warnings stay visible on the queue.
+
+### Clear a job without publishing
+
+Choose **Discard** on a review or **Clear reviews** to select several.
+Check the titles in the confirmation dialog. Discarding removes the selected
+jobs from the queue and history. **Cancel** leaves the jobs in place.
+
+Staged files stay on disk by default. Expand **Staging folders** to see their
+locations. **Also delete staged files** permanently removes the selected
+jobs’ temporary copies when OpenRipper can verify their staging directories.
+If cleanup cannot be confirmed, the dialog identifies the affected jobs.
+Published library files stay in place.
+
+In **History**, clear a failed or cancelled rip individually or use
+**Clear failed & cancelled** for all entries, including those outside the
+current filter. This keeps all files and completed entries.
+
+While settings are locked, a message explains which jobs are blocking changes.
+Finish active work and resolve outstanding reviews to unlock the fields.
+**Clear reviews** is also available directly in Settings.
 
 ### Starting a disc
 

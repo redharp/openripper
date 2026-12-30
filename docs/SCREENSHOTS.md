@@ -20,6 +20,13 @@ hardware details, tray controls and destination storage.
 
 ![A connected drive awaiting a Blu-ray](screenshots/ready.png)
 
+## Discard without publishing
+
+Select reviews to clear and check their staging folders. Temporary files
+stay on disk unless you explicitly choose to delete them.
+
+![Select reviews to discard](screenshots/discard.png)
+
 ## Check UVRIP
 
 **Test UVRIP** asks the configured executable to scan a simulated disc. The

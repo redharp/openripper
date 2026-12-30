@@ -1168,6 +1168,12 @@ function idleFeature(drives) {
   </article>`;
 }
 
+function reviewActions(job, detail) {
+  return `${detail(job)}
+    <button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">${reviewAction(job)}</button>
+    ${discardButton(job)}`;
+}
+
 function transferRow(job, data, detail, featured) {
   const feedback = jobFeedback(job);
   const ripping = job.status === "ripping";
@@ -1187,8 +1193,8 @@ function transferRow(job, data, detail, featured) {
     : "";
   const id = escapeHtml(job.id);
   const action = job.status === "needs_review"
-    ? `<button class="button button-primary" data-action="review" data-job="${id}">${reviewAction(job)}</button>`
-    : `<button class="text-button" data-action="cancel" data-job="${id}"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg>Cancel</button>`;
+    ? reviewActions(job, detail)
+    : `${detail(job)}<button class="text-button" data-action="cancel" data-job="${id}"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg>Cancel</button>`;
   const estimates = ripping && !feedback.phase
     ? `<span class="eta"><span data-job-eta data-live-estimate>${escapeHtml(timeRemaining(feedback.eta))}</span></span>`
     : "";
@@ -1206,7 +1212,7 @@ function transferRow(job, data, detail, featured) {
       </div>
       <div class="row-status"><span class="phase">${signal}${escapeHtml(status)}</span>${transferMarkup(job)}</div>
       <div class="mini-progress">${track}${amount}${estimates}${note}</div>
-      <div class="job-actions">${detail(job)}${action}</div>${warning}
+      <div class="job-actions">${action}</div>${warning}
     </article>`;
   }
   return `<article class="job-row feature ${discPrint(job)}" data-job="${id}">
@@ -1217,7 +1223,7 @@ function transferRow(job, data, detail, featured) {
       ${ripping && !feedback.phase ? `<div class="readout"><span data-job-bytes>${escapeHtml(feedback.bytes)}</span>
         <span data-job-speed data-live-estimate>${escapeHtml(feedback.speed)}</span></div>` : ""}
       ${transferMarkup(job)}${note}${warning}
-      <div class="job-actions">${detail(job)}${action}</div>
+      <div class="job-actions">${action}</div>
     </div>
     ${discMarkup(job)}
   </article>`;
@@ -1388,7 +1394,7 @@ function renderQueue(data) {
             const prevPath = info.duplicate_final_path
               ? `<p class="path">${escapeHtml(info.duplicate_final_path)}</p>`
               : "";
-            return `<article class="pending-row duplicate-row" data-job="${escapeHtml(job.id)}"><div><span class="status-pill needs_review">Duplicate disc</span><h3>${escapeHtml(titleFor(job))}</h3><p>Drive ${escapeHtml(driveLabel(job))} · Matches previously ripped <strong>${escapeHtml(prevTitle)}</strong>${prevTime}</p>${prevPath}</div><div class="job-actions">${detail(job)}<button class="button" data-action="duplicate-skip" data-job="${escapeHtml(job.id)}">Skip &amp; eject</button><button class="button button-primary" data-action="duplicate-rerip" data-job="${escapeHtml(job.id)}">Re-rip anyway</button></div></article>`;
+            return `<article class="pending-row duplicate-row" data-job="${escapeHtml(job.id)}"><div><span class="status-pill needs_review">Duplicate disc</span><h3>${escapeHtml(titleFor(job))}</h3><p>Drive ${escapeHtml(driveLabel(job))} · Matches previously ripped <strong>${escapeHtml(prevTitle)}</strong>${prevTime}</p>${prevPath}</div><div class="job-actions">${detail(job)}<button class="button" data-action="duplicate-skip" data-job="${escapeHtml(job.id)}">Skip &amp; eject</button><button class="button button-primary" data-action="duplicate-rerip" data-job="${escapeHtml(job.id)}">Re-rip anyway</button>${discardButton(job)}</div></article>`;
           })
           .join("")}</div>`
       : "";
@@ -1429,10 +1435,13 @@ function renderQueue(data) {
     const running = working.filter(j => j !== feature);
     const rest = ready.length + running.length + waiting.length;
     const hasLineup = rest || matching.length || duplicates.length || showEncodeQueue;
+    const reviews = sorted.filter(job => job.status === "needs_review").length;
+    $("#clear-reviews").hidden = reviews < 2;
+    $("#clear-reviews").textContent = `Clear reviews (${reviews})`;
     $("#lineup-heading").hidden = !hasLineup;
     $("#lineup-heading").textContent = feature && rest ? "Also in queue" : "Queue";
     $("#storage-button").hidden = Boolean(hasLineup);
-    $("#lineup").innerHTML = `${duplicateSection}${matching.length ? `<div class="group-heading matching-heading"><strong>Needs episode matching</strong><span>${matching.length} ${matching.length === 1 ? "rip" : "rips"} held outside the TV folder</span></div><div class="waiting-list">${matching.map((job) => `<article class="pending-row matching-row"><div><h3>${escapeHtml(titleFor(job))}</h3><p>Ripping finished. Match each file before it enters your TV library.</p>${job.error ? `<p class="form-error">${escapeHtml(problemCopy(job.error)[0])}</p>` : ""}</div><div class="job-actions">${detail(job)}<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">Match episodes</button></div></article>`).join("")}</div>` : ""}
+    $("#lineup").innerHTML = `${duplicateSection}${matching.length ? `<div class="group-heading matching-heading"><strong>Needs episode matching</strong><span>${matching.length} ${matching.length === 1 ? "rip" : "rips"} held outside the TV folder</span></div><div class="waiting-list">${matching.map((job) => `<article class="pending-row matching-row"><div><h3>${escapeHtml(titleFor(job))}</h3><p>Ripping finished. Match each file before it enters your TV library.</p>${job.error ? `<p class="form-error">${escapeHtml(problemCopy(job.error)[0])}</p>` : ""}</div><div class="job-actions">${reviewActions(job, detail)}</div></article>`).join("")}</div>` : ""}
       ${running.map(job => transferRow(job, data, detail, false)).join("")}
       ${ready.length ? `<div class="waiting-list">${ready.map(job => pendingDiscMarkup(job)).join("")}</div>` : ""}
       ${waiting.map(job => waitingRow(job, detail)).join("")}
@@ -1681,6 +1690,10 @@ function scheduleActivityHydration() {
 
 function renderHistory(data) {
   if (appState.view !== "history") return;
+  const canClear = Boolean(data.runtime?.queue_controls_supported);
+  const clearable = (job) => ["failed", "cancelled"].includes(job.status);
+  $("#view-history [data-action='clear-terminal']").hidden =
+    !canClear || !(data.totals?.failed || data.totals?.cancelled || data.history.some(clearable));
   const filter = $("#history-filter").value,
     query = $("#history-search").value.trim().toLowerCase();
   const jobs = data.history.filter(
@@ -1691,6 +1704,7 @@ function renderHistory(data) {
   const signature = JSON.stringify([
     filter,
     query,
+    canClear,
     data.history.length,
     jobs.map((j) => [
       j.id,
@@ -1727,9 +1741,14 @@ function renderHistory(data) {
             ? `<button class="mini-button" data-action="duplicate-skip" data-job="${escapeHtml(job.id)}">Skip &amp; eject</button><button class="mini-button" data-action="duplicate-rerip" data-job="${escapeHtml(job.id)}">Re-rip</button>`
             : job.status === "needs_review"
               ? `<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">${escapeHtml(reviewAction(job))}</button>`
-              : ["failed", "cancelled"].includes(job.status)
+              : clearable(job)
                 ? `<button class="mini-button" data-action="retry" data-job="${escapeHtml(job.id)}">Retry</button>`
                 : "";
+          const removeAction = job.status === "needs_review"
+            ? discardButton(job)
+            : canClear && clearable(job)
+              ? `<button class="mini-button" data-action="dismiss-terminal" data-job="${escapeHtml(job.id)}" data-status="${job.status}" aria-label="Clear ${job.status} rip of ${escapeHtml(titleFor(job))} from history">Clear</button>`
+              : "";
           const statusPill = `<span class="status-pill ${escapeHtml(job.status)}">${escapeHtml(jobStatus(job))}</span>`;
           const reason =
             job.status === "complete"
@@ -1756,7 +1775,7 @@ function renderHistory(data) {
             <td>${statusPill}${job.integration?.message ? `<small>${escapeHtml(job.integration.message)}</small>` : ""}</td>
             <td>${reason}</td>
             <td>${timestamp}</td>
-            <td><div class="history-actions">${quickAction}<button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}" aria-label="Details for ${escapeHtml(titleFor(job))}">Details</button></div></td>
+            <td><div class="history-actions">${quickAction}<button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}" aria-label="Details for ${escapeHtml(titleFor(job))}">Details</button>${removeAction}</div></td>
           </tr>`;
         })
         .join("")
@@ -2245,7 +2264,7 @@ function renderJobDetail(job) {
       )
       .join(
         "",
-      )}</div></section>${job.error ? `<details class="detail-block" data-detail-section="diagnostics"${openSections.has("diagnostics") ? " open" : ""}><summary>Full diagnostic output</summary><pre class="diagnostics">${escapeHtml(job.error)}</pre></details>` : ""}<div class="dialog-actions">${primaryAction}<button class="button" data-action="close-job">Close</button></div>`;
+      )}</div></section>${job.error ? `<details class="detail-block" data-detail-section="diagnostics"${openSections.has("diagnostics") ? " open" : ""}><summary>Full diagnostic output</summary><pre class="diagnostics">${escapeHtml(job.error)}</pre></details>` : ""}<div class="dialog-actions">${discardButton(job)}${["failed", "cancelled"].includes(job.status) ? `<button class="text-button discard" data-action="dismiss-terminal" data-job="${escapeHtml(job.id)}">Clear entry</button>` : ""}${primaryAction}<button class="button" data-action="close-job">Close</button></div>`;
   if (prevDiagScroll) {
     const diag = $(".diagnostics", body);
     if (diag) diag.scrollTop = prevDiagScroll;
@@ -2283,6 +2302,7 @@ async function openReview(jobId) {
   appState.reviewJob = job;
   $("#publish-button").disabled = false;
   $("#review-job-id").value = job.id;
+  $('#review-form [data-action="discard-review"]').dataset.job = job.id;
   $("#review-title").value = job.title || "";
   $("#review-year").value = job.year || "";
   $("#review-edition").value = job.edition || "";
@@ -2318,6 +2338,125 @@ function formatDriveInitFeedback(payload) {
   else if (result.firmware) parts.push(`firmware ${result.firmware}`);
   return `${parts.join(" · ")}.`;
 }
+
+function discardButton(job) {
+  if (job.status !== "needs_review") return "";
+  return `<button type="button" class="text-button discard" data-action="discard-review"
+    data-job="${escapeHtml(job.id)}" aria-label="Discard ${escapeHtml(titleFor(job))} without publishing">Discard</button>`;
+}
+
+function showClearDialog(action, id) {
+  const dialog = $("#clear-dialog");
+  if (dialog.open) return;
+  const reviews = action === "discard-review" || action === "clear-reviews";
+  const all = action === "clear-terminal" || action === "clear-failed";
+  const { active_jobs, history } = appState.overview;
+  const jobs = reviews
+    ? active_jobs.filter(j => j.status === "needs_review" && (action === "clear-reviews" || j.id === id))
+    : all ? [] : history.filter(j => j.id === id);
+  if (!all && !jobs.length)
+    throw new Error("This job has changed. Refresh the queue and try again.");
+
+  const form = $("#clear-form");
+  form.reset();
+  $("#clear-error").textContent = "";
+  $("#clear-title").textContent = reviews
+    ? "Discard without publishing?"
+    : all ? "Clear history entries?" : "Clear this history entry?";
+  $("#clear-description").textContent = reviews
+    ? "Remove the selected jobs from the queue. Your library will stay unchanged."
+    : all
+      ? `Remove all ${action === "clear-failed" ? "failed" : "failed and cancelled"} entries, including those outside this view. Completed rips and all files will stay in place.`
+      : "Remove this entry from history. All files will stay in place.";
+  $("#clear-list").innerHTML = jobs.map(job => `
+    <label>
+      ${jobs.length > 1 ? '<input type="checkbox" name="selected" checked>' : ""}
+      <span>${escapeHtml(titleFor(job))}</span>
+    </label>`).join("");
+  const locations = $("#staging-locations");
+  locations.open = false;
+  const confirm = $("#clear-confirm");
+  const inputs = $$('input[name="selected"]', form);
+  const selection = () => jobs.filter((_, i) => !inputs.length || inputs[i].checked);
+  function update() {
+    const selected = selection();
+    const count = selected.length;
+    const staged = reviews ? selected.filter(job => job.stage_path) : [];
+    locations.hidden = $("#clear-files").hidden = staged.length === 0;
+    $("div", locations).innerHTML = staged.map(job =>
+      `<small>${escapeHtml(titleFor(job))}<br>${escapeHtml(job.stage_path)}</small>`
+    ).join("");
+    if (!staged.length) $("#delete-staged").checked = false;
+    confirm.disabled = !all && !count;
+    confirm.textContent = reviews
+      ? `${$("#delete-staged").checked ? "Delete files & discard" : "Discard"}${jobs.length > 1 ? ` (${count})` : ""}`
+      : "Clear";
+  }
+  update();
+  form.onchange = event => {
+    // Expanding the selection must not grant deletion of additional files.
+    if (event.target.name === "selected" && event.target.checked)
+      $("#delete-staged").checked = false;
+    update();
+  };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (confirm.disabled) return;
+    const selected = selection();
+    const body = reviews
+      ? {job_ids: selected.map(job => job.id), delete_staged: $("#delete-staged").checked}
+      : {};
+    const url = reviews ? "/api/jobs/reviews/discard"
+      : action === "clear-terminal" ? "/api/jobs/terminal/clear"
+      : action === "clear-failed" ? "/api/jobs/failed/clear"
+      : `/api/jobs/${encodeURIComponent(id)}/dismiss`;
+    const controls = $$("input, button", form);
+    for (const control of controls) control.disabled = true;
+    form.setAttribute("aria-busy", "true");
+    $("#clear-error").textContent = "";
+    try {
+      const result = await api(url, {method: "POST", body: JSON.stringify(body)});
+      if (selected.some(job => job.id === appState.detailJobId)) {
+        appState.detailJobId = null;
+        appState.detailRequest++;
+        $("#job-dialog").close();
+      }
+      if ($("#review-dialog").open && selected.some(job => job.id === $("#review-job-id").value))
+        $("#review-dialog").close();
+      const summary = reviews
+        ? `${result.cleared} ${result.cleared === 1 ? "job" : "jobs"} discarded without publishing.`
+        : `${result.cleared} ${result.cleared === 1 ? "entry" : "entries"} cleared.`;
+      if (result.warnings?.length) {
+        $("#clear-title").textContent = summary;
+        $("#clear-description").textContent = "Check the staging folders before removing any remaining files.";
+        $("#clear-error").textContent = result.warnings.join(" ");
+        $("#clear-list").replaceChildren();
+        $("#clear-files").hidden = true;
+        confirm.hidden = true;
+        $("#clear-cancel").textContent = "Done";
+        form.onsubmit = event => event.preventDefault();
+      } else {
+        dialog.close();
+        toast(summary);
+      }
+      await refresh().catch(() => toast("Saved. Reconnecting to the queue…", "error"));
+    } catch (error) {
+      $("#clear-error").textContent = error.message;
+    } finally {
+      form.removeAttribute("aria-busy");
+      for (const control of controls) control.disabled = false;
+    }
+  };
+  confirm.hidden = false;
+  $("#clear-cancel").textContent = "Cancel";
+  dialog.showModal();
+}
+
+$("#clear-cancel").addEventListener("click", () => $("#clear-dialog").close());
+$("#clear-dialog").addEventListener("cancel", event => {
+  if ($("#clear-form").hasAttribute("aria-busy")) event.preventDefault();
+});
+
 
 async function performAction(action, target) {
   if (action === "drives") {
@@ -2375,14 +2514,9 @@ async function performAction(action, target) {
     toast("Started. This disc will rip when a slot is available.");
     await syncAfterAction(); return;
   }
-  if (action === "clear-failed" || action === "dismiss-failed") {
-    const url = action === "clear-failed" ? "/api/jobs/failed/clear" : `/api/jobs/${target.dataset.job}/dismiss`;
-    const result = await api(url, {method: "POST"});
-    if (action === "clear-failed" && appState.overview.totals) {
-      appState.overview.totals.failed = 0;
-    }
-    toast(`${result.cleared} failed ${result.cleared === 1 ? "entry" : "entries"} cleared.`);
-    await syncAfterAction(); return;
+  if (["discard-review", "clear-reviews", "clear-failed", "dismiss-failed", "clear-terminal", "dismiss-terminal"].includes(action)) {
+    showClearDialog(action, target.dataset.job);
+    return;
   }
   if (action === "check-names") {
     await api(`/api/jobs/${target.dataset.job}/integration/check`, {
@@ -2718,9 +2852,16 @@ function updateSettingsLockState(data = appState.overview) {
     ].includes(j.status),
   );
   const supported = p.disc_folder_template != null;
+  const reviews = data.active_jobs.filter(j => j.status === "needs_review").length;
+  const running = data.active_jobs.some(j => !["needs_review", "awaiting_start"].includes(j.status));
+  $("#settings-lock-banner").hidden = !busy;
+  $("#settings-clear-reviews").hidden = !reviews;
+  $("#settings-lock-reason").textContent = running
+    ? "Some settings are locked while jobs are running or queued."
+    : `${reviews} ${reviews === 1 ? "job is" : "jobs are"} waiting for review. Finish or discard ${reviews === 1 ? "it" : "them"} to unlock all settings.`;
   $("#settings-protected").disabled = busy;
   $("#settings-lock-note").textContent = busy
-    ? "Locked while jobs are active. Queue limits, minimum free space, and automatic ripping can still change."
+    ? "Queue limits, minimum free space and automatic ripping can still change."
     : "These settings apply to new jobs.";
   $("#settings-slots").disabled = p.max_concurrent_rips == null;
   if ($("#settings-encode-slots"))
@@ -2845,6 +2986,7 @@ async function showView(view, section = "settings-queue") {
   }
   if (view === "settings") {
     selectSettingsSection(section);
+    updateSettingsLockState();
     await loadSettings();
   }
 }
@@ -3241,7 +3383,7 @@ $$("[data-activity-filter]").forEach((btn) => {
 // Backdrop click-to-close for native <dialog> elements
 $$("dialog").forEach((dialog) => {
   dialog.addEventListener("click", (event) => {
-    if (event.target !== dialog) return;
+    if (event.target !== dialog || dialog.querySelector("form[aria-busy=true]")) return;
     if (dialog.id === "job-dialog") {
       appState.detailJobId = null;
       dialog.close();

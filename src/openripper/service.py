@@ -9,11 +9,12 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import AsyncIterator
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from . import __version__
@@ -26,7 +27,7 @@ from .artwork import (
     verify_video,
 )
 from .config import Settings
-from .db import Database, Job, _model_dict, now_iso
+from .db import Database, Drive, Event, Job, Title, _model_dict, now_iso
 from .discovery import optical_hotplug_events, optical_media_labels
 from .episodes import (
     automatic_episode_assignments,
@@ -205,6 +206,11 @@ class RipperService:
     def _job_lock(self, job_id: str) -> asyncio.Lock:
         return self._job_locks.setdefault(job_id, asyncio.Lock())
 
+    def _forget_job(self, job_id: str) -> None:
+        self._live_progress.pop(job_id, None)
+        self._approved_rerips.discard(job_id)
+        self._selection_ids.pop(job_id, None)
+
     def _update_job(self, job_id: str, **fields: Any) -> None:
         self.database.update_job(job_id, **fields)
         if "status" in fields or "progress" in fields:
@@ -212,9 +218,7 @@ class RipperService:
             status = str(fields.get("status", prev_status))
             progress = float(fields.get("progress", prev_progress))
             if status in TERMINAL_STATUSES or status == "dismissed":
-                self._live_progress.pop(job_id, None)
-                self._approved_rerips.discard(job_id)
-                self._selection_ids.pop(job_id, None)
+                self._forget_job(job_id)
             else:
                 self._live_progress[job_id] = (status, progress)
 
@@ -1736,7 +1740,7 @@ class RipperService:
             await self.publish_job(job_id)
         except (OSError, ValueError) as exc:
             job = self.database.job_detail(job_id)
-            if job and job["status"] == "complete":
+            if job and job["status"] in {"complete", "dismissed"}:
                 raise
             await self._hold_publication(job_id, exc)
 
@@ -1744,6 +1748,8 @@ class RipperService:
         """Finish all titles together without replacing an existing disc folder."""
         job = self.database.job_detail(job_id)
         assert job
+        if job["status"] == "dismissed":
+            raise ValueError("Discarded reviews cannot be published")
         if job["media_type"] == "tv":
             await self.hold_tv_job(job_id)
             return
@@ -1863,6 +1869,8 @@ class RipperService:
         job = self.database.job_detail(job_id)
         if not job:
             raise KeyError(job_id)
+        if job["status"] == "dismissed":
+            raise ValueError("Discarded reviews cannot be published")
         ripped = [title for title in job["titles"] if title["selected"] and title["ripped_path"]]
         if not ripped:
             raise ValueError("This job has no completed title files to publish")
@@ -2298,6 +2306,101 @@ class RipperService:
         if isinstance(details, dict) and details.get("duplicate_job_id"):
             return dict(details)
         return None
+
+    def _delete_review_stage(self, job: Job) -> None:
+        stage = Path(job.stage_path)
+        expected = self.staging_folder(job.drive_id, job.media_type, job.id)
+        # Direct rips can put stage_path in the library. Never follow a redirected
+        # staging root or remove a sibling from an earlier attempt.
+        if (
+            job.final_path
+            or stage != expected
+            or stage.name != job.id
+            or stage.parent.name != ".openripper-staging"
+            or stage.resolve() != stage
+            or stage.is_mount()
+        ):
+            raise ValueError("Not an isolated staging directory")
+        if stage.exists():
+            children = list(stage.iterdir())
+            if any(child.is_symlink() or not child.is_file() for child in children):
+                raise ValueError("Unexpected staging directory contents")
+            with Session(self.database.engine) as session:
+                shared = select(Job.id).where(
+                    Job.id != job.id,
+                    (Job.stage_path == job.stage_path) | (Job.final_path == job.stage_path),
+                )
+                referenced = select(Title.id).where(
+                    Title.job_id != job.id,
+                    Title.ripped_path.in_([str(child) for child in children]),
+                )
+                if session.scalar(shared.limit(1)) or session.scalar(referenced.limit(1)):
+                    raise ValueError("Staging files are shared with another job")
+            shutil.rmtree(stage)
+        with Session(self.database.engine) as session, session.begin():
+            for title in session.scalars(select(Title).where(Title.job_id == job.id)):
+                if title.ripped_path and Path(title.ripped_path).parent == stage:
+                    title.ripped_path = ""
+            session.get_one(Job, job.id).stage_path = ""
+
+    async def discard_reviews(
+        self, job_ids: list[str], *, delete_staged: bool = False
+    ) -> dict[str, Any]:
+        if not job_ids or len(set(job_ids)) != len(job_ids):
+            raise ValueError("Select each review once")
+        # The job lock cache lives for the service lifetime. Never populate it
+        # from arbitrary request IDs, even though we recheck after acquiring locks.
+        with Session(self.database.engine) as session:
+            known = session.scalars(select(Job.id).where(Job.id.in_(job_ids))).all()
+            if len(known) != len(job_ids):
+                raise KeyError("Job not found")
+        warnings = []
+        async with AsyncExitStack() as locks:
+            for job_id in sorted(job_ids):
+                await locks.enter_async_context(self._job_lock(job_id))
+            # Validate the full selection under the same locks as metadata edits.
+            # Filesystem cleanup can only start once the dismissal has committed.
+            with Session(self.database.engine, expire_on_commit=False) as session, session.begin():
+                jobs = session.scalars(
+                    select(Job).where(Job.id.in_(job_ids)).order_by(Job.id).with_for_update()
+                ).all()
+                if len(jobs) != len(job_ids):
+                    raise KeyError("Job not found")
+                if any(job.status != "needs_review" for job in jobs):
+                    raise ValueError("The selection changed. Only pending reviews can be discarded")
+                loaded = {}
+                for job in jobs:
+                    job.status = "dismissed"
+                    job.completed_at = now_iso()
+                    session.add(
+                        Event(
+                            job_id=job.id,
+                            level="info",
+                            message="Review discarded",
+                            created_at=job.completed_at,
+                        )
+                    )
+                    drive = session.get(Drive, job.drive_id)
+                    if drive and drive.online and drive.disc_name == job.disc_name:
+                        loaded[drive.id] = drive.disc_name
+                        if drive.state == "needs_review":
+                            drive.state = "ready"
+                            drive.status_text = "Disc ready"
+            self._seen_drives.update(loaded)
+            self._media_labels.update(loaded)
+            for job in jobs:
+                self._forget_job(job.id)
+                if delete_staged and job.stage_path:
+                    try:
+                        await asyncio.to_thread(self._delete_review_stage, job)
+                    except (OSError, RuntimeError, ValueError, SQLAlchemyError):
+                        label = job.title or job.disc_name
+                        warning = f"Could not confirm cleanup of staged files for {label}."
+                        with suppress(SQLAlchemyError):
+                            self.database.add_event(warning, job_id=job.id, level="warning")
+                        warnings.append(warning)
+        await self.broadcast()
+        return {"cleared": len(job_ids), **({"warnings": warnings} if warnings else {})}
 
     async def skip_duplicate_job(self, job_id: str, *, eject: bool = True) -> dict[str, Any]:
         async with self._job_lock(job_id):

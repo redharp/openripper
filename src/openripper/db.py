@@ -16,6 +16,7 @@ from sqlalchemy import (
     Text,
     create_engine,
     event,
+    func,
     inspect,
     select,
     text,
@@ -506,9 +507,9 @@ class Database:
                     .limit(50)
                 ).all()
             ]
-            all_jobs = session.query(Job).count()
-            completed = session.query(Job).filter(Job.status == "complete").count()
-            failed = session.query(Job).filter(Job.status == "failed").count()
+            counts = dict(
+                session.execute(select(Job.status, func.count()).group_by(Job.status)).all()
+            )
             latest_handoffs = {}
             for event in session.scalars(
                 select(Event)
@@ -531,8 +532,9 @@ class Database:
             "active_jobs": active,
             "history": history,
             "totals": {
-                "all_jobs": all_jobs,
-                "completed": completed,
-                "failed": failed,
+                "all_jobs": sum(counts.values()),
+                "completed": counts.get("complete", 0),
+                "failed": counts.get("failed", 0),
+                "cancelled": counts.get("cancelled", 0),
             },
         }

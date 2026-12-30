@@ -17,11 +17,11 @@
         }
       })();
     </script>
-    <link rel="stylesheet" href="/assets/styles.css?v=0.8.0" />
-    <link rel="stylesheet" href="/assets/player.css?v=0.8.0" />
-    <link rel="stylesheet" href="/assets/library.css?v=0.8.0" />
-    <link rel="stylesheet" href="/assets/preferences.css?v=0.8.0" />
-    <script src="/assets/app.js?v=0.8.0" defer></script>
+    <link rel="stylesheet" href="/assets/styles.css?v=0.8.1" />
+    <link rel="stylesheet" href="/assets/player.css?v=0.8.1" />
+    <link rel="stylesheet" href="/assets/library.css?v=0.8.1" />
+    <link rel="stylesheet" href="/assets/preferences.css?v=0.8.1" />
+    <script src="/assets/app.js?v=0.8.1" defer></script>
     <script src="/assets/episodes.js?v=0.2.0" defer></script>
     <script src="/assets/integrations.js?v=0.2.0" defer></script>
   </head>
@@ -76,6 +76,7 @@
           <div id="feature"><div class="loading-state">Loading your rip queue…</div></div>
           <div class="queue-toolbar">
             <h2 id="lineup-heading">Queue</h2>
+            <button id="clear-reviews" class="text-button" data-action="clear-reviews" hidden>Clear reviews</button>
             <button id="storage-button" data-action="drives" aria-haspopup="dialog" hidden>
               <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v11H3ZM3 10h18"/></svg>
               <span>Storage</span>
@@ -174,7 +175,10 @@
             <h1>Rip history</h1>
             <p>Completed outputs, failed attempts, and cancelled jobs.</p>
           </div>
-          <div class="job-actions"><span id="history-count" class="muted">Last 50 jobs</span><button class="mini-button" data-action="clear-failed" title="Clear failed entries from the list">Clear failed rips</button></div>
+          <div class="job-actions">
+            <span id="history-count" class="muted">Last 50 jobs</span>
+            <button class="mini-button" data-action="clear-terminal" hidden>Clear failed &amp; cancelled</button>
+          </div>
         </div>
         <div class="filter-bar">
           <label class="field"
@@ -246,6 +250,10 @@
           ><a href="#settings-notifications">Notifications</a>
         </nav>
         <form id="settings-form">
+          <div id="settings-lock-banner" hidden>
+            <span id="settings-lock-reason"></span>
+            <button id="settings-clear-reviews" class="text-button" data-action="clear-reviews" type="button">Clear reviews</button>
+          </div>
           <section class="settings-section" id="settings-queue">
             <div>
               <h2>Queue &amp; automation</h2>
@@ -889,6 +897,7 @@
         </section>
         <div id="review-error" class="form-error" role="alert"></div>
         <div class="dialog-actions">
+          <button type="button" class="text-button discard" data-action="discard-review">Discard</button>
           <button class="button button-quiet" value="cancel" formnovalidate>
             Not yet
           </button>
@@ -967,6 +976,28 @@
           >
             Import and process names
           </button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="clear-dialog" aria-labelledby="clear-title" aria-describedby="clear-description">
+      <form id="clear-form">
+        <h2 id="clear-title"></h2>
+        <p id="clear-description"></p>
+        <div id="clear-list"></div>
+        <details id="staging-locations" hidden>
+          <summary>Staging folders</summary>
+          <div></div>
+        </details>
+        <label class="check-field" id="clear-files" hidden>
+          <input id="delete-staged" type="checkbox" />
+          <span>Also delete staged files
+            <small>Only temporary copies belonging to these jobs will be deleted. This cannot be undone.</small>
+          </span>
+        </label>
+        <p id="clear-error" class="form-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="button" id="clear-cancel" autofocus>Cancel</button>
+          <button type="submit" class="button button-danger" id="clear-confirm">Clear</button>
         </div>
       </form>
     </dialog>

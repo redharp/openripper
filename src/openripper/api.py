@@ -123,6 +123,13 @@ class DuplicateSkipRequest(BaseModel):
     eject: bool = True
 
 
+class DiscardReviewsRequest(BaseModel, extra="forbid"):
+    job_ids: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]] = Field(
+        min_length=1, max_length=200
+    )
+    delete_staged: bool = Field(default=False, strict=True)
+
+
 class DriveInitRequest(BaseModel):
     prepare_read: bool = False
 
@@ -690,28 +697,51 @@ def create_app(
                 422, "Could not load HandBrake presets. Check the executable path and try again"
             ) from None
 
-    @app.post("/api/jobs/failed/clear")
-    async def clear_failed():
-        count = database.execute("UPDATE jobs SET status='dismissed' WHERE status='failed'")
+    async def clear_history(*, include_cancelled: bool) -> dict[str, int]:
+        count = database.execute(
+            "UPDATE jobs SET status='dismissed' "
+            "WHERE status='failed' OR (status='cancelled' AND ?)",
+            (include_cancelled,),
+        )
         if count:
             noun = "entry" if count == 1 else "entries"
-            database.add_event(f"Cleared {count} failed {noun}")
+            scope = "failed or cancelled" if include_cancelled else "failed"
+            database.add_event(f"Cleared {count} {scope} {noun}")
             await service.broadcast()
         return {"cleared": count}
 
+    @app.post("/api/jobs/failed/clear")
+    async def clear_failed():
+        return await clear_history(include_cancelled=False)
+
+    @app.post("/api/jobs/terminal/clear")
+    async def clear_terminal():
+        return await clear_history(include_cancelled=True)
+
+    @app.post("/api/jobs/reviews/discard")
+    async def discard_reviews(payload: DiscardReviewsRequest) -> dict[str, Any]:
+        try:
+            return await service.discard_reviews(
+                payload.job_ids, delete_staged=payload.delete_staged
+            )
+        except KeyError as exc:
+            raise HTTPException(404, "Job not found") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.post("/api/jobs/{job_id}/dismiss")
-    async def dismiss_failed(job_id: str):
-        job = database.job_detail(job_id)
+    async def dismiss_terminal(job_id: str):
+        job = database.fetchone("SELECT status FROM jobs WHERE id=?", (job_id,))
         if not job:
             raise HTTPException(404, "Job not found")
-        if job["status"] != "failed":
-            raise HTTPException(409, "Only failed rips can be cleared")
+        if job["status"] not in ("failed", "cancelled"):
+            raise HTTPException(409, "Only failed or cancelled rips can be cleared")
         count = database.execute(
-            "UPDATE jobs SET status='dismissed' WHERE id=? AND status='failed'", (job_id,)
+            "UPDATE jobs SET status='dismissed' WHERE id=? AND status=?", (job_id, job["status"])
         )
         if count == 0:
-            raise HTTPException(409, "Only failed rips can be cleared")
-        database.add_event("Failed entry cleared", job_id=job_id)
+            raise HTTPException(409, "Job changed before it could be cleared")
+        database.add_event(f"{job['status'].capitalize()} entry cleared", job_id=job_id)
         await service.broadcast()
         return {"cleared": count}
 

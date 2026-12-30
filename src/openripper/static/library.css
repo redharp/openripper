@@ -11,8 +11,7 @@
   font-size: .92rem;
   font-variant-numeric: tabular-nums;
 }
-#view-history .job-actions { gap: 16px; }
-#view-history [data-action="clear-failed"]:disabled { display: none; }
+#view-history .job-actions { gap: 10px 16px; flex-wrap: wrap; }
 #view-history .filter-bar { gap: 10px; }
 #view-history .filter-bar .field { min-width: 0; }
 #view-history .field:first-child { position: relative; }
@@ -62,7 +61,7 @@
 #view-history th:first-child { width: 24%; }
 #view-history th:nth-child(2) { width: 15%; }
 #view-history th:nth-child(4) { width: max(105px, 13%); }
-#view-history th:last-child { width: 19%; }
+#view-history th:last-child { width: 22%; }
 #view-history td {
   vertical-align: middle;
   font-size: .9rem;
@@ -110,6 +109,13 @@
 #view-history .mini-button { border-color: var(--line); }
 #view-history .mini-button:hover { border-color: var(--line-strong); background: var(--surface-raised); }
 #view-history [data-action="retry"] { color: var(--accent-ink); }
+#view-history [data-action="dismiss-terminal"] {
+  padding-inline: 7px;
+  color: var(--muted);
+  background: none;
+  border-color: transparent;
+}
+#view-history [data-action="dismiss-terminal"]:hover { color: var(--ink); }
 #view-history #history-body td[colspan],
 #view-activity .activity-empty {
   text-align: center;
@@ -200,7 +206,12 @@
 @media (max-width: 500px) {
   #view-history .page-heading p { display: none; }
   #view-history .job-actions { width: 100%; justify-content: space-between; }
-  #view-history #history-body .history-actions { max-width: 150px; }
+  #view-history #history-body tr { grid-template-columns: 90px minmax(0, 1fr) auto; }
+  #view-history #history-body td:first-child:not([colspan]) { grid-column: 1 / 3; }
+  #view-history #history-body td:nth-child(2) { max-width: 110px; }
+  #view-history #history-body td:nth-child(5) { grid-column: 2 / -1; }
+  #view-history #history-body .history-actions { max-width: none; }
+  #view-history .history-actions .mini-button { padding-inline: 7px; }
   #view-history #history-body td time small { display: block; margin: 0; }
   #view-activity .activity-filters { width: 100%; }
   #view-activity .activity-filter-btn { flex: 1; padding: 10px; }
