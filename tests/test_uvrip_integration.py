@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import stat
 import struct
@@ -15,15 +16,13 @@ from fastapi.testclient import TestClient
 from openripper.api import create_app, create_ripper_backend
 from openripper.config import Settings
 from openripper.db import Database
-from openripper.desktop import desktop_settings
-from openripper.makemkv import MakeMKVBackend
 from openripper.metadata import MetadataMatch
 from openripper.ripper import (
-    CommandRipperBackend,
     DriveInfo,
-    OpenRipperEngineBackend,
     RipperError,
     TitleInfo,
+    UVRIPBackend,
+    choose_titles,
     drive_id,
     has_ambiguous_selection,
 )
@@ -33,9 +32,7 @@ CODING_HEVC = 0x24
 CODING_LPCM = 0x80
 PID_VIDEO_HEVC = 0x1011
 PID_AUDIO_LPCM = 0x1100
-HEVC_VPS = (
-    b"\x40\x01\x0c\x01\xff\xff\x01\x60\x00\x00\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00\x3c\x95\x98\x09"
-)
+HEVC_VPS = bytes.fromhex("40010c01ffff01600000030090000003000003003c959809")
 HEVC_SPS = (
     b"\x42\x01\x01\x01\x60\x00\x00\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00\x3c\xa0\x0c\x08\x0d"
     b"\x96\x59\x59\xa4\x93\x2b\xc0\x5a\x02\x00\x00\x07\xd2\x00\x00\xbb\x80\x10"
@@ -45,24 +42,19 @@ HEVC_PPS = b"\x44\x01\xc1\x72\xb4\x62\x40"
 
 def _locate_engine_binary() -> Path | None:
     if configured := os.getenv("OPENRIPPER_ENGINE_BIN", "").strip():
-        candidate = Path(configured)
-        if candidate.is_file():
-            return candidate
-    exe_name = "openripper-engine.exe" if os.name == "nt" else "openripper-engine"
-    sibling = (
-        Path(__file__).resolve().parents[2]
-        / "openripper-engine"
-        / "target"
-        / "release"
-        / exe_name
+        return Path(configured)
+    name = "uvrip.exe" if os.name == "nt" else "uvrip"
+    target = Path(__file__).resolve().parents[2] / "uvrip" / "engine" / "target"
+    return next(
+        (target / mode / name for mode in ("release", "debug") if (target / mode / name).is_file()),
+        None,
     )
-    return sibling if sibling.is_file() else None
 
 
 ENGINE_BIN = _locate_engine_binary()
 requires_engine = pytest.mark.skipif(
     ENGINE_BIN is None,
-    reason="compiled openripper-engine binary not found (set OPENRIPPER_ENGINE_BIN)",
+    reason="compiled uvrip binary not found (set OPENRIPPER_ENGINE_BIN)",
 )
 
 
@@ -179,10 +171,7 @@ def _encode_minimal_clpi(stream_pid: int, pts_45khz: int, spn: int) -> bytes:
     packed_48 = (1 << 34) | (1 << 18) | 1
     packed_be = struct.pack(">Q", packed_48)[2:8]
     ep_map = (
-        struct.pack(">BBH", 0, 1, stream_pid)
-        + packed_be
-        + struct.pack(">I", 14)
-        + pid_ep_table
+        struct.pack(">BBH", 0, 1, stream_pid) + packed_be + struct.pack(">I", 14) + pid_ep_table
     )
     cpi = struct.pack(">IBB", 2 + len(ep_map), 0, 1) + ep_map
 
@@ -205,15 +194,12 @@ def _write_minimal_unencrypted_bdmv(root: Path) -> int:
     arrival = 0
 
     idr_au = b"".join(
-        b"\x00\x00\x00\x01" + nal
-        for nal in (HEVC_VPS, HEVC_SPS, HEVC_PPS, b"\x26\x01\x11\x22\x33")
+        b"\x00\x00\x00\x01" + nal for nal in (HEVC_VPS, HEVC_SPS, HEVC_PPS, b"\x26\x01\x11\x22\x33")
     )
     trail_au = b"\x00\x00\x00\x01\x02\x01\x44\x55\x66"
     for idx, au in enumerate((idr_au, trail_au)):
         pes = _encode_pes_packet(0xE0, 180_000 + idx * 3_753, au)
-        video_cc, arrival = _push_bdav_ts_packets(
-            m2ts, PID_VIDEO_HEVC, video_cc, arrival, pes
-        )
+        video_cc, arrival = _push_bdav_ts_packets(m2ts, PID_VIDEO_HEVC, video_cc, arrival, pes)
 
     # 8 sample frames of 5.1 (6-channel) 16-bit 48 kHz Blu-ray LPCM (big-endian on disc).
     sample_frames = 8
@@ -222,9 +208,7 @@ def _write_minimal_unencrypted_bdmv(root: Path) -> int:
         for ch in range(6):
             lpcm_payload.extend(struct.pack(">H", (frame << 4) | (ch + 1)))
     lpcm_pes = _encode_pes_packet(0xBD, 180_000, bytes(lpcm_payload))
-    audio_cc, arrival = _push_bdav_ts_packets(
-        m2ts, PID_AUDIO_LPCM, audio_cc, arrival, lpcm_pes
-    )
+    audio_cc, arrival = _push_bdav_ts_packets(m2ts, PID_AUDIO_LPCM, audio_cc, arrival, lpcm_pes)
 
     mpls = _encode_minimal_mpls(
         clip_name="00001",
@@ -259,7 +243,7 @@ def _engine_settings(tmp_path: Path, command: str) -> Settings:
         tv_root=tmp_path / "lib" / "TV",
         database_url=f"sqlite:///{tmp_path / 'openripper.db'}",
         preferences_path=tmp_path / "config" / "openripper.json",
-        ripper_backend="openripper-engine",
+        ripper_backend="uvrip",
         engine_command=command,
         native_discovery=False,
         udev_discovery=False,
@@ -271,13 +255,13 @@ def _engine_settings(tmp_path: Path, command: str) -> Settings:
 @requires_engine
 @pytest.mark.asyncio
 async def test_engine_drives_and_compatibility_end_to_end(tmp_path, monkeypatch):
-    """Real binary drives and compatibility JSON round-trip through CommandRipperBackend."""
+    """Real binary drives and compatibility JSON round-trip through UVRIPBackend."""
     assert ENGINE_BIN is not None
-    monkeypatch.setenv("OPENRIPPER_ENGINE_MOCK", "1")
+    monkeypatch.setenv("UVRIP_ENGINE_MOCK", "1")
     settings = _engine_settings(tmp_path, str(ENGINE_BIN))
+    settings.native_discovery = True
     backend = create_ripper_backend(settings)
-    assert isinstance(backend, CommandRipperBackend)
-    assert backend.cancel_on_stdin_eof is True
+    assert isinstance(backend, UVRIPBackend)
 
     drives = await backend.list_drives()
     assert len(drives) == 1
@@ -289,7 +273,19 @@ async def test_engine_drives_and_compatibility_end_to_end(tmp_path, monkeypatch)
     compat = await backend.compatibility_info("/dev/sr0")
     assert compat.status == "ready"
     assert compat.bd_raw_data_read is True
-    assert compat.product
+    assert compat.drive_init_status == "Enabled"
+    assert "Simulated" in compat.message
+
+    async def progress(_frac, _phase):
+        pass
+
+    settings.audio_mode = "preferred"
+    settings.preferred_languages = "jpn"
+    settings.subtitle_mode = "none"
+    output = await backend.rip_title("mock://", 0, tmp_path / "out", progress)
+    assert "audio=[2] subtitles=[]" in output.read_text()
+    with pytest.raises(RipperError, match="already exists"):
+        await backend.rip_title("mock://", 0, output.parent, progress)
 
 
 @requires_engine
@@ -302,9 +298,7 @@ async def test_engine_scan_200_titles_exceeds_64kib_without_limit_overrun(tmp_pa
         capture_output=True,
         check=True,
     )
-    result_lines = [
-        line for line in raw.stdout.splitlines() if b'"type":"result"' in line
-    ]
+    result_lines = [line for line in raw.stdout.splitlines() if b'"type":"result"' in line]
     assert len(result_lines) == 1
     assert 65_536 < len(result_lines[0]) <= 1_048_576
 
@@ -320,7 +314,7 @@ raise SystemExit(subprocess.run(args, check=False).returncode)
 """,
     )
     settings = _engine_settings(tmp_path, wrapper)
-    backend = CommandRipperBackend(wrapper, settings)
+    backend = UVRIPBackend(wrapper, settings)
     events: list[tuple[float, str]] = []
 
     async def on_progress(frac: float, phase: str) -> None:
@@ -328,9 +322,10 @@ raise SystemExit(subprocess.run(args, check=False).returncode)
 
     titles = await backend.scan_disc("/dev/sr0", on_progress)
     assert len(titles) == 200
-    assert titles[0].index == 0
+    assert titles[0].recommended is True
+    assert titles[1].recommended is False
     assert titles[-1].index == 199
-    assert events
+    assert events[-1][0] == 1.0
 
 
 @requires_engine
@@ -344,7 +339,7 @@ async def test_engine_real_bdmv_scan_rip_and_verify_mkv_end_to_end(tmp_path):
 
     settings = _engine_settings(tmp_path, str(ENGINE_BIN))
     backend = create_ripper_backend(settings)
-    assert isinstance(backend, CommandRipperBackend)
+    assert isinstance(backend, UVRIPBackend)
 
     compat = await backend.compatibility_info(str(bdmv_dir))
     assert compat.status == "ready"
@@ -363,7 +358,7 @@ async def test_engine_real_bdmv_scan_rip_and_verify_mkv_end_to_end(tmp_path):
     assert titles[0].duration_seconds == 2
     assert titles[0].chapters == 1
     assert titles[0].size_bytes == m2ts_size
-    assert scan_events
+    assert scan_events[-1][0] == 1.0
 
     rip_events: list[tuple[float, str]] = []
 
@@ -385,7 +380,7 @@ async def test_engine_real_bdmv_scan_rip_and_verify_mkv_end_to_end(tmp_path):
     assert "A_PCM/INT/LIT" in codecs
 
     # Regression: verify-mkv exits 60 with a valid JSON report on container defects;
-    # CommandRipperBackend.verify_mkv must return that report instead of raising RipperError.
+    # UVRIPBackend.verify_mkv must return that report instead of raising RipperError.
     mutated = tmp_path / "mutated-big-endian-lpcm.mkv"
     raw_mkv = mkv_path.read_bytes()
     assert b"A_PCM/INT/LIT" in raw_mkv
@@ -409,36 +404,34 @@ def test_verify_mkv_timeout_scales_for_uhd_remux_files_and_caps_cleanly(tmp_path
     assert VERIFY_MKV_TIMEOUT <= _verify_mkv_timeout(small) < VERIFY_MKV_TIMEOUT + 1.0
 
     uhd = tmp_path / "uhd-84gb.mkv"
-    with uhd.open("wb") as fh:
-        fh.truncate(84 * 1024 * 1024 * 1024)
-    assert _verify_mkv_timeout(uhd) == float(VERIFY_MKV_MAX_TIMEOUT)
+    from unittest.mock import patch
+
+    with patch.object(Path, "stat", return_value=SimpleNamespace(st_size=84 * 1024**3)):
+        assert _verify_mkv_timeout(uhd) == float(VERIFY_MKV_MAX_TIMEOUT)
     assert _verify_mkv_timeout(tmp_path / "missing.mkv") == float(VERIFY_MKV_TIMEOUT)
 
 
-@requires_engine
 @pytest.mark.asyncio
-async def test_engine_cancel_closes_stdin_and_cleans_partial_files(tmp_path):
-    """Cancelling an openripper-engine rip closes stdin cleanly and removes .mkv.partial."""
-    assert ENGINE_BIN is not None
+async def test_cancel_closes_stdin_and_only_cleans_current_title(tmp_path):
     marker = tmp_path / "saw-stdin-eof.txt"
     wrapper = _make_executable_script(
         tmp_path,
         "engine-cancel-probe.py",
         f"""#!{sys.executable}
-import json, pathlib, subprocess, sys
+import json, pathlib, sys
 assert "--cancel-on-stdin-eof" in sys.argv
 out = pathlib.Path(sys.argv[sys.argv.index("--output") + 1])
 (out / "title_00.mkv.partial").write_bytes(b"staging")
+(out / "title_00.mkv").write_bytes(b"copying")
+(out / "other.mkv").write_bytes(b"unrelated")
 event = {{"v": 1, "type": "progress", "fraction": 0.25, "phase": "Ripping title"}}
 print(json.dumps(event), flush=True)
 sys.stdin.read()
 pathlib.Path({str(marker)!r}).write_text("eof", encoding="utf-8")
-res = subprocess.run([{str(ENGINE_BIN)!r}, *sys.argv[1:]], stdin=subprocess.DEVNULL, check=False)
-raise SystemExit(res.returncode)
+raise SystemExit(130)
 """,
     )
-    settings = _engine_settings(tmp_path, wrapper)
-    backend = CommandRipperBackend(wrapper, settings)
+    backend = UVRIPBackend(wrapper, _engine_settings(tmp_path, wrapper))
     started = asyncio.Event()
 
     async def on_progress(_frac: float, _phase: str) -> None:
@@ -452,52 +445,21 @@ raise SystemExit(res.returncode)
         await task
 
     assert marker.read_text(encoding="utf-8") == "eof"
-    assert list(out_dir.glob("*.mkv")) == []
-    assert list(out_dir.glob("*.mkv.partial")) == []
+    assert (out_dir / "other.mkv").read_bytes() == b"unrelated"
+    assert not list(out_dir.glob("title_00.mkv*"))
 
 
-def test_openripper_engine_config_resolution_and_backend_factory(tmp_path, monkeypatch):
-    """Config resolves openripper-engine command priority while preserving makemkv default."""
-    monkeypatch.setenv("OPENRIPPER_PREFERENCES_PATH", str(tmp_path / "absent.json"))
-    for var in (
-        "OPENRIPPER_RIPPER_BACKEND",
-        "OPENRIPPER_ENGINE_COMMAND",
-        "OPENRIPPER_RIPPER_COMMAND",
-        "OPENRIPPER_SIMULATE",
-    ):
+def test_uvrip_config_resolution_and_backend_factory(tmp_path, monkeypatch):
+    prefs = tmp_path / "prefs.json"
+    monkeypatch.setenv("OPENRIPPER_PREFERENCES_PATH", str(prefs))
+    for var in ("OPENRIPPER_RIPPER_BACKEND", "OPENRIPPER_ENGINE_COMMAND", "OPENRIPPER_SIMULATE"):
         monkeypatch.delenv(var, raising=False)
+    assert create_ripper_backend(Settings.from_env()).command == "uvrip"
 
-    default_settings = Settings.from_env()
-    assert default_settings.ripper_backend == "makemkv"
-    assert isinstance(create_ripper_backend(default_settings), MakeMKVBackend)
-
-    monkeypatch.setenv("OPENRIPPER_RIPPER_BACKEND", "openripper-engine")
-    env_default = Settings.from_env()
-    assert env_default.ripper_backend == "openripper-engine"
-    assert env_default.resolved_engine_command() == "openripper-engine"
-    backend = create_ripper_backend(env_default)
-    assert isinstance(backend, CommandRipperBackend)
-    assert backend.command == "openripper-engine"
-    assert backend.cancel_on_stdin_eof is True
-
-    monkeypatch.setenv("OPENRIPPER_RIPPER_COMMAND", "/opt/fallback/ripper")
-    env_fallback = Settings.from_env()
-    assert env_fallback.resolved_engine_command() == "/opt/fallback/ripper"
-    assert create_ripper_backend(env_fallback).command == "/opt/fallback/ripper"
-
-    monkeypatch.setenv("OPENRIPPER_ENGINE_COMMAND", "/opt/primary/openripper-engine")
-    env_override = Settings.from_env()
-    assert env_override.resolved_engine_command() == "/opt/primary/openripper-engine"
-    assert create_ripper_backend(env_override).command == "/opt/primary/openripper-engine"
-
-    app_settings = _engine_settings(tmp_path, "/opt/primary/openripper-engine")
-    with TestClient(create_app(settings=app_settings)) as client:
-        resp = client.get("/healthz")
-        assert resp.status_code == 200
-        assert resp.json()["backend"] == "openripper-engine"
-
-    with pytest.raises(ValueError, match="OPENRIPPER_RIPPER_COMMAND"):
-        Settings(ripper_backend="command", ripper_command="")
+    prefs.write_text(json.dumps({"ripper_backend": "uvrip", "engine_command": "saved-uvrip"}))
+    assert create_ripper_backend(Settings.from_env()).command == "saved-uvrip"
+    monkeypatch.setenv("OPENRIPPER_ENGINE_COMMAND", "env-uvrip")
+    assert create_ripper_backend(Settings.from_env()).command == "env-uvrip"
 
 
 def test_has_ambiguous_selection_near_twin_screen_pass_and_boundaries():
@@ -607,7 +569,7 @@ async def test_include_extras_does_not_bypass_movie_decoy_ambiguity_review(tmp_p
                 ),
             ]
 
-        async def rip_title(self, device, title_index, destination, progress):
+        async def rip_title(self, device, title_index, destination, progress, **kwargs):
             ripped_titles.append(title_index)
             out = destination / f"title_{title_index:02d}.mkv"
             out.write_bytes(b"video")
@@ -620,7 +582,7 @@ async def test_include_extras_does_not_bypass_movie_decoy_ambiguity_review(tmp_p
             return SimpleNamespace(
                 firmware_version="",
                 revision="",
-                libredrive_status="",
+                drive_init_status="",
                 status="ready",
                 message="Ready",
             )
@@ -685,7 +647,7 @@ async def test_engine_selection_id_binding_stats_keydb_and_stale_selection(tmp_p
     settings = _engine_settings(tmp_path, str(ENGINE_BIN))
     settings.keydb_path = str(keydb_file)
     backend = create_ripper_backend(settings)
-    assert isinstance(backend, OpenRipperEngineBackend)
+    assert isinstance(backend, UVRIPBackend)
     assert backend.supports_drive_init is True
 
     titles = await backend.scan_disc(str(bdmv_dir))
@@ -731,18 +693,15 @@ async def test_engine_selection_id_binding_stats_keydb_and_stale_selection(tmp_p
         )
     assert exc_info.value.code == "stale_selection"
 
-    # Compatibility fallback on a non-optical path surfaces the engine error, not MakeMKV.
+    assert not backend.selection_id_for(str(bdmv_dir), 0)
     missing_compat = await backend.compatibility_info(str(tmp_path / "no-such-device"), "BD-RE")
     assert missing_compat.status == "unknown"
     assert missing_compat.product == "BD-RE"
-    assert "makemkv" not in missing_compat.message.casefold()
+    assert "no-such-device" in missing_compat.message
 
 
 @pytest.mark.asyncio
-async def test_engine_adapter_contract_stats_phases_drive_init_and_compat_fallback(tmp_path):
-    """OpenRipperEngineBackend handles transfer telemetry, drive init, key check & compat."""
-    import json
-
+async def test_uvrip_transfer_stats_drive_check_init_and_eject(tmp_path):
     args_log = tmp_path / "argv-log.jsonl"
     fake_cli = _make_executable_script(
         tmp_path,
@@ -754,21 +713,21 @@ with open({str(args_log)!r}, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(argv) + "\\n")
 cmd = argv[0]
 dev = argv[argv.index("--device") + 1] if "--device" in argv else ""
-if cmd == "compatibility":
-    print("no BDMV directory on raw optical device", file=sys.stderr)
-    raise SystemExit(20)
+if cmd == "eject":
+    print(json.dumps({{"device": dev, "ejected": True}}))
+    raise SystemExit(0)
 if cmd == "check-drive-init":
     print(json.dumps({{"v": 1, "type": "scsi_intent", "opcode": 18}}), flush=True)
     if dev == "/dev/sr-compat":
         print(json.dumps({{
             "v": 1, "type": "result", "model": "BW-16D1HT", "firmware": "3.10",
-            "record_number": 42, "outcome": "compatible",
+            "profile": "test", "outcome": "compatible",
         }}), flush=True)
         raise SystemExit(0)
     if dev == "/dev/sr-active":
         print(json.dumps({{
             "v": 1, "type": "result", "model": "BDR-S13U", "firmware": "1.03",
-            "record_number": 77, "outcome": "already_active",
+            "profile": "test", "outcome": "already_active",
         }}), flush=True)
         raise SystemExit(0)
     if dev == "/dev/sr-unsupported":
@@ -790,12 +749,6 @@ if cmd == "init-drive":
         "runtime_status_verified": True, "read_setup_completed": "--prepare-read" in argv,
     }}), flush=True)
     raise SystemExit(0)
-if cmd == "check-keys":
-    print(json.dumps({{
-        "v": 1, "type": "result", "source": "keydb" if "--keydb" in argv else "makemkv_hk_cache",
-        "protected_sample_verified": True,
-    }}), flush=True)
-    raise SystemExit(0)
 if cmd == "rip":
     out = pathlib.Path(argv[argv.index("--output") + 1])
     out.mkdir(parents=True, exist_ok=True)
@@ -814,18 +767,18 @@ if cmd == "rip":
 raise SystemExit(2)
 """,
     )
-    backend = OpenRipperEngineBackend(fake_cli, _engine_settings(tmp_path, fake_cli))
+    backend = UVRIPBackend(fake_cli, _engine_settings(tmp_path, fake_cli))
 
     compat_supported = await backend.compatibility_info("/dev/sr-compat", "FallbackModel")
     assert compat_supported.status == "ready"
     assert compat_supported.product == "BW-16D1HT"
     assert compat_supported.firmware_version == "3.10"
-    assert compat_supported.libredrive_status == "Supported (bundled payload)"
-    assert compat_supported.bd_raw_data_read is True
+    assert compat_supported.drive_init_status == "Supported"
+    assert compat_supported.bd_raw_data_read is False
 
     compat_active = await backend.compatibility_info("/dev/sr-active")
     assert compat_active.status == "ready"
-    assert compat_active.libredrive_status == "Active"
+    assert compat_active.drive_init_status == "Active"
 
     compat_unsupported = await backend.compatibility_info("/dev/sr-unsupported", "BDR-212U")
     assert compat_unsupported.status == "needs_firmware"
@@ -835,27 +788,15 @@ raise SystemExit(2)
     compat_denied = await backend.compatibility_info("/dev/sr-denied", "BD-RE")
     assert compat_denied.status == "unknown"
     assert "Permission denied" in compat_denied.message
-    assert "makemkv" not in compat_denied.message.casefold()
-
-    sdf = tmp_path / "sdf.bin"
-    sdf.write_bytes(b"sdf")
-    init_res = await backend.init_drive("/dev/sr-active", prepare_read=True, sdf_path=sdf)
-    assert init_res["outcome"] == "activated"
+    init_res = await backend.init_drive("/dev/sr-active", prepare_read=True)
     assert init_res["read_setup_completed"] is True
+    await backend.eject("/dev/sr-active")
+    await backend.eject("mock://")
+    with pytest.raises(RipperError, match="physical drive"):
+        await backend.init_drive("mock://")
 
     keydb = tmp_path / "KEYDB.cfg"
     keydb.write_text("", encoding="utf-8")
-    hk = tmp_path / "_private_data.tar"
-    hk.write_bytes(b"")
-    keydb_res = await backend.check_keys("/mnt/disc", "BDMV/STREAM/00001.m2ts", keydb=keydb)
-    assert keydb_res["source"] == "keydb"
-    hk_res = await backend.check_keys("/mnt/disc", "BDMV/STREAM/00001.m2ts", hk_cache=hk)
-    assert hk_res["source"] == "makemkv_hk_cache"
-    with pytest.raises(ValueError):
-        await backend.check_keys("/mnt/disc", "BDMV/STREAM/00001.m2ts")
-    with pytest.raises(ValueError):
-        await backend.check_keys("/mnt/disc", "BDMV/STREAM/00001.m2ts", keydb=keydb, hk_cache=hk)
-
     stats_received: list[dict] = []
 
     async def on_progress(_frac: float, _phase: str) -> None:
@@ -888,85 +829,34 @@ raise SystemExit(2)
     logged = [json.loads(line) for line in args_log.read_text(encoding="utf-8").splitlines()]
     init_argv = next(argv for argv in logged if argv[0] == "init-drive")
     assert "--prepare-read" in init_argv
-    assert "--sdf" in init_argv
+    assert [args for args in logged if args[0] == "eject"] == [
+        ["eject", "--device", "/dev/sr-active", "--json"]
+    ]
     assert "--cancel-on-stdin-eof" in init_argv
     rip_argv = next(argv for argv in logged if argv[0] == "rip")
     assert "--keydb" in rip_argv and str(keydb) in rip_argv
     assert "--expected-selection" in rip_argv and digest in rip_argv
 
 
-def test_config_env_precedence_over_saved_preferences_and_desktop_discovery(tmp_path, monkeypatch):
-    """Explicit env vars override stale saved prefs; desktop auto-discovers engine binary."""
-    import json
-
-    prefs = tmp_path / "prefs.json"
-    saved_keydb = tmp_path / "saved.cfg"
-    saved_keydb.write_text("", encoding="utf-8")
-    prefs.write_text(
-        json.dumps(
-            {
-                "ripper_backend": "openripper-engine",
-                "engine_command": "/saved/openripper-engine",
-                "keydb_path": str(saved_keydb),
-            }
-        ),
-        encoding="utf-8",
+def test_api_uvrip_executable_change_capabilities_healthz_and_drive_init(tmp_path):
+    fake_engine = _make_executable_script(
+        tmp_path,
+        "uvrip-stub.py",
+        f"""#!{sys.executable}
+import json, sys
+if sys.argv[1] == "drives":
+    print(json.dumps({{"drives": []}}))
+    raise SystemExit(0)
+assert sys.argv[1] == "init-drive"
+if "--prepare-read" not in sys.argv:
+    print(json.dumps({{
+        "v": 1, "type": "error", "message": "Device unavailable",
+        "detail": {{"likely_cause": "another program has the drive", "log_file": "local.log"}}
+    }}))
+    raise SystemExit(20)
+print(json.dumps({{"v": 1, "type": "result", "firmware": "1.02", "outcome": "activated"}}))
+""",
     )
-    monkeypatch.setenv("OPENRIPPER_PREFERENCES_PATH", str(prefs))
-    for var in (
-        "OPENRIPPER_RIPPER_BACKEND",
-        "OPENRIPPER_ENGINE_COMMAND",
-        "OPENRIPPER_RIPPER_COMMAND",
-        "OPENRIPPER_KEYDB",
-    ):
-        monkeypatch.delenv(var, raising=False)
-
-    from_prefs = Settings.from_env()
-    assert from_prefs.ripper_backend == "openripper-engine"
-    assert from_prefs.engine_command == "/saved/openripper-engine"
-    assert from_prefs.keydb_path == str(saved_keydb)
-
-    # Explicit env vars must not be clobbered by stale preferences.json values.
-    env_keydb = tmp_path / "env.cfg"
-    env_keydb.write_text("", encoding="utf-8")
-    monkeypatch.setenv("OPENRIPPER_RIPPER_BACKEND", "makemkv")
-    monkeypatch.setenv("OPENRIPPER_ENGINE_COMMAND", "/env/openripper-engine")
-    monkeypatch.setenv("OPENRIPPER_KEYDB", str(env_keydb))
-    from_env = Settings.from_env()
-    assert from_env.ripper_backend == "makemkv"
-    assert from_env.engine_command == "/env/openripper-engine"
-    assert from_env.keydb_path == str(env_keydb)
-
-    # Desktop auto-discovery finds openripper-engine on PATH without changing default backend.
-    fake_bin_dir = tmp_path / "bin"
-    fake_bin_dir.mkdir()
-    exe_name = "openripper-engine.exe" if os.name == "nt" else "openripper-engine"
-    discovered = fake_bin_dir / exe_name
-    discovered.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    discovered.chmod(discovered.stat().st_mode | stat.S_IXUSR)
-
-    for var in (
-        "OPENRIPPER_PREFERENCES_PATH",
-        "OPENRIPPER_RIPPER_BACKEND",
-        "OPENRIPPER_ENGINE_COMMAND",
-        "OPENRIPPER_RIPPER_COMMAND",
-        "OPENRIPPER_KEYDB",
-    ):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("PATH", str(fake_bin_dir) + os.pathsep + os.environ.get("PATH", ""))
-
-    desk = desktop_settings(tmp_path / "desk-data")
-    assert desk.ripper_backend == "makemkv"
-    assert Path(desk.engine_command) == discovered
-
-    monkeypatch.setenv("OPENRIPPER_ENGINE_COMMAND", "/explicit/engine")
-    desk_explicit = desktop_settings(tmp_path / "desk-explicit")
-    assert desk_explicit.engine_command == "/explicit/engine"
-
-
-def test_api_live_backend_switch_capabilities_healthz_and_drive_init(tmp_path):
-    """PUT /api/settings hot-swaps backend & compat cache; capabilities/healthz/init work."""
-    fake_engine = _make_executable_script(tmp_path, "openripper-engine", "#!/bin/sh\nexit 0\n")
     keydb = tmp_path / "KEYDB.cfg"
     keydb.write_text("; test\n", encoding="utf-8")
 
@@ -976,7 +866,7 @@ def test_api_live_backend_switch_capabilities_healthz_and_drive_init(tmp_path):
         tv_root=tmp_path / "lib" / "TV",
         database_url=f"sqlite:///{tmp_path / 'api.db'}",
         preferences_path=tmp_path / "config" / "openripper.json",
-        ripper_backend="makemkv",
+        engine_command="not-installed-uvrip",
         native_discovery=False,
         udev_discovery=False,
         compatibility_check=False,
@@ -984,14 +874,11 @@ def test_api_live_backend_switch_capabilities_healthz_and_drive_init(tmp_path):
     )
     app = create_app(settings=settings)
     with TestClient(app) as client:
-        assert isinstance(app.state.service.backend, MakeMKVBackend)
         app.state.service._compatibility_checked.add("drive-1")
 
         cap_before = client.get("/api/capabilities").json()
-        assert cap_before["ripper_backend"] == "makemkv"
-        assert cap_before["drive_init_supported"] is False
-        assert cap_before["verify_mkv_supported"] is False
-        assert client.get("/healthz").json()["discovery"] == "makemkv-polling"
+        assert cap_before["engine_available"] is False
+        assert client.get("/healthz").json()["discovery"] == "uvrip-polling"
 
         base_payload = {
             "library_root": str(tmp_path / "lib"),
@@ -1001,7 +888,6 @@ def test_api_live_backend_switch_capabilities_healthz_and_drive_init(tmp_path):
             "rip_mode": "smart",
         }
 
-        # Invalid keydb_path (relative or missing) and command backend without command -> 422.
         rel_resp = client.put(
             "/api/settings",
             json={**base_payload, "keydb_path": "relative/KEYDB.cfg"},
@@ -1018,34 +904,33 @@ def test_api_live_backend_switch_capabilities_healthz_and_drive_init(tmp_path):
         )
         assert cmd_resp.status_code == 422
 
-        # Hot-swap to openripper-engine with explicit executable and KEYDB.cfg.
+        # Changing the executable must invalidate cached drive compatibility data.
         resp = client.put(
             "/api/settings",
             json={
                 **base_payload,
-                "ripper_backend": "openripper-engine",
+                "ripper_backend": "uvrip",
                 "engine_command": f"  {fake_engine}  ",
                 "keydb_path": str(keydb),
             },
         )
         assert resp.status_code == 200
         saved = resp.json()
-        assert saved["ripper_backend"] == "openripper-engine"
+        assert saved["ripper_backend"] == "uvrip"
         assert saved["engine_command"] == fake_engine
         assert saved["keydb_path"] == str(keydb.resolve())
-        assert isinstance(app.state.service.backend, OpenRipperEngineBackend)
+        assert isinstance(app.state.service.backend, UVRIPBackend)
         assert app.state.service.backend.command == fake_engine
         assert app.state.service._compatibility_checked == set()
 
         cap_after = client.get("/api/capabilities").json()
-        assert cap_after["ripper_backend"] == "openripper-engine"
+        assert cap_after["ripper_backend"] == "uvrip"
         assert cap_after["engine_available"] is True
         assert cap_after["engine_command"] == fake_engine
         assert cap_after["drive_init_supported"] is True
         assert cap_after["verify_mkv_supported"] is True
-        assert client.get("/healthz").json()["discovery"] == "openripper-engine-polling"
+        assert client.get("/healthz").json()["discovery"] == "uvrip-polling"
 
-        # Protected guard: cannot switch ripper_backend while a job is active (409).
         app.state.database.upsert_drive(
             DriveInfo(
                 id="drive-1",
@@ -1056,6 +941,16 @@ def test_api_live_backend_switch_capabilities_healthz_and_drive_init(tmp_path):
                 state="ready",
             ).to_dict()
         )
+        assert client.post("/api/drives/missing/init").status_code == 404
+        failed = client.post("/api/drives/drive-1/init")
+        assert failed.status_code == 503
+        assert "another program has the drive" in failed.json()["detail"]
+        assert "local.log" not in failed.json()["detail"]
+        initialized = client.post("/api/drives/drive-1/init", json={"prepare_read": True})
+        assert initialized.status_code == 200
+        assert initialized.json()["drive"]["firmware_version"] == "1.02"
+
+        # Changing the executable mid-job would invalidate scan results.
         app.state.database.create_job(
             {
                 "id": "job-active",
@@ -1067,37 +962,17 @@ def test_api_live_backend_switch_capabilities_healthz_and_drive_init(tmp_path):
         )
         busy_resp = client.put(
             "/api/settings",
-            json={**base_payload, "ripper_backend": "makemkv"},
+            json={**base_payload, "engine_command": "other-uvrip"},
         )
         assert busy_resp.status_code == 409
 
-        # POST /api/drives/{drive_id}/init returns 409 when service.init_drive is absent,
-        # and delegates cleanly when wired.
-        if not hasattr(app.state.service, "init_drive"):
-            assert client.post("/api/drives/drive-1/init").status_code == 409
-
-        async def fake_init_drive(drive_id: str, *, prepare_read: bool = False):
-            if drive_id == "missing":
-                raise KeyError(drive_id)
-            if drive_id == "busy":
-                raise ValueError("Drive is busy")
-            if drive_id == "err":
-                raise RipperError("SCSI failure", code="drive_transport_failed")
-            return {"drive_id": drive_id, "prepare_read": prepare_read, "outcome": "activated"}
-
-        app.state.service.init_drive = fake_init_drive  # type: ignore[attr-defined]
-        ok = client.post("/api/drives/drive-1/init", json={"prepare_read": True})
-        assert ok.status_code == 200
-        assert ok.json() == {"drive_id": "drive-1", "prepare_read": True, "outcome": "activated"}
-        assert client.post("/api/drives/missing/init").status_code == 404
-        assert client.post("/api/drives/busy/init").status_code == 409
-        assert client.post("/api/drives/err/init").status_code == 503
+        assert client.post("/api/drives/drive-1/init").status_code == 409
 
 
 @requires_engine
 @pytest.mark.asyncio
 async def test_service_end_to_end_real_engine_binary_scan_rip_verify_and_publish(tmp_path):
-    """Full RipperService -> OpenRipperEngineBackend -> real Rust binary scan/rip/verify-mkv."""
+    """Full RipperService -> UVRIPBackend -> real Rust binary scan/rip/verify-mkv."""
     assert ENGINE_BIN is not None
     bdmv_dir = tmp_path / "REAL_ENGINE_DISC"
     _write_minimal_unencrypted_bdmv(bdmv_dir)
@@ -1130,7 +1005,7 @@ raise SystemExit(res.returncode)
         tv_root=tmp_path / "library" / "TV",
         database_url=f"sqlite:///{tmp_path / 'openripper.db'}",
         preferences_path=tmp_path / "config" / "openripper.json",
-        ripper_backend="openripper-engine",
+        ripper_backend="uvrip",
         engine_command=wrapper,
         output_mode="disc",
         min_title_seconds=1,
@@ -1147,7 +1022,7 @@ raise SystemExit(res.returncode)
     database = Database(settings.database_url)
     database.initialize()
     backend = create_ripper_backend(settings)
-    assert isinstance(backend, OpenRipperEngineBackend)
+    assert isinstance(backend, UVRIPBackend)
     service = RipperService(settings, database, backend)
 
     await service.poll_once()
@@ -1170,9 +1045,111 @@ raise SystemExit(res.returncode)
     selection_id = evidence_event["details"]["titles"]["0"]["selection_id"]
     assert len(selection_id) == 64
 
-    import json as _json
-
-    rip_argv = _json.loads(argv_log.read_text(encoding="utf-8"))
-    assert "--expected-selection" in rip_argv
+    rip_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert rip_argv[rip_argv.index("--playlist") + 1] == "00100.mpls"
     assert rip_argv[rip_argv.index("--expected-selection") + 1] == selection_id
 
+
+async def test_uvrip_discovery_only_falls_back_when_os_enumeration_is_unsupported(
+    tmp_path, monkeypatch
+):
+    from openripper import discovery
+
+    monkeypatch.delenv("UVRIP_ENGINE_MOCK", raising=False)
+    command = _make_executable_script(
+        tmp_path,
+        "drives.py",
+        f"""#!{sys.executable}
+import json, sys
+assert sys.argv[1:] == ["drives", "--json"]
+print(json.dumps({{"drives": [{{"device": "/dev/sr4", "name": "BD-RE", "disc_name": "DEMO"}}]}}))
+""",
+    )
+    settings = _engine_settings(tmp_path, command)
+    settings.native_discovery = True
+    backend = UVRIPBackend(command, settings)
+    monkeypatch.setattr(discovery, "native_list_drives", lambda: [])
+    assert await backend.list_drives() == []
+    monkeypatch.setattr(discovery, "native_list_drives", lambda: None)
+    [drive] = await backend.list_drives()
+    assert drive.device == "/dev/sr4"
+    assert drive.state == "ready"
+    assert drive.id == drive_id(0, "BD-RE", "/dev/sr4")
+
+
+async def test_movie_selection_keeps_uvrip_recommendation_over_larger_alternate(tmp_path):
+    command = _make_executable_script(
+        tmp_path,
+        "scan.py",
+        f"""#!{sys.executable}
+import json
+print(json.dumps({{"v": 1, "type": "result", "titles": [
+    {{"index": 3, "duration_seconds": 6700, "size_bytes": 97000, "selected": False}},
+    {{"index": 1, "duration_seconds": 6500, "size_bytes": 88000, "selected": True}}
+]}}))
+""",
+    )
+    titles = await UVRIPBackend(command, _engine_settings(tmp_path, command)).scan_disc("mock://")
+    [feature] = choose_titles(titles, min_seconds=1200, media_type="movie")
+    assert feature.index == 1
+    [long_enough] = choose_titles(titles, min_seconds=6600, media_type="movie")
+    assert long_enough.index == 3
+    assert {title.index for title in titles if title.recommended} == {1}
+
+
+async def test_stderr_backpressure_does_not_hide_failed_exit_after_result(tmp_path):
+    command = _make_executable_script(
+        tmp_path,
+        "failed.py",
+        f"""#!{sys.executable}
+import json, sys
+print(json.dumps({{"v": 1, "type": "result", "titles": [{{"index": 0}}]}}), flush=True)
+sys.stderr.write("x" * (3 * 1024 * 1024) + "reader disconnected")
+raise SystemExit(20)
+""",
+    )
+    backend = UVRIPBackend(command, _engine_settings(tmp_path, command))
+    with pytest.raises(RipperError, match="reader disconnected") as failure:
+        await asyncio.wait_for(backend.scan_disc("mock://"), timeout=5)
+    assert len(str(failure.value)) < 16384
+
+
+async def test_repeated_progress_without_advancing_bytes_triggers_stall_cleanup(tmp_path):
+    command = _make_executable_script(
+        tmp_path,
+        "stall.py",
+        f"""#!{sys.executable}
+import json, pathlib, sys, time
+out = pathlib.Path(sys.argv[sys.argv.index("--output") + 1])
+(out / "title_00.mkv.partial").write_bytes(b"partial")
+for _ in range(100):
+    print(json.dumps({{"v": 1, "type": "progress", "fraction": 0.1, "bytes_done": 7}}), flush=True)
+    time.sleep(0.01)
+""",
+    )
+    settings = _engine_settings(tmp_path, command)
+    settings.rip_stall_timeout = 0.1
+    backend = UVRIPBackend(command, settings)
+
+    async def on_progress(_fraction: float, _phase: str):
+        pass
+
+    with pytest.raises(RipperError, match="timed out"):
+        await backend.rip_title("mock://", 0, tmp_path / "out", on_progress)
+    assert not (tmp_path / "out" / "title_00.mkv.partial").exists()
+
+
+@requires_engine
+def test_installation_check_scans_without_queuing_or_accessing_drives(tmp_path):
+    settings = _engine_settings(tmp_path, str(ENGINE_BIN))
+    settings.simulate = True
+    settings.auto_rip = False
+    app = create_app(settings)
+    with TestClient(app) as client:
+        before = client.get("/api/overview").json()["totals"]
+        result = client.post("/api/engine/test")
+        assert result.status_code == 200
+        assert result.json()["titles"] > 0
+        settings.engine_command = str(tmp_path / "missing")
+        assert client.post("/api/engine/test").status_code == 422
+        assert client.get("/api/overview").json()["totals"] == before

@@ -4,8 +4,8 @@ import pytest
 from test_autorip import finish, make_service
 
 from openripper.episodes import automatic_episode_assignments, has_explicit_episode
-from openripper.makemkv import TitleInfo
 from openripper.metadata import MetadataMatch
+from openripper.ripper import TitleInfo
 
 
 def title(title_id, name, *, selected=True, duplicate_of=None):
@@ -179,7 +179,7 @@ async def test_disc_ingest_publishes_only_verified_episode_sets(
     service = make_service(tmp_path, output_mode="library")
     service.backend.label = "EXAMPLE_SHOW_S02_D2"
 
-    async def scan(device):
+    async def scan(device, progress=None):
         return [
             TitleInfo(index=2, name="Example Show S02E04-E05", duration_seconds=1500),
             TitleInfo(index=7, name=second_name, duration_seconds=second_duration),
@@ -190,7 +190,7 @@ async def test_disc_ingest_publishes_only_verified_episode_sets(
             return MetadataMatch("Example Show", 2024, "tv", confidence, "tmdb", "42")
         return MetadataMatch("Example Show", None, "tv", confidence, "season marker")
 
-    async def rip(device, title_index, destination, progress):
+    async def rip(device, title_index, destination, progress, **kwargs):
         output = destination / f"Title {title_index}.mkv"
         output.write_bytes(f"test title {title_index}".encode())
         return output

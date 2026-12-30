@@ -24,7 +24,7 @@ def test_parse_windows_media_keys_by_drive_letter() -> None:
     assert parse_windows_media(output) == {"F:": "UltramanACE", "G:": "DISC_G"}
 
 
-def fake_linux(monkeypatch, statuses, *, output='', returncode=0):
+def fake_linux(monkeypatch, statuses, *, output="", returncode=0):
     """Provide stale sysfs/udev evidence plus independent hardware responses."""
     reads = []
 
@@ -54,18 +54,23 @@ def fake_linux(monkeypatch, statuses, *, output='', returncode=0):
         return status
 
     platform = SimpleNamespace(
-        name="posix", O_RDONLY=0, O_NONBLOCK=2048,
-        open=Mock(side_effect=open_device), close=Mock(),
+        name="posix",
+        O_RDONLY=0,
+        O_NONBLOCK=2048,
+        open=Mock(side_effect=open_device),
+        close=Mock(),
     )
     stale = [
         SimpleNamespace(
-            device_node=name, sys_name=PurePosixPath(name).name,
+            device_node=name,
+            sys_name=PurePosixPath(name).name,
             get={"ID_CDROM_MEDIA": "1", "ID_FS_LABEL": "PREVIOUS_DISC"}.get,
-        ) for name in statuses
+        )
+        for name in statuses
     ]
-    udev = SimpleNamespace(Context=Mock(return_value=SimpleNamespace(
-        list_devices=lambda **kwargs: stale
-    )))
+    udev = SimpleNamespace(
+        Context=Mock(return_value=SimpleNamespace(list_devices=lambda **kwargs: stale))
+    )
     monkeypatch.setitem(sys.modules, "pyudev", udev)
     monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(ioctl=ioctl))
     monkeypatch.setattr(discovery, "os", platform)
@@ -159,3 +164,22 @@ def test_windows_still_uses_volume_manager_without_linux_probe(monkeypatch):
     monkeypatch.setattr(discovery, "linux_disc_loaded", linux)
     assert discovery.optical_media_labels() == {"F:": "MOVIE"}
     linux.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell")
+def test_busy_windows_drive_is_skipped_before_readiness_probe(monkeypatch):
+    # A busy drive can block IsReady even when its volume label is never used.
+    devices = """
+    $busyDrive = [pscustomobject]@{ Name = 'E:'; DriveType = 'CDRom' }
+    $busyDrive | Add-Member ScriptProperty IsReady { $global:probed = $true; $false }
+    $idleDrive = [pscustomobject]@{
+        Name = 'F:'; DriveType = 'CDRom'; IsReady = $true; VolumeLabel = 'MOVIE'
+    }
+    """
+    query = discovery.WINDOWS_MEDIA_QUERY.replace(
+        "[System.IO.DriveInfo]::GetDrives()", "@($busyDrive, $idleDrive)"
+    )
+    monkeypatch.setattr(
+        discovery, "WINDOWS_MEDIA_QUERY", devices + query + "\nif ($probed) { 'X:|PROBED' }"
+    )
+    assert discovery.optical_media_labels(skip_devices={"e:"}) == {"F:": "MOVIE"}

@@ -1,27 +1,18 @@
 # syntax=docker/dockerfile:1.7
-FROM jlesage/makemkv:v26.09.2@sha256:bfdddd29c5a9958da3003df1e673de7ad6915c846723449c76196d4ef6ca1ca2 AS makemkv
-
-FROM python:3.14-alpine3.22
+# UVRIP's Linux release is dynamically linked against glibc.
+FROM python:3.14-slim-trixie
 ARG VERSION=0.4.1
 LABEL org.opencontainers.image.title="OpenRipper"
-LABEL org.opencontainers.image.description="Self-hosted automatic DVD and Blu-ray ripping"
+LABEL org.opencontainers.image.description="Self-hosted automatic Blu-ray ripping with UVRIP"
 LABEL org.opencontainers.image.version="${VERSION}"
 LABEL org.opencontainers.image.source="https://github.com/redharp/openripper"
 LABEL org.opencontainers.image.licenses="MIT"
 
-COPY --from=makemkv /opt/makemkv /opt/makemkv
-
-RUN apk add --no-cache \
-      eudev-libs \
-      ffmpeg \
-      openjdk21-jre-headless \
-      util-linux-misc \
-    && ln -s /usr/lib/libudev.so.1 /usr/lib/libudev.so \
-    && mkdir -p /opt/makemkv/appdata \
-    && tar -xf /opt/makemkv/share/MakeMKV/appdata.tar -C /opt/makemkv/appdata \
-    && sdf="$(find /opt/makemkv/appdata -name 'sdf_*.bin' -print -quit)" \
-    && test -n "$sdf" \
-    && ln -s "$sdf" /opt/makemkv/appdata/sdf.bin
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends eject ffmpeg libudev1 \
+    && rm -rf /var/lib/apt/lists/*
+COPY scripts/install_uvrip.py /tmp/install_uvrip.py
+RUN python /tmp/install_uvrip.py /opt/uvrip
 
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE alembic.ini ./
@@ -35,13 +26,11 @@ COPY docker/entrypoint.sh /usr/local/bin/openripper-entrypoint
 RUN chmod +x /usr/local/bin/openripper-entrypoint
 
 ENV HOME=/config \
-    PATH="/opt/makemkv/bin:${PATH}" \
+    PATH="/opt/uvrip:${PATH}" \
     PYTHONUNBUFFERED=1 \
     OPENRIPPER_DATABASE_URL=postgresql+psycopg://openripper:openripper@postgres:5432/openripper \
     OPENRIPPER_LIBRARY_ROOT=/media/library \
-    OPENRIPPER_PREFERENCES_PATH=/config/openripper.json \
-    OPENRIPPER_MAKEMKV_BIN=/opt/makemkv/bin/makemkvcon \
-    OPENRIPPER_SDF_PATH=/opt/makemkv/appdata/sdf.bin
+    OPENRIPPER_PREFERENCES_PATH=/config/openripper.json
 
 VOLUME ["/config", "/media/library"]
 EXPOSE 8080

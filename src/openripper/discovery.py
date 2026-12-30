@@ -42,10 +42,12 @@ def parse_blkid_label(output: str) -> str:
 
 
 # DriveInfo answers from the volume manager; Win32_CDROMDrive can stall while
-# MakeMKV holds the drive.
+# UVRIP holds the drive.
 WINDOWS_MEDIA_QUERY = (
+    "$busy = $env:OPENRIPPER_BUSY_LETTERS -split ','; "
     "[System.IO.DriveInfo]::GetDrives() | "
-    "Where-Object { $_.DriveType -eq 'CDRom' -and $_.IsReady } | "
+    "Where-Object { $busy -notcontains $_.Name.Substring(0, 2) "
+    "-and $_.DriveType -eq 'CDRom' -and $_.IsReady } | "
     "ForEach-Object { $_.Name.Substring(0, 2) + '|' + $_.VolumeLabel }"
 )
 
@@ -60,11 +62,12 @@ def parse_windows_media(output: str) -> dict[str, str]:
     return labels
 
 
-def windows_media_labels() -> dict[str, str]:
+def windows_media_labels(skip_devices: Collection[str] = ()) -> dict[str, str]:
     """Return loaded optical media labels keyed by drive letter, e.g. `F:`."""
     try:
         result = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_MEDIA_QUERY],
+            env={**os.environ, "OPENRIPPER_BUSY_LETTERS": ",".join(skip_devices)},
             check=False,
             capture_output=True,
             text=True,
@@ -321,7 +324,7 @@ def _windows_list_drives() -> list[DriveInfo] | None:
 
 
 def native_list_drives() -> list[DriveInfo] | None:
-    """Enumerate optical drives via OS APIs without spawning MakeMKV.
+    """Enumerate optical drives via OS APIs without spawning UVRIP.
 
     Returns `None` on unsupported platforms so callers can fall back cleanly.
     """
@@ -358,11 +361,7 @@ def optical_media_labels(
 ) -> dict[str, str]:
     """Return loaded optical media labels keyed by device (/dev/sr* or a drive letter)."""
     if os.name == "nt":
-        labels = windows_media_labels()
-        if skip_devices:
-            skip = {device.upper() for device in skip_devices}
-            labels = {dev: label for dev, label in labels.items() if dev.upper() not in skip}
-        return labels
+        return windows_media_labels(skip_devices)
 
     skipped = set(skip_devices)
     labels: dict[str, str] = {}

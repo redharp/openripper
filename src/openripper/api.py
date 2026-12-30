@@ -22,11 +22,10 @@ from sqlalchemy.exc import IntegrityError
 from . import __version__
 from .arr import PROVIDERS, ArrClient, ArrConfig, ArrError
 from .artwork import dashboard_thumbnail_path, poster_path, published_videos, thumbnail_path
-from .config import Settings
+from .config import Settings, uvrip_mock_enabled
 from .db import Database
 from .handbrake import list_presets
 from .integrations import handoff_state
-from .makemkv import MakeMKVBackend, SimulationBackend
 from .media_servers import (
     MEDIA_SERVER_PROVIDERS,
     MediaServerClient,
@@ -42,13 +41,13 @@ from .notifications import (
 )
 from .output import validate_template
 from .ripper import (
-    CommandRipperBackend,
     DriveInfo,
-    OpenRipperEngineBackend,
     RipperBackend,
     RipperError,
+    UVRIPBackend,
 )
 from .service import RipperService
+from .simulation import SimulationBackend
 from .storage import summarize_destinations
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -59,7 +58,7 @@ def _command_available(command: str) -> bool:
     candidate = (command or "").strip()
     if not candidate:
         return False
-    return bool(shutil.which(candidate) or Path(candidate).expanduser().is_file())
+    return bool(shutil.which(candidate))
 
 
 def _coerce_int(value: Any, *, allow_none: bool = False) -> int | None:
@@ -204,6 +203,10 @@ class StartRequest(BaseModel):
     media_type: str = Field(default="auto", pattern="^(auto|movie|tv)$")
 
 
+class AutoRipUpdate(BaseModel, extra="forbid"):
+    auto_rip: bool = Field(strict=True)
+
+
 class PreferencesUpdate(BaseModel):
     library_root: str = Field(min_length=1, max_length=1000)
     auto_rip: bool
@@ -231,9 +234,7 @@ class PreferencesUpdate(BaseModel):
     handbrake_keep_original: bool | None = None
     min_free_gb: float | None = Field(default=None, ge=0.0, le=10000.0, allow_inf_nan=False)
     max_concurrent_encodes: int | None = Field(default=None, ge=1, le=8)
-    ripper_backend: str | None = Field(
-        default=None, pattern="^(makemkv|openripper-engine|command)$"
-    )
+    ripper_backend: str | None = Field(default=None, pattern="^uvrip$")
     engine_command: str | None = Field(default=None, max_length=1000)
     keydb_path: str | None = Field(default=None, max_length=1000)
 
@@ -243,13 +244,9 @@ def websocket_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
 
 
 def create_ripper_backend(settings: Settings) -> RipperBackend:
-    if settings.simulate or settings.ripper_backend == "simulation":
+    if settings.simulate:
         return SimulationBackend()
-    if settings.ripper_backend == "openripper-engine":
-        return OpenRipperEngineBackend(settings.resolved_engine_command(), settings)
-    if settings.ripper_backend == "command":
-        return CommandRipperBackend(settings.ripper_command, settings)
-    return MakeMKVBackend(settings.makemkv_bin, settings.sdf_path, settings)
+    return UVRIPBackend(settings.resolved_engine_command(), settings)
 
 
 def create_app(
@@ -257,6 +254,11 @@ def create_app(
     backend: RipperBackend | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
+    if not settings.simulate and uvrip_mock_enabled():
+        raise ValueError(
+            "UVRIP_ENGINE_MOCK would write placeholders to your media library. "
+            "Unset it for real rips or use OPENRIPPER_SIMULATE=1 for the OpenRipper demo."
+        )
     database = Database(settings.database_url)
     custom_backend = backend is not None
     if backend is None:
@@ -276,7 +278,7 @@ def create_app(
 
     app = FastAPI(
         title="OpenRipper",
-        description="Self-hosted automatic DVD and Blu-ray ripping to your own storage",
+        description="Self-hosted Blu-ray ripping with UVRIP",
         version=__version__,
         lifespan=lifespan,
         docs_url="/api/docs",
@@ -312,17 +314,11 @@ def create_app(
             if settings.database_url.startswith("postgresql")
             else "sqlite",
             "database_ready": database_ready,
-            "backend": "simulation"
-            if settings.simulate or settings.ripper_backend == "simulation"
-            else settings.ripper_backend,
+            "backend": settings.active_backend,
             "discovery": (
-                ("udev+native" if settings.udev_discovery else "native-polling")
-                if settings.native_discovery
-                else (
-                    f"udev+{settings.ripper_backend}"
-                    if settings.udev_discovery
-                    else f"{settings.ripper_backend}-polling"
-                )
+                settings.discovery_source
+                if settings.udev_discovery or settings.simulate
+                else f"{settings.discovery_source}-polling"
             ),
         }
         return JSONResponse(payload, status_code=200 if database_ready else 503)
@@ -657,23 +653,33 @@ def create_app(
     @app.get("/api/capabilities")
     async def capabilities() -> dict[str, Any]:
         engine_cmd = settings.resolved_engine_command()
-        active_backend = (
-            "simulation"
-            if settings.simulate or settings.ripper_backend == "simulation"
-            else settings.ripper_backend
-        )
+        available = _command_available(engine_cmd)
         return {
             "tmdb_configured": bool(settings.tmdb_token),
             "ffmpeg_available": _command_available(settings.ffmpeg_bin),
             "handbrake_available": _command_available(settings.handbrake_bin),
             "live_settings": True,
-            "ripper_backend": active_backend,
-            "engine_available": _command_available(engine_cmd),
+            "ripper_backend": settings.active_backend,
+            "engine_available": available,
             "engine_command": engine_cmd,
-            "makemkv_available": _command_available(settings.makemkv_bin),
-            "drive_init_supported": bool(getattr(service.backend, "supports_drive_init", False)),
-            "verify_mkv_supported": callable(getattr(service.backend, "verify_mkv", None)),
+            "drive_init_supported": available
+            and bool(getattr(service.backend, "supports_drive_init", False)),
+            "verify_mkv_supported": available
+            and callable(getattr(service.backend, "verify_mkv", None)),
         }
+
+    @app.post("/api/engine/test")
+    async def test_engine() -> dict[str, int]:
+        # Isolate the probe from live playlist selections and the simulation backend.
+        probe = UVRIPBackend(settings.resolved_engine_command(), settings)
+        try:
+            async with asyncio.timeout(10):
+                titles = await probe.scan_disc("mock://")
+        except TimeoutError as exc:
+            raise HTTPException(504, "UVRIP did not finish the test scan in 10 seconds.") from exc
+        except RipperError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"titles": len(titles)}
 
     @app.get("/api/handbrake/presets")
     async def handbrake_presets():
@@ -709,6 +715,21 @@ def create_app(
         await service.broadcast()
         return {"cleared": count}
 
+    @app.patch("/api/settings")
+    async def set_auto_rip(payload: AutoRipUpdate) -> dict[str, Any]:
+        async with service._poll_lock:
+            updated = replace(settings, auto_rip=payload.auto_rip)
+            try:
+                persist_settings(updated)
+            except OSError as exc:
+                raise HTTPException(422, f"Could not save automatic ripping: {exc}") from exc
+            settings.auto_rip = updated.auto_rip
+            database.add_event(
+                "Automatic ripping enabled" if settings.auto_rip else "Automatic ripping paused"
+            )
+        await service.broadcast()
+        return settings.public_preferences()
+
     @app.put("/api/settings")
     async def save_settings(payload: PreferencesUpdate) -> dict[str, Any]:
         async with service._poll_lock:
@@ -740,11 +761,6 @@ def create_app(
                 if not keydb_candidate.is_file():
                     raise HTTPException(422, "keydb_path must point to an existing regular file")
                 values["keydb_path"] = str(keydb_candidate.resolve())
-            if values.get("ripper_backend") == "command" and not settings.ripper_command.strip():
-                raise HTTPException(
-                    422,
-                    "OPENRIPPER_RIPPER_COMMAND is required when ripper_backend is set to command",
-                )
             root = Path(values["library_root"]).expanduser()
             if not root.is_absolute():
                 raise HTTPException(422, "Use an absolute destination path on the ripper host")
@@ -829,8 +845,7 @@ def create_app(
             except OSError as exc:
                 raise HTTPException(422, f"Could not save destination/settings: {exc}") from exc
             backend_changed = (
-                updated.ripper_backend != settings.ripper_backend
-                or updated.engine_command != settings.engine_command
+                updated.engine_command != settings.engine_command
                 or updated.keydb_path != settings.keydb_path
             )
             for field in (*values, "movie_root", "tv_root"):

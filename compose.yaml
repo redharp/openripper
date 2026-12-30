@@ -43,7 +43,9 @@ services:
       OPENRIPPER_RIPPER_BACKEND: "${OPENRIPPER_RIPPER_BACKEND:-}"
       OPENRIPPER_ENGINE_COMMAND: "${OPENRIPPER_ENGINE_COMMAND:-}"
       OPENRIPPER_KEYDB: "${OPENRIPPER_KEYDB:-}"
-      OPENRIPPER_MAKEMKV_KEY: "${OPENRIPPER_MAKEMKV_KEY:-}"
+      OPENRIPPER_NATIVE_DISCOVERY: "${OPENRIPPER_NATIVE_DISCOVERY:-true}"
+      OPENRIPPER_RIP_OPEN_TIMEOUT: "${OPENRIPPER_RIP_OPEN_TIMEOUT:-600}"
+      OPENRIPPER_RIP_STALL_TIMEOUT: "${OPENRIPPER_RIP_STALL_TIMEOUT:-600}"
       OPENRIPPER_MAX_CONCURRENT_RIPS: "${OPENRIPPER_MAX_CONCURRENT_RIPS:-2}"
       OPENRIPPER_MIN_TITLE_SECONDS: "${OPENRIPPER_MIN_TITLE_SECONDS:-1200}"
       OPENRIPPER_POLL_INTERVAL: "${OPENRIPPER_POLL_INTERVAL:-8}"
@@ -61,7 +63,7 @@ services:
       - type: bind
         source: "${OPENRIPPER_LIBRARY_HOST_PATH:-./library}"
         target: /media/library
-    # MakeMKV discovers both /dev/sr* block devices and their /dev/sg* SCSI
+    # For fixed device mappings, include both /dev/sr* block devices and their /dev/sg* SCSI
     # generic partners. See docs/DEPLOYMENT.md for a least-privilege override.
 
 volumes:

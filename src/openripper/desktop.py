@@ -61,47 +61,35 @@ def is_openripper(url: str) -> bool:
 
 
 def _discover_engine_binary() -> str | None:
-    names = (
-        ("openripper-engine.exe", "openripper-engine")
-        if sys.platform == "win32"
-        else ("openripper-engine",)
-    )
-    search_dirs: list[Path] = [Path(sys.executable).resolve().parent]
-    meipass = getattr(sys, "_MEIPASS", None)
-    if getattr(sys, "frozen", False) and meipass:
-        search_dirs.append(Path(meipass))
-    for directory in search_dirs:
-        for name in names:
-            candidate = directory / name
-            if candidate.is_file():
-                return str(candidate)
-    for name in names:
-        if found := shutil.which(name):
-            return found
-    return None
+    name = "uvrip.exe" if sys.platform == "win32" else "uvrip"
+    root = Path(sys.executable).resolve().parent
+    for candidate in (root / "uvrip" / name, root / name):
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which(name)
 
 
 def desktop_settings(data_dir: Path, *, simulate: bool = False) -> Settings:
     """Use per-user state, independent of the install folder or working directory."""
     data_dir.mkdir(parents=True, exist_ok=True)
+    if simulate:
+        # Smoke checks must never touch real hardware, shares, or the user's database.
+        return Settings(
+            simulate=True,
+            auto_rip=False,
+            udev_discovery=False,
+            library_root=data_dir / "Library",
+            movie_root=data_dir / "Library/Movies",
+            tv_root=data_dir / "Library/TV",
+            database_url=f"sqlite:///{(data_dir / 'smoke.db').as_posix()}",
+            preferences_path=data_dir / "smoke-preferences.json",
+        )
     defaults = {
         "OPENRIPPER_DATABASE_URL": f"sqlite:///{(data_dir / 'openripper.db').as_posix()}",
         "OPENRIPPER_PREFERENCES_PATH": str(data_dir / "preferences.json"),
         "OPENRIPPER_LIBRARY_ROOT": str(data_dir / "Library"),
         "OPENRIPPER_UDEV_DISCOVERY": "false",
     }
-    mkv = shutil.which("makemkvcon64") or shutil.which("makemkvcon")
-    if not mkv:
-        for variable in ("ProgramFiles(x86)", "ProgramFiles"):
-            base = (os.environ.get(variable) or "").strip() or "C:/Program Files"
-            candidate = Path(base) / "MakeMKV"
-            for name in ("makemkvcon64.exe", "makemkvcon.exe"):
-                if (candidate / name).is_file():
-                    mkv = str(candidate / name)
-                    break
-            if mkv:
-                break
-    defaults["OPENRIPPER_MAKEMKV_BIN"] = mkv or "makemkvcon"
     # Don't mutate process environment or override existing deployment settings.
     previous = dict(os.environ)
     try:
@@ -113,26 +101,9 @@ def desktop_settings(data_dir: Path, *, simulate: bool = False) -> Settings:
         for key in defaults:
             if key not in previous:
                 os.environ.pop(key, None)
-    # Apply auto-discovered engine path only when neither env nor saved preferences set one.
-    if (
-        not settings.engine_command
-        and not settings.ripper_command
-        and "OPENRIPPER_ENGINE_COMMAND" not in os.environ
-        and (engine := _discover_engine_binary())
-    ):
-        settings.engine_command = engine
-    if simulate:
-        # Smoke checks must never touch real hardware, shares, or the user's database.
-        settings = Settings(
-            simulate=True,
-            auto_rip=False,
-            udev_discovery=False,
-            library_root=data_dir / "Library",
-            movie_root=data_dir / "Library/Movies",
-            tv_root=data_dir / "Library/TV",
-            database_url=f"sqlite:///{(data_dir / 'smoke.db').as_posix()}",
-            preferences_path=data_dir / "smoke-preferences.json",
-        )
+    # Portable installs can move between launches. Never persist a discovered path.
+    if engine := _discover_engine_binary():
+        settings.default_engine_command = engine
     return settings
 
 

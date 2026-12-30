@@ -10,9 +10,10 @@ from test_autorip import finish, make_service
 
 from openripper.config import Settings
 from openripper.db import Database
-from openripper.makemkv import SimulationBackend, TitleInfo
 from openripper.metadata import MetadataMatch
+from openripper.ripper import TitleInfo
 from openripper.service import RipperService, stage_bytes
+from openripper.simulation import SimulationBackend
 from openripper.storage import StorageHealthError
 
 
@@ -111,7 +112,7 @@ async def test_catalog_publishes_movie_with_mastering_suffix(tmp_path, monkeypat
     )
     service.backend.label = "EXAMPLE_UPK76"
 
-    async def scan(_device):
+    async def scan(_device, progress=None):
         return [TitleInfo(index=0, duration_seconds=5400, name="MainFeature")]
 
     async def request(client, method, route, **kwargs):
@@ -237,8 +238,9 @@ async def test_startup_recovery_preserves_publishing_and_cleans_only_marked_dire
     direct_dir = service.settings.movie_root / "Interrupted Movie (2024)"
     direct_dir.mkdir(parents=True)
     (direct_dir / ".openripper-in-progress").write_text("job-direct", encoding="utf-8")
-    (direct_dir / "partial.mkv").write_bytes(b"partial")
-    (direct_dir / "makemkv.log").write_text("log", encoding="utf-8")
+    (direct_dir / "title_00.mkv").write_bytes(b"completed")
+    (direct_dir / "title_01.mkv.partial").write_bytes(b"partial")
+    (direct_dir / "personal.mkv").write_bytes(b"preserve")
     service.database.create_job(
         {
             "id": "job-direct",
@@ -249,6 +251,10 @@ async def test_startup_recovery_preserves_publishing_and_cleans_only_marked_dire
             "status": "ripping",
             "stage_path": str(direct_dir),
         }
+    )
+
+    service.database.replace_titles(
+        "job-direct", [TitleInfo(index=i, selected=True).to_dict() for i in range(2)]
     )
 
     # 3. Interrupted job pointing at an unmarked user folder -> user files untouched.
@@ -282,7 +288,8 @@ async def test_startup_recovery_preserves_publishing_and_cleans_only_marked_dire
         assert direct is not None
         assert direct["status"] == "failed"
         assert direct["stage_path"] == ""
-        assert not direct_dir.exists()
+        assert [p.name for p in direct_dir.iterdir()] == ["personal.mkv"]
+        assert (direct_dir / "personal.mkv").read_bytes() == b"preserve"
 
         unmarked = service.database.job_detail("job-unmarked")
         assert unmarked is not None
@@ -541,8 +548,8 @@ async def test_storage_preflight_blocks_unhealthy_share_and_emits_warning(
             str(folder),
         )
 
-    async def fail_if_ripped(*args):
-        pytest.fail("MakeMKV rip_title should not run when storage pre-flight fails")
+    async def fail_if_ripped(*args, **kwargs):
+        pytest.fail("UVRIP rip_title should not run when storage pre-flight fails")
 
     monkeypatch.setattr("openripper.service.optical_media_labels", lambda **_: {})
     monkeypatch.setattr("openripper.service.preflight_storage", fail_preflight)

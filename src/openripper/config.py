@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+_LEGACY_BACKENDS = {"makemkv", "openripper-engine", "command"}
+
 MEDIA_SERVER_PROVIDERS = ("jellyfin", "plex")
 NOTIFICATION_PROVIDERS = ("webhook", "home_assistant")
 NOTIFICATION_EVENTS = (
@@ -89,6 +91,11 @@ def _bool(name: str, default: bool) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def uvrip_mock_enabled() -> bool:
+    # Match UVRIP v1's case-sensitive environment parser.
+    return _env_nonempty("UVRIP_ENGINE_MOCK") in {"1", "true", "TRUE", "yes"}
+
+
 @dataclass(slots=True)
 class Settings:
     library_root: Path = Path("/media/library")
@@ -106,18 +113,15 @@ class Settings:
     auto_publish_confidence: float = 0.88
     rip_mode: str = "smart"
     tmdb_token: str | None = field(default=None, repr=False)
-    makemkv_bin: str = "makemkvcon"
-    makemkv_key: str | None = field(default=None, repr=False)
-    ripper_backend: str = "makemkv"
-    ripper_command: str = ""
+    ripper_backend: str = "uvrip"
     engine_command: str = ""
+    default_engine_command: str = "uvrip"
     keydb_path: str = ""
     native_discovery: bool = True
     rip_open_timeout: int = 600
     rip_stall_timeout: int = 600
     udev_discovery: bool = True
     compatibility_check: bool = True
-    sdf_path: Path = Path("/opt/makemkv/appdata/sdf.bin")
     simulate: bool = False
     output_mode: str = "library"
     preferences_path: Path = Path("config/openripper.json")
@@ -165,15 +169,17 @@ class Settings:
         self.ripper_backend = self.ripper_backend.strip().lower()
         self.engine_command = str(self.engine_command or "").strip()
         self.keydb_path = str(self.keydb_path or "").strip()
-        if self.ripper_backend not in {"makemkv", "openripper-engine", "command", "simulation"}:
-            raise ValueError(
-                "OPENRIPPER_RIPPER_BACKEND must be makemkv, openripper-engine, command or "
-                "simulation"
-            )
-        if self.ripper_backend == "command" and not self.ripper_command.strip():
-            raise ValueError(
-                "OPENRIPPER_RIPPER_COMMAND is required when OPENRIPPER_RIPPER_BACKEND=command"
-            )
+        if self.ripper_backend in _LEGACY_BACKENDS:
+            self.ripper_backend = "uvrip"
+        if self.ripper_backend == "simulation":
+            # Use the same safety gates for both ways to enable the demo.
+            self.simulate = True
+            self.ripper_backend = "uvrip"
+        if self.ripper_backend != "uvrip":
+            raise ValueError("OPENRIPPER_RIPPER_BACKEND must be uvrip or simulation")
+        executable = self.engine_command.replace("\\", "/").split("/")[-1].lower()
+        if executable.removesuffix(".exe") in {"openripper-engine", "makemkvcon", "makemkvcon64"}:
+            self.engine_command = ""
         if self.rip_open_timeout < 10:
             raise ValueError("OPENRIPPER_RIP_OPEN_TIMEOUT must be at least 10 seconds")
         if self.rip_stall_timeout < 10:
@@ -286,11 +292,20 @@ class Settings:
         }
 
     def resolved_engine_command(self) -> str:
-        return (
-            self.engine_command.strip()
-            or self.ripper_command.strip()
-            or "openripper-engine"
-        )
+        if self.engine_command:
+            return os.path.expanduser(self.engine_command)
+        return self.default_engine_command
+
+    @property
+    def active_backend(self) -> str:
+        return "simulation" if self.simulate else self.ripper_backend
+
+    @property
+    def discovery_source(self) -> str:
+        if self.simulate:
+            return "simulation"
+        source = "native" if self.native_discovery else self.ripper_backend
+        return f"udev+{source}" if self.udev_discovery else source
 
     @property
     def staging_root(self) -> Path:
@@ -335,10 +350,7 @@ class Settings:
             ),
             rip_mode=_env_nonempty("OPENRIPPER_RIP_MODE", "smart").lower(),
             tmdb_token=_env_nonempty("OPENRIPPER_TMDB_TOKEN"),
-            makemkv_bin=_env_nonempty("OPENRIPPER_MAKEMKV_BIN", "makemkvcon"),
-            makemkv_key=_env_nonempty("OPENRIPPER_MAKEMKV_KEY"),
-            ripper_backend=_env_nonempty("OPENRIPPER_RIPPER_BACKEND", "makemkv").lower(),
-            ripper_command=_env_nonempty("OPENRIPPER_RIPPER_COMMAND", ""),
+            ripper_backend=_env_nonempty("OPENRIPPER_RIPPER_BACKEND", "uvrip"),
             engine_command=_env_nonempty("OPENRIPPER_ENGINE_COMMAND", ""),
             keydb_path=_env_nonempty("OPENRIPPER_KEYDB", ""),
             native_discovery=_bool("OPENRIPPER_NATIVE_DISCOVERY", True),
@@ -346,9 +358,6 @@ class Settings:
             rip_stall_timeout=int(_env_nonempty("OPENRIPPER_RIP_STALL_TIMEOUT", "600")),
             udev_discovery=_bool("OPENRIPPER_UDEV_DISCOVERY", True),
             compatibility_check=_bool("OPENRIPPER_COMPATIBILITY_CHECK", True),
-            sdf_path=Path(
-                _env_nonempty("OPENRIPPER_SDF_PATH", "/opt/makemkv/appdata/sdf.bin")
-            ).expanduser(),
             simulate=_bool("OPENRIPPER_SIMULATE", False),
             ffmpeg_bin=_env_nonempty("OPENRIPPER_FFMPEG_BIN", "ffmpeg"),
             verify_video=_bool("OPENRIPPER_VERIFY_VIDEO", True),
@@ -363,6 +372,10 @@ class Settings:
         if settings.preferences_path.is_file():
             loaded = json.loads(settings.preferences_path.read_text(encoding="utf-8"))
             preferences = loaded if isinstance(loaded, dict) else {}
+            # Legacy preferences may name an arbitrary external CLI with a different protocol.
+            saved_backend = str(preferences.get("ripper_backend", "")).strip().lower()
+            if saved_backend in _LEGACY_BACKENDS:
+                preferences.pop("engine_command", None)
             root = preferences.get("library_root")
             saved_movie = preferences.get("movie_root")
             saved_tv = preferences.get("tv_root")
@@ -515,7 +528,7 @@ class Settings:
 
 _ENV_PREFERENCE_OVERRIDES: dict[str, tuple[str, ...]] = {
     "ripper_backend": ("OPENRIPPER_RIPPER_BACKEND",),
-    "engine_command": ("OPENRIPPER_ENGINE_COMMAND", "OPENRIPPER_RIPPER_COMMAND"),
+    "engine_command": ("OPENRIPPER_ENGINE_COMMAND",),
     "keydb_path": ("OPENRIPPER_KEYDB",),
 }
 

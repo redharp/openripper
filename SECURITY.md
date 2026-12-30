@@ -24,6 +24,6 @@ The default Docker configuration grants broad device access to support drive
 hotplug. Prefer the fixed-device override when practical. Limit the mounted
 destination and configuration directories to what the app needs.
 
-Keep database passwords, MakeMKV keys, TMDB tokens, and saved preferences out of
+Keep database passwords, disc keys, TMDB tokens, and saved preferences out of
 Git. Back up your database and media independently. Simulation is not proof of
 hardware compatibility or a security audit.

@@ -8,15 +8,15 @@ Web dashboard for a self-hosted ripping service.
 
 ## Product purpose
 
-Automatically start ripping an inserted DVD or Blu-ray video disc into the user's
-configured destination. Video DVDs and Blu-rays are the initial scope.
-Audio CDs are outside this release.
+Automatically rip an inserted Blu-ray to the configured destination.
+Supported media include UHD Blu-rays on compatible drives. DVD and audio CD
+ripping are outside this release.
 
 ## Capabilities and constraints
 
 MIT-licensed Python application using FastAPI, SQLAlchemy and a small vanilla
 JavaScript dashboard. Linux Docker deployment and native Windows launchers.
-MakeMKV supplies the optical ripping engine under its separate license.
+UVRIP handles Blu-ray scanning, track selection, MKV writing and verification.
 Library mode is the default, naming confidently identified movies and episodes
 into the library while holding uncertain matches for review. Optional disc-folder
 mode writes raw disc folders without naming review.

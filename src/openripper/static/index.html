@@ -3,11 +3,11 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#edf1f6" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#0e141f" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f5f6f8" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#151619" media="(prefers-color-scheme: dark)" />
     <meta
       name="description"
-      content="OpenRipper — your DVD and Blu-ray rip queue."
+      content="OpenRipper — your Blu-ray rip queue."
     />
     <title>OpenRipper · Rip queue</title>
     <script>
@@ -18,62 +18,42 @@
         }
       })();
     </script>
-    <link rel="stylesheet" href="/assets/styles.css?v=0.6.0" />
-    <script src="/assets/app.js?v=0.6.0" defer></script>
-    <script src="/assets/episodes.js?v=0.1.1" defer></script>
+    <link rel="stylesheet" href="/assets/styles.css?v=0.7.0" />
+    <script src="/assets/app.js?v=0.7.0" defer></script>
+    <script src="/assets/episodes.js?v=0.2.0" defer></script>
     <script src="/assets/integrations.js?v=0.2.0" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">Skip to rip queue</a>
     <header class="topbar">
-      <a class="brand" href="/" aria-label="OpenRipper home"
-        ><svg viewBox="0 0 28 28" width="28" height="28" aria-hidden="true">
-          <circle
-            cx="14"
-            cy="14"
-            r="11"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-          />
-          <circle
-            cx="14"
-            cy="14"
-            r="3"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-          />
-          <path
-            d="M14 3v5M20 14h5"
-            stroke="currentColor"
-            stroke-width="2"
-          /></svg
-        ><strong>OpenRipper</strong></a
-      >
+      <a class="brand" href="/" aria-label="OpenRipper home">
+        <svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
+          <circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" stroke-width="5" stroke-dasharray="70 12" transform="rotate(-21 16 16)"/>
+          <circle cx="16" cy="16" r="6" fill="none" stroke="currentColor" stroke-width="4"/>
+          <path d="M18 14 29 3" stroke="currentColor" stroke-width="3.4" stroke-linecap="round"/>
+        </svg>
+        <strong>OpenRipper</strong>
+      </a>
       <nav aria-label="Main navigation">
         <button
           class="nav-button selected"
           data-view="queue"
           aria-current="page"
         >
-          Queue <span id="queue-count">0</span>
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1"/></svg> Queue <span id="queue-count">0</span>
         </button>
-        <button class="nav-button" data-view="history">History</button>
-        <button class="nav-button" data-view="activity">Activity</button>
+        <button class="nav-button" data-view="history"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 1.7 7.5M12 7v5l3 2"/></svg> History</button>
+        <button class="nav-button" data-view="activity"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg> Activity</button>
         <button class="nav-button" data-view="settings" id="settings-button">
-          Settings
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h3m4 0h9M4 17h9m4 0h3M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg> Settings
         </button>
       </nav>
       <div class="topbar-meta">
-        <button
-          id="theme-toggle"
-          class="theme-toggle"
-          type="button"
-          title="Switch color theme (Auto / Light / Dark)"
-          aria-label="Color theme: Auto"
-        >
-          Theme: Auto
+        <span id="simulation-notice" title="Simulated drives write placeholder files" hidden>Simulation</span>
+        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Color theme">
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="9"/><path fill="currentColor" stroke="none" d="M12 3a9 9 0 1 1 0 18Z"/>
+          </svg>
         </button>
         <span id="socket-state" class="connection"
           ><i></i><span>Connecting</span></span
@@ -84,10 +64,6 @@
       <div id="connection-alert" class="notice warning" role="status" hidden>
         Connection lost. Displayed progress may be out of date. Reconnecting…
       </div>
-      <p id="simulation-notice" class="notice" hidden>
-        Preview mode · Simulated drives and placeholder files. Your real rips
-        are unaffected.
-      </p>
       <p id="service-notice" class="notice" hidden>
         New queue controls and TV detection are ready. The service needs a
         restart after active rips finish to enable them.
@@ -98,16 +74,16 @@
             <h1>Rip queue</h1>
             <p id="queue-summary">Connecting to your ripper…</p>
           </div>
-          <button class="button" data-view="settings" id="capacity-button">
-            Concurrent rips
-          </button>
+          <div class="queue-toolbar">
+            <button id="automation-status" type="button" role="switch" aria-checked="false" disabled>Auto-rip</button>
+            <button class="button" data-view="settings" id="capacity-button" title="Change concurrent rips">Concurrent rips</button>
+          </div>
+        </div>
+        <div id="engine-warning" class="notice warning" role="status" hidden>
+          UVRIP couldn’t be found. <button class="text-button" data-view="settings" data-section="settings-engine">Check engine settings</button>
         </div>
         <div class="workspace">
           <div class="queue-column">
-            <div class="queue-toolbar">
-              <span id="automation-status">Checking automation…</span
-              ><span id="queue-note">Inserted discs appear here</span>
-            </div>
             <div id="queue">
               <div class="loading-state">Loading your rip queue…</div>
             </div>
@@ -142,10 +118,10 @@
               <div class="section-heading">
                 <h2>Drives <span id="drive-count"></span></h2>
                 <button id="scan-button" class="text-button" type="button">
-                  Refresh
+                  <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 5v6h-6M3 19v-6h6M21 11a9 9 0 0 0-16-4M3 13a9 9 0 0 0 16 4"/></svg> Refresh
                 </button>
               </div>
-              <p id="drive-summary" class="muted">
+              <p id="drive-summary" class="sr-only">
                 Looking for connected drives…
               </p>
               <div id="drive-grid"></div>
@@ -153,27 +129,36 @@
             <section class="destination">
               <div class="section-heading">
                 <h2>Destinations</h2>
-                <button class="text-button" data-view="settings">Edit</button>
+                <button class="text-button" data-view="settings" data-section="settings-naming">Edit</button>
               </div>
               <div class="destination-item">
                 <div class="destination-head">
-                  <p class="field-help">Movies</p>
+                  <p class="field-help"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"/></svg> Movies</p>
                   <span id="destination-movies-health" class="storage-health" hidden></span>
                 </div>
                 <p id="destination-path" class="path">Loading…</p>
+                <meter aria-label="Space used for movies" hidden></meter>
                 <p id="destination-movies-warning" class="storage-warning" hidden></p>
               </div>
               <div class="destination-item">
                 <div class="destination-head">
-                  <p class="field-help">TV shows</p>
+                  <p class="field-help"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"/></svg> TV shows</p>
                   <span id="destination-tv-health" class="storage-health" hidden></span>
                 </div>
                 <p id="destination-tv-path" class="path">Loading…</p>
+                <meter aria-label="Space used for tv" hidden></meter>
                 <p id="destination-tv-warning" class="storage-warning" hidden></p>
               </div>
-              <p id="output-description" class="muted"></p>
-              <p id="eject-description" class="muted"></p>
+              <details class="output-info">
+                <summary>After ripping</summary>
+                <p id="output-description" class="muted"></p>
+                <p id="eject-description" class="muted"></p>
+              </details>
             </section>
+            <button class="engine-link" data-view="settings" data-section="settings-engine">
+              <span id="engine-label">UVRIP</span>
+              <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+            </button>
           </aside>
         </div>
       </section>
@@ -237,15 +222,12 @@
       <section id="view-settings" class="view settings-view" hidden>
         <div class="page-heading">
           <div>
-            <h1>Ripping settings</h1>
-            <p>
-              Control how new discs enter the queue and where their files go.
-            </p>
+            <h1>Settings</h1>
           </div>
         </div>
         <nav class="settings-nav" aria-label="Settings sections">
           <a href="#settings-queue">Queue &amp; automation</a
-          ><a href="#settings-engine">Ripper engine</a
+          ><a href="#settings-engine">UVRIP engine</a
           ><a href="#settings-files">Files &amp; titles</a
           ><a href="#settings-naming">Folders &amp; naming</a
           ><a href="#settings-drives">Drive destinations</a
@@ -307,39 +289,32 @@
           </section>
           <section class="settings-section" id="settings-engine">
             <div>
-              <h2>Ripper engine</h2>
+              <h2>UVRIP engine</h2>
               <p>
-                Choose which backend scans and rips discs. Backend changes apply
-                to new jobs once active rips finish.
+                UVRIP saves Blu-ray titles as MKV files without re-encoding.
+              </p>
+              <div class="engine-test">
+                <span id="engine-status" role="status">Checking UVRIP…</span>
+                <button class="button" type="button" id="engine-test">Test UVRIP</button>
+              </div>
+              <p class="field-help">
+                Run a simulated scan with the saved executable. No drive or disc needed.
               </p>
             </div>
             <fieldset class="settings-fields advanced-protected">
-              <legend class="sr-only">Ripper engine</legend>
-              <label class="field"
-                ><span>Backend</span
-                ><select id="cfg-ripper_backend" data-setting="ripper_backend">
-                  <option value="openripper-engine">
-                    OpenRipper Engine (native Rust)
-                  </option>
-                  <option value="makemkv">MakeMKV</option>
-                  <option value="command">Custom CLI</option>
-                </select></label
-              >
-              <p id="engine-status" class="field-help" role="status">
-                Checking configured ripper backend…
-              </p>
+              <legend class="sr-only">UVRIP engine</legend>
               <label class="field"
                 ><span>Engine executable</span
                 ><input
                   id="cfg-engine_command"
                   data-setting="engine_command"
-                  placeholder="openripper-engine"
+                  placeholder="uvrip"
                   autocomplete="off"
                   spellcheck="false"
                   aria-describedby="engine-command-help"
               /></label>
               <p id="engine-command-help" class="field-help">
-                Leave blank to use <code>openripper-engine</code> from PATH or
+                Leave blank to use <code>uvrip</code> from PATH or
                 the bundled desktop binary.
               </p>
               <label class="field"
@@ -353,9 +328,7 @@
                   aria-describedby="keydb-help"
               /></label>
               <p id="keydb-help" class="field-help">
-                Leave blank to auto-discover <code>OPENRIPPER_KEYDB</code>,
-                MakeMKV’s key cache, and standard <code>aacs/KEYDB.cfg</code>
-                paths.
+                Use an absolute path on this host. Leave blank to use the default UVRIP configuration.
               </p>
             </fieldset>
           </section>
@@ -768,7 +741,7 @@
                   class="text-button"
                   type="button"
                 >
-                  Refresh
+                  <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 5v6h-6M3 19v-6h6M21 11a9 9 0 0 0-16-4M3 13a9 9 0 0 0 16 4"/></svg> Refresh
                 </button>
               </div>
               <div id="notification-history">
@@ -890,9 +863,10 @@
           <input id="review-episode" type="hidden" />
         </div>
         <fieldset class="title-picker">
-          <legend>Titles to publish</legend>
+          <legend>Selected titles</legend>
           <p class="tv-only">Choose which disc titles to copy. Disc title numbers do not identify episodes — you will match copied files to episodes after ripping.</p>
           <div id="review-titles"></div>
+          <p id="selection-summary" class="field-help" role="status"></p>
         </fieldset>
         <section id="episode-matching" hidden aria-label="Episode matching">
           <div class="episode-lookup">

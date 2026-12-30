@@ -1,27 +1,26 @@
 # OpenRipper desktop companion
 
 OpenRipper can run as a Windows desktop app or as a self-hosted Linux Docker
-service. Both use the same Python engine, dashboard and settings. The desktop
+service. Both use UVRIP, the same dashboard and the same settings. The desktop
 app is a separate companion to trev.bot flash; it does not install or call the
 flasher, and contains no firmware flashing functionality.
 
 ## Windows app
 
 Extract the entire `OpenRipper-<version>-windows-x64.zip` and open
-`OpenRipper/OpenRipper.exe`. Keep the `_internal` folder beside the executable.
+`OpenRipper/OpenRipper.exe`. Keep the `_internal` and `uvrip` folders beside the executable.
 The optional setup executable installs the same app for your Windows account
 and adds a Start menu shortcut. Python does not need to be installed.
 
-Requirements: Windows 10/11 x64, Microsoft Edge WebView2 Runtime, and a separately
-installed/activated MakeMKV for real discs. Optional encoding also requires
-HandBrakeCLI. These media tools are not included in the Windows package.
+Use Windows 10/11 x64 and Microsoft Edge WebView2 Runtime. The package
+includes UVRIP. Install HandBrakeCLI separately to enable optional encoding.
 
 On a new installation, OpenRipper starts on disc insertion and publishes
 identified movies and episodes to the local Library folder. Set your destination
 in Settings before inserting the first disc if you want to save elsewhere.
 Install FFmpeg for video checks and local artwork.
-The desktop app detects MakeMKV in its normal installation folder or PATH.
-Use `OPENRIPPER_MAKEMKV_BIN` for a custom installation.
+The app uses its bundled UVRIP by default. Set `OPENRIPPER_ENGINE_COMMAND`
+to a custom executable path if necessary. Source installs also search PATH.
 
 Preferences, history, logs and browser storage live in
 `%LOCALAPPDATA%\OpenRipper`, outside the installation directory. Upgrading or
@@ -64,7 +63,7 @@ Install Python 3.13 x64 and run from the repository root:
 powershell -ExecutionPolicy Bypass -File scripts/build-desktop.ps1
 ```
 
-The script creates an isolated build environment, bundles Python and application
+The script [verifies UVRIP](UVRIP-PACKAGING.md), bundles Python and application
 dependencies with PyInstaller, tests the bundled API/dashboard in simulation
 with automatic ripping disabled, and writes a portable zip under `dist/`.
 The smoke test uses its own database and library and never reads real drives.
@@ -75,7 +74,7 @@ To also produce a per-user installer, install Inno Setup 6, put `ISCC.exe` on
 PATH, and pass `-Installer`. Local builds are unsigned; Windows may display a
 publisher warning. No automatic update service is configured.
 
-For development without freezing:
+For development without freezing, put `uvrip.exe` on PATH and run
 
 ```powershell
 .venv\Scripts\python.exe -m pip install -e ".[desktop]"

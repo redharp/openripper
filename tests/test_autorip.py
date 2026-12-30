@@ -7,9 +7,10 @@ import pytest
 
 from openripper.config import Settings
 from openripper.db import Database
-from openripper.makemkv import DriveInfo, MakeMKVError, SimulationBackend, TitleInfo
 from openripper.metadata import MetadataMatch
+from openripper.ripper import DriveInfo, RipperError, TitleInfo
 from openripper.service import RipperService
+from openripper.simulation import SimulationBackend
 
 
 class FastBackend(SimulationBackend):
@@ -19,10 +20,10 @@ class FastBackend(SimulationBackend):
     async def list_drives(self):
         return [DriveInfo("drive-test", 0, "Test DVD drive", "/dev/sr0", self.label, "ready")]
 
-    async def scan_disc(self, device):
+    async def scan_disc(self, device, progress=None):
         return [TitleInfo(index=0, name="MainFeature", duration_seconds=7200)]
 
-    async def rip_title(self, device, title_index, destination, progress):
+    async def rip_title(self, device, title_index, destination, progress, **kwargs):
         destination.mkdir(parents=True, exist_ok=True)
         output = destination / "title00.mkv"
         output.write_bytes(b"test video contents")
@@ -90,20 +91,23 @@ async def test_retry_cleans_partials_and_starts_fresh(tmp_path, monkeypatch, int
     interrupted = asyncio.Event()
     attempts = []
 
-    async def scan(device):
+    async def scan(device, progress=None):
         return [TitleInfo(index=i, duration_seconds=7200 - i) for i in range(2)]
 
-    async def rip(device, title_index, destination, progress):
+    async def rip(device, title_index, destination, progress, **kwargs):
         attempts.append(title_index)
         destination.mkdir(parents=True, exist_ok=True)
-        output = destination / f"title{title_index}.mkv"
+        output = destination / f"title_{title_index:02d}.mkv"
         if attempts == [0, 1]:
-            output.write_bytes(b"" if interruption == "empty" else b"partial")
+            if interruption == "empty":
+                output.touch()
+            else:
+                output.with_suffix(".mkv.partial").write_bytes(b"partial")
             interrupted.set()
             if interruption == "cancel":
                 await asyncio.Future()
             if interruption == "failure":
-                raise MakeMKVError("Read failed")
+                raise RipperError("Read failed")
             return output
         assert not output.exists()
         output.write_bytes(f"complete title {title_index}".encode())
@@ -120,7 +124,7 @@ async def test_retry_cleans_partials_and_starts_fresh(tmp_path, monkeypatch, int
     job = service.database.job_detail(job_id)
     assert job["status"] == ("cancelled" if interruption == "cancel" else "failed")
     assert all(not title["ripped_path"] for title in job["titles"])
-    assert not list(service.settings.library_root.rglob("*.mkv"))
+    assert not list(service.settings.library_root.rglob("*.mkv*"))
 
     await service.retry_job(job_id)
     await finish(service)
@@ -131,8 +135,8 @@ async def test_retry_cleans_partials_and_starts_fresh(tmp_path, monkeypatch, int
     assert folder == service.settings.movie_root / "MY_DVD"
     assert not (service.settings.movie_root / ".openripper-staging").exists()
     assert {p.name: p.read_bytes() for p in folder.glob("*.mkv")} == {
-        "title0.mkv": b"complete title 0",
-        "title1.mkv": b"complete title 1",
+        "title_00.mkv": b"complete title 0",
+        "title_01.mkv": b"complete title 1",
     }
 
 
@@ -140,8 +144,8 @@ async def test_retry_cleans_partials_and_starts_fresh(tmp_path, monkeypatch, int
 async def test_retry_rejects_a_different_disc_with_the_same_label(tmp_path, monkeypatch):
     service = make_service(tmp_path)
 
-    async def fail(*args):
-        raise MakeMKVError("Read failed")
+    async def fail(*args, **kwargs):
+        raise RipperError("Read failed")
 
     monkeypatch.setattr(service.backend, "rip_title", fail)
     await service.poll_once()
@@ -149,12 +153,12 @@ async def test_retry_rejects_a_different_disc_with_the_same_label(tmp_path, monk
     job_id = service.database.fetchone("SELECT id FROM jobs")["id"]
     assert service.database.job_detail(job_id)["status"] == "failed"
 
-    async def scan(device):
+    async def scan(device, progress=None):
         return [TitleInfo(index=0, duration_seconds=900)]
 
     rip_calls = []
 
-    async def rip(*args):
+    async def rip(*args, **kwargs):
         rip_calls.append(args)
 
     monkeypatch.setattr(service.backend, "scan_disc", scan)
@@ -187,10 +191,10 @@ async def test_rip_checks_free_space_before_reading_video(tmp_path, monkeypatch)
         emitted.append((event_name, message))
         return []
 
-    async def scan(device):
+    async def scan(device, progress=None):
         return [TitleInfo(index=0, duration_seconds=7200, size_bytes=1_000)]
 
-    async def rip(*args):
+    async def rip(*args, **kwargs):
         pytest.fail("The rip started even though it would not fit")
 
     monkeypatch.setattr("openripper.service.optical_media_labels", lambda **_: {})
@@ -225,7 +229,7 @@ async def test_rip_reports_preparation_real_writes_and_verification(
     first_write = asyncio.Event()
     snapshots = []
     verified = []
-    warning = "Disc read error; MakeMKV is retrying"
+    warning = "Disc read error; UVRIP is retrying"
 
     # Observe both zero-byte and growing-file samples without waiting two seconds each.
     original_wait = asyncio.wait
@@ -244,7 +248,7 @@ async def test_rip_reports_preparation_real_writes_and_verification(
             if telemetry.get("bytes_written", 0) > 0:
                 first_write.set()
 
-    async def rip(device, title_index, destination, progress):
+    async def rip(device, title_index, destination, progress, **kwargs):
         output = destination / "title.mkv"
         await progress(0.2, "Ripping title")
         await progress(0, warning)
@@ -481,8 +485,8 @@ async def test_failed_scan_can_retry_without_selected_titles(tmp_path, monkeypat
     service = make_service(tmp_path)
     original_scan = service.backend.scan_disc
 
-    async def failed_scan(device):
-        raise MakeMKVError("MakeMKV activation required")
+    async def failed_scan(device, progress=None):
+        raise RipperError("Drive not ready")
 
     monkeypatch.setattr(service.backend, "scan_disc", failed_scan)
     await service.poll_once()
@@ -507,7 +511,7 @@ async def test_waiting_drive_is_queued_until_a_slot_opens(tmp_path, monkeypatch,
     scanned = []
     original_scan = service.backend.scan_disc
 
-    async def scan(device):
+    async def scan(device, progress=None):
         scanned.append(device)
         entered.set()
         await release.wait()
@@ -573,7 +577,7 @@ async def test_preview_waits_for_approval_then_rips_to_drive_override(tmp_path):
 async def test_extras_are_opt_in(tmp_path, monkeypatch):
     service = make_service(tmp_path, include_extras=True)
 
-    async def scan(device):
+    async def scan(device, progress=None):
         return [
             TitleInfo(index=0, duration_seconds=7200),
             TitleInfo(index=1, duration_seconds=300),
@@ -620,7 +624,7 @@ async def test_live_title_and_final_folder_match_published_output(tmp_path, monk
     release = asyncio.Event()
     original_rip = service.backend.rip_title
 
-    async def rip(device, title_index, destination, progress):
+    async def rip(device, title_index, destination, progress, **kwargs):
         entered.set()
         await release.wait()
         return await original_rip(device, title_index, destination, progress)
@@ -652,7 +656,7 @@ async def test_rip_now_bypasses_only_selected_job_and_preserves_limit(tmp_path, 
     entered = {f"/dev/sr{i}": asyncio.Event() for i in range(3)}
     release = asyncio.Event()
 
-    async def scan(device):
+    async def scan(device, progress=None):
         entered[device].set()
         await release.wait()
         return [TitleInfo(index=0, name="Feature", duration_seconds=7200)]
@@ -693,7 +697,7 @@ async def test_unknown_alternates_force_review_without_writing_video(tmp_path, m
     service = make_service(tmp_path, review_before_rip=False)
     service.backend.label = "EXAMPLE_SHOW_S1_D1"
 
-    async def scan(device):
+    async def scan(device, progress=None):
         return [
             TitleInfo(index=i, duration_seconds=2700, size_bytes=1000, playlist=f"{i:05d}.mpls")
             for i in range(3)
@@ -715,7 +719,7 @@ async def test_extras_do_not_reintroduce_known_duplicates_and_evidence_persists(
 ):
     service = make_service(tmp_path, include_extras=True, review_before_rip=True)
 
-    async def scan(device):
+    async def scan(device, progress=None):
         return [
             TitleInfo(
                 index=0,
@@ -885,8 +889,8 @@ async def test_retry_preserves_manual_media_type_and_dismisses_stale_awaiting_st
     service.backend.label = "UNLABELED_DISC"
     original_scan = service.backend.scan_disc
 
-    async def fail_scan(device):
-        raise MakeMKVError("Activation required")
+    async def fail_scan(device, progress=None):
+        raise RipperError("Drive busy")
 
     monkeypatch.setattr(service.backend, "scan_disc", fail_scan)
     await service.poll_once()
@@ -950,10 +954,10 @@ async def test_rip_phase_messages_stream_without_advancing_progress_before_write
             if telemetry.get("bytes_written", 0) > 0:
                 first_write.set()
 
-    async def scan(device):
+    async def scan(device, progress=None):
         return [TitleInfo(index=0, name="Episode 1", duration_seconds=3600, size_bytes=10_000)]
 
-    async def rip(device, title_index, destination, progress):
+    async def rip(device, title_index, destination, progress, **kwargs):
         output = destination / "title00.mkv"
         await progress(0.0, "Opening Blu-ray disc")
         await asyncio.wait_for(opening_seen.wait(), timeout=2)
@@ -982,7 +986,7 @@ async def test_rip_phase_messages_stream_without_advancing_progress_before_write
     assert all(prog == 0 for prog, _ in pre_write)
     assert any(t["phase_message"] == "Opening Blu-ray disc" for _, t in pre_write)
     assert any(t["phase_message"] == "Processing title sets" for _, t in pre_write)
-    # The zero-byte sampling loop must never clobber MakeMKV's live phase message.
+    # The zero-byte sampling loop must never clobber UVRIP's live phase message.
     assert all(t["phase_message"] != "Ripping title" for _, t in pre_write)
 
     post_write = [(prog, t) for prog, t in snapshots if t.get("bytes_written", 0) > 0]
@@ -1190,3 +1194,27 @@ async def test_decoupled_handbrake_encode_queue_frees_drive_and_supports_control
     assert service.database.job_detail(job2_id)["status"] == "complete"
     assert encode_order == [job1_id, job2_id]
     assert any(is_tel and prog >= 0.25 for is_tel, prog in encode_telemetry_ticks)
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_uvrip_returns_removes_only_its_unverified_output(tmp_path, monkeypatch):
+    service = make_service(tmp_path)
+    real_wait = asyncio.wait
+
+    async def cancel_before_processing_result(tasks, *, timeout):
+        done, _ = await real_wait(tasks, timeout=timeout)
+        (rip_task,) = done
+        output = rip_task.result()
+        assert output.read_bytes() == b"test video contents"
+        (output.parent / "personal.mkv").write_bytes(b"unrelated movie")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("openripper.service.asyncio.wait", cancel_before_processing_result)
+    await service.poll_once()
+    tasks = list(service._tasks.values())
+    await asyncio.gather(*tasks, return_exceptions=True)
+    (job,) = service.overview()["history"]
+    assert job["status"] == "cancelled"
+    folder = service.settings.movie_root / "MY_DVD"
+    assert [p.name for p in folder.iterdir()] == ["personal.mkv"]
+    assert (folder / "personal.mkv").read_bytes() == b"unrelated movie"

@@ -19,7 +19,9 @@ python -m ruff check src tests migrations scripts
 
 Use the hardware-free setup in the README. Tests use temporary SQLite databases
 and fake drives; they must not require optical hardware, API keys, or a NAS.
-For changes to the MakeMKV parser, add a minimal, sanitized robot-output fixture.
+To exercise the public UVRIP CLI as well, [install the pinned release](docs/UVRIP-PACKAGING.md)
+and set `OPENRIPPER_ENGINE_BIN` to its executable before running pytest.
+Use sanitized JSON frames for any protocol cases the demo cannot reproduce.
 For job lifecycle changes, cover cancellation, failure, and duplicate insertion
 where relevant. Schema changes require an Alembic migration.
 
@@ -38,7 +40,7 @@ Build distributable packages with `python -m build` after installing `build`.
    behavior depends on a real drive.
 4. Open a pull request with a description and verification results.
 
-Do not include credentials, MakeMKV keys, personal share paths, databases, logs
+Do not include credentials, disc keys, personal share paths, databases, logs
 from private systems, media files, decrypted disc content, or firmware binaries.
 Do not add firmware flashing: compatibility checks are intentionally read-only.
 Report security concerns privately as described in [SECURITY.md](SECURITY.md).

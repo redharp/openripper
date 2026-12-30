@@ -5,8 +5,11 @@
 Interactive API documentation is available at `/api/docs`. Core endpoints:
 
 - `GET /api/overview`
+- `GET /api/capabilities`
+- `POST /api/engine/test` runs a simulated scan with the saved UVRIP executable.
 - `GET /api/settings`
 - `PUT /api/settings`
+- `PATCH /api/settings` accepts only `{"auto_rip": false}` or `{"auto_rip": true}` and returns public preferences.
 - `GET /api/jobs/{id}`
 - `POST /api/jobs/{id}/metadata`
 - `POST /api/jobs/{id}/retry`
@@ -29,16 +32,36 @@ Set `OPENRIPPER_PREFERENCES_PATH` to use a different preferences file. In Docker
 the dashboard destination is a path **inside the container**; configure the host
 directory or mounted share with `OPENRIPPER_LIBRARY_HOST_PATH`.
 
-The **Settings** page exposes concurrent jobs (scans, rips and optional encoding
-share these slots), automatic insertion handling, title selection, output roots,
+The **Settings** page controls concurrent scans and rips, a separate encoding
+queue, automatic insertion handling, title selection, output roots,
 filename formats, per-drive destinations, audio/subtitle languages, bonus titles,
 poster artwork and optional HandBrake encoding. Advanced preferences are stored
 in the JSON preferences file rather than environment variables. Concurrent jobs
 and automatic ripping can change while work is active; destination and content
 settings are locked until active jobs and pending reviews are resolved.
 
+### UVRIP
+
+Open **Settings → UVRIP engine** and select **Test UVRIP**. The test runs
+a simulated scan with the saved CLI and reports how many titles it found.
+It leaves the queue and connected drives alone. A successful scan confirms
+the CLI and protocol work together. Physical drives need a separate check.
+The Docker and Windows desktop packages include the CLI. For a custom
+installation, specify the executable path without arguments. An explicit
+`OPENRIPPER_ENGINE_COMMAND` overrides the saved path at startup. See
+[UVRIP packaging](UVRIP-PACKAGING.md) to verify a native installation.
+
+This release supports Blu-ray, including UHD on compatible drives. DVD
+and audio CD ripping are unsupported. If you move from an older backend,
+keep existing jobs, preferences and media in place. Old backend selections
+migrate to UVRIP. Remove obsolete executable overrides from the environment
+before restarting.
+
+### Starting a disc
+
 New installations start ripping on insertion, use **Library** naming, and
-enable artwork. Saved settings take precedence. With automatic ripping off,
+enable artwork. Use **Auto-rip** in the queue to pause new starts without
+interrupting work already queued or running. With automatic ripping off,
 inserted discs appear under **Ready to start**.
 Media type defaults to **Auto**; check the destination and press **Start**.
 Use **Movie** or **TV show** only to override detection.
@@ -62,7 +85,7 @@ remaining title is independently confirmed.
 Disc-folder mode defaults to `{disc}`: the disc name with filesystem-unsafe
 characters removed, without a job-ID suffix. Saved settings using the former
 `{disc} - {job_id}` default upgrade automatically; custom templates are preserved.
-Movie output filenames from MakeMKV stay unchanged in this mode. Use **Library**
+Disc mode keeps UVRIP filenames such as `title_00.mkv`. Use **Library**
 output for canonical `Movie (Year)/Movie (Year).mkv` names. Edition suffixes include
 Jellyfin's ` - ` version separator and retain Plex's `{edition-Name}` tag.
 If a destination folder
@@ -130,10 +153,8 @@ refresh preserves the saved preset. Encoding
 produces MKV files; the preset controls video quality/resolution, and unsupported
 audio may be converted to AAC. Originals remain on failures. With **Keep the
 original MKV** enabled, disc mode saves both versions; library mode leaves the
-original in staging. Successful encoding currently checks exit status and a
-nonempty output, not a full playback verification. A separate encoding queue,
-verified recovery, webhooks, and box-set sessions are tracked in
-[the roadmap](ROADMAP.md).
+original in staging. With video verification enabled, encoded
+files must pass the same checks as original rips before they replace the source.
 
 Important knobs:
 
@@ -150,7 +171,10 @@ Important knobs:
 | `OPENRIPPER_MIN_TITLE_SECONDS` | `1200` | Ignore short menus/trailers in automatic selection |
 | `OPENRIPPER_AUTO_PUBLISH_CONFIDENCE` | `0.88` | Metadata threshold for unattended publishing |
 | `OPENRIPPER_TMDB_TOKEN` | empty | Optional TMDB v4 read token |
-| `OPENRIPPER_MAX_CONCURRENT_RIPS` | `2` | Shared scan/rip/encoding slot limit |
+| `OPENRIPPER_MAX_CONCURRENT_RIPS` | `2` | Simultaneous scans and rips |
+| `OPENRIPPER_ENGINE_COMMAND` | `uvrip` | UVRIP executable on the server |
+| `OPENRIPPER_NATIVE_DISCOVERY` | `true` | Use the operating system to detect drives and media |
+| `OPENRIPPER_VERIFY_VIDEO` | `true` | Verify MKV structure and decode a frame when FFmpeg is available |
 | `OPENRIPPER_UDEV_DISCOVERY` | `true` | Trigger immediate discovery on Linux hotplug events |
 | `OPENRIPPER_COMPATIBILITY_CHECK` | `true` | Read-only check showing whether each drive can rip 4K UHD |
 | `OPENRIPPER_SIMULATE` | `false` | Use two fake drives and a tiny fake rip |
@@ -179,11 +203,10 @@ publication also checks the space required for the copy. An estimate does not
 reserve space against other writers. Check that network shares are mounted
 before starting the service.
 
-With FFmpeg available, new rips and HandBrake outputs must decode a first
-video frame before OpenRipper accepts them. This catches invalid files and
-missing video streams. It does not verify playback throughout a title. Set
-`OPENRIPPER_VERIFY_VIDEO=false` in the service environment to disable the
-decode check. Without FFmpeg, OpenRipper checks that the output is nonempty.
+By default OpenRipper asks UVRIP to verify the structure of each MKV. When
+FFmpeg is available, it also decodes the first video frame. These checks
+can catch malformed files and missing video streams but do not test playback
+throughout a title. Set `OPENRIPPER_VERIFY_VIDEO=false` to disable both checks.
 
 ## Sonarr and Radarr naming
 
@@ -231,14 +254,10 @@ sent to a media library. These integrations use the official
 
 ## Drive compatibility
 
-Each drive gets one read-only check through MakeMKV when it appears. The
-dashboard shows **4K UHD ready**, **UHD needs firmware** (LibreDrive isn't
-enabled on its current firmware; Blu-ray and DVD still rip), or
-**Blu-ray & DVD**. OpenRipper never flashes firmware.
-Drives reported as needing firmware show a link to [trev.bot](https://trev.bot/)
-to check flashing support. This is a compatibility referral, not a guarantee that
-a particular hardware revision or firmware can be flashed. No drive identifiers
-are sent in the link.
+When a drive appears, OpenRipper can ask UVRIP whether it recognizes the
+drive and firmware. A recognized model does not guarantee a particular disc
+can be read. OpenRipper never flashes firmware. For hardware compatibility
+and flashing support see [trev.bot](https://trev.bot/).
 
 ## Operational boundaries
 
@@ -251,7 +270,7 @@ are sent in the link.
 - A Library-mode movie rip that cannot publish automatically stays in
   **Needs review**. Correct a naming conflict or restore access to the library,
   then publish from review. The disc can be removed after the video is staged.
-- OpenRipper remuxes tracks through MakeMKV by default. Optional HandBrake
+- UVRIP saves the selected tracks without re-encoding. Optional HandBrake
   encoding runs only when explicitly enabled in Settings.
 - Disc-folder mode uses the physical label without claiming a metadata match.
   Library mode holds uncertain naming for review.
@@ -259,33 +278,24 @@ are sent in the link.
   Sonarr can supply show and episode names during review.
 - Use OpenRipper only for media you are legally permitted to copy in your
   jurisdiction.
-- MakeMKV is separate software with its own license and beta-key requirements.
-- LibreDrive `Status: Enabled` is a capability report; a real disc open is the
-  final proof that LibreDrive engaged and that a particular UHD disc is readable.
-
-## License
-
-OpenRipper is MIT licensed. The packaged MakeMKV runtime remains separate
-software and is not covered by this license.
 
 ## Troubleshooting
 
-- **MakeMKV activation required:** open MakeMKV on the host and activate it, then
-  use **Retry** on the failed job. Failed scans can be retried without reinserting.
+- **UVRIP unavailable.** Check **Settings → UVRIP engine** and run the
+  [installation check](UVRIP-PACKAGING.md) under the account running
+  OpenRipper. After correcting the executable path, retry the failed scan.
 - **Destination unavailable:** verify the account running OpenRipper can write to
   the share. Container destinations must be mounted inside the container.
-- **No drive detected:** verify MakeMKV sees the drive and the container has both
+- **No drive detected:** verify `uvrip drives` lists the drive and the container has both
   its optical and matching SCSI generic device, where applicable.
 - **Saved successfully, but tray stayed closed:** the completed output is retained;
   tray errors appear as a warning in the job events.
 - **No new data / 0 B/s:** the app is connected but the output file has stopped
   growing. The ETA changes to **Waiting for data** after a minute. Inspect the job
-  events for MakeMKV read errors; persistent errors can require checking the disc
+  events for UVRIP read errors. Persistent errors can require checking the disc
   or drive. A fresh dashboard update does not imply new video data was written.
-- **4K UHD / LibreDrive / AACS errors:** ripping 4K UHD discs requires a
-  LibreDrive-capable optical drive and compatible firmware. OpenRipper detects
-  readiness automatically and never flashes firmware; check compatible models
-  and flashing guides at [trev.bot](https://trev.bot/).
+- **Unsupported media.** Use a Blu-ray drive and a Blu-ray disc you have
+  permission to copy. Check whether UVRIP supports your model and firmware.
 - **Repeated title names:** job details show each title index and source playlist.
   Equal names or runtimes alone do not prove duplicates. Review uncertain
   selections before starting, especially on episodic and multi-version discs.

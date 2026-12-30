@@ -8,7 +8,7 @@ from test_autorip import finish, make_service
 from openripper.api import create_app
 from openripper.db import Database
 from openripper.episodes import named_episodes, validate_assignments
-from openripper.makemkv import TitleInfo
+from openripper.ripper import TitleInfo
 
 
 async def staged_tv(tmp_path, **settings):
@@ -401,7 +401,7 @@ async def test_movie_extras_setting_does_not_add_tv_bonus_tracks(tmp_path):
     service = make_service(tmp_path, include_extras=True)
     service.backend.label = "EXAMPLE_SHOW_S1_D1"
 
-    async def scan_with_bonus(device):
+    async def scan_with_bonus(device, progress=None):
         return [
             TitleInfo(index=0, name="Episode", duration_seconds=3600),
             TitleInfo(index=1, name="Bonus interview", duration_seconds=120),

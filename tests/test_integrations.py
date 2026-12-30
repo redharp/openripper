@@ -338,7 +338,6 @@ def test_config_env_parsing_secret_repr_and_persisted_integrations(tmp_path, mon
     monkeypatch.setenv("OPENRIPPER_AUTO_PUBLISH_CONFIDENCE", "")
     monkeypatch.setenv("OPENRIPPER_OUTPUT_MODE", "  DISC ")
     monkeypatch.setenv("OPENRIPPER_TMDB_TOKEN", "secret-tmdb")
-    monkeypatch.setenv("OPENRIPPER_MAKEMKV_KEY", "secret-mkv")
     monkeypatch.setenv("OPENRIPPER_DATABASE_URL", f"sqlite:///{tmp_path / 'secret.db'}")
     monkeypatch.setenv("OPENRIPPER_RADARR_URL", "http://env-radarr.test")
     monkeypatch.setenv("OPENRIPPER_RADARR_API_KEY", "   ")
@@ -356,7 +355,6 @@ def test_config_env_parsing_secret_repr_and_persisted_integrations(tmp_path, mon
 
     rendered = repr(settings)
     assert "secret-tmdb" not in rendered
-    assert "secret-mkv" not in rendered
     assert "secret.db" not in rendered
 
     # URL override without API key clears saved key in active config so it is

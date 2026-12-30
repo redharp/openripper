@@ -57,6 +57,8 @@ assert.equal(context.jobFeedback({...stopped, telemetry: {bytes_per_second: 0}})
 assert.equal(context.jobFeedback({...stopped, telemetry: {bytes_per_second: 1000, eta_seconds: 120}}).eta, '~120s');
 console.log('Stopped transfers show zero speed and suppress misleading ETAs');
 
+assert.equal(context.jobFeedback({...stopped, telemetry: {bytes_per_second: 500, eta_seconds: 12}}).eta, '<1m');
+
 const preparation = {
   ...stopped,
   telemetry: { ...stopped.telemetry, phase: "opening_title", bytes_written: 15000 },
@@ -66,7 +68,7 @@ const verification = {
   telemetry: { ...preparation.telemetry, phase: "verifying_video" },
 };
 assert.equal(transferActivity(preparation, 5).label, "Preparing title");
-assert.match(transferActivity(preparation, 5).detail, /MakeMKV is opening the disc/);
+assert.match(transferActivity(preparation, 5).detail, /UVRIP is opening the disc/);
 assert.equal(transferActivity(verification, 5).label, "Verifying video");
 for (const phase of [preparation, verification]) {
   assert.equal(transferActivity(phase, 5).kind, "working");
@@ -77,7 +79,7 @@ for (const phase of [preparation, verification]) {
   assert.equal(feedback.warning, "");
   assert.match(feedback.bytes, /^15000 B/);
 }
-const warning = "Disc read error; MakeMKV is retrying";
+const warning = "Disc read error; UVRIP is retrying";
 const withWarning = {
   ...preparation,
   telemetry: { ...preparation.telemetry, read_warning: warning },
@@ -166,11 +168,11 @@ const openingWithPhaseMsg = {
 assert.equal(transferActivity(openingWithPhaseMsg, 2).label, "Preparing title");
 assert.match(
   transferActivity(openingWithPhaseMsg, 2).detail,
-  /MakeMKV: Opening Blu-ray disc/,
+  /UVRIP: Opening Blu-ray disc/,
 );
 assert.equal(
   context.jobFeedback(openingWithPhaseMsg).phase.detail,
-  "MakeMKV: Opening Blu-ray disc",
+  "UVRIP: Opening Blu-ray disc",
 );
 
 // Test statusCopy, jobNoteCopy, patchJobRow, and relativeTime directly from app.js.
@@ -206,6 +208,9 @@ assert.doesNotMatch(
   /does not report a scan percentage/i,
 );
 assert.equal(patchCtx.statusCopy(scanningProgress, 0), "Processing title sets");
+
+const decision = "UVRIP found no clear match. Choose the titles to rip.";
+assert.equal(patchCtx.statusCopy({ status: "needs_review", error: decision }, 0), decision);
 
 function makeMockRow() {
   const classes = new Set(["indeterminate"]);

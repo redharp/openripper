@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import time
 
 import pytest
@@ -24,6 +25,25 @@ def test_desktop_defaults_are_private_and_automatic(tmp_path):
     assert settings.preferences_path == tmp_path / "preferences.json"
     assert str(tmp_path.as_posix()) in settings.database_url
     assert "OPENRIPPER_AUTO_RIP" not in os.environ
+
+
+def test_portable_uvrip_follows_moved_app_and_respects_custom_path(tmp_path, monkeypatch):
+    data = tmp_path / "settings"
+    binary = "uvrip.exe" if os.name == "nt" else "uvrip"
+    location = tmp_path / "Portable app"
+    (location / "uvrip").mkdir(parents=True)
+    (location / "uvrip" / binary).touch()
+    monkeypatch.setattr(sys, "executable", str(location / "OpenRipper.exe"))
+    first = desktop_settings(data)
+    assert first.resolved_engine_command() == str(location / "uvrip" / binary)
+    first.preferences_path.write_text(json.dumps(first.public_preferences()))
+
+    moved = location.rename(tmp_path / "New location")
+    monkeypatch.setattr(sys, "executable", str(moved / "OpenRipper.exe"))
+    assert desktop_settings(data).resolved_engine_command() == str(moved / "uvrip" / binary)
+    custom = str(tmp_path / "my engine" / binary)
+    monkeypatch.setenv("OPENRIPPER_ENGINE_COMMAND", custom)
+    assert desktop_settings(data).resolved_engine_command() == custom
 
 
 def test_desktop_preserves_preferences_and_explicit_environment(tmp_path, monkeypatch):
@@ -61,6 +81,7 @@ def test_remote_address_accepts_origin():
 def test_bundled_server_lifecycle_isolated_from_real_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENRIPPER_AUTO_RIP", "true")
     monkeypatch.setenv("OPENRIPPER_DATABASE_URL", "sqlite:///do-not-use.db")
+    (tmp_path / "preferences.json").write_text("{malformed user preferences")
     settings = desktop_settings(tmp_path, simulate=True)
     server = LocalServer(settings, port=0)
     try:

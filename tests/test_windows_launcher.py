@@ -31,6 +31,20 @@ def launcher_workspace(tmp_path_factory):
     return root
 
 
+def launch(root, env):
+    result = subprocess.run(
+        [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", "run-windows.cmd"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    line = next(x for x in result.stdout.splitlines() if x.startswith("LAUNCH_ENV="))
+    return json.loads(line.removeprefix("LAUNCH_ENV="))
+
+
 @pytest.mark.parametrize(
     ("existing", "explicit", "expected"),
     [
@@ -47,16 +61,23 @@ def test_launcher_preserves_existing_history(launcher_workspace, existing, expli
     for name in existing:
         (root / "data" / name).write_bytes(b"untouched database sentinel")
     env = {k: v for k, v in os.environ.items() if not k.startswith("OPENRIPPER_")}
-    env["OPENRIPPER_MAKEMKV_BIN"] = sys.executable  # Existence check only.
     if explicit:
         env["OPENRIPPER_DATABASE_URL"] = explicit
-    result = subprocess.run(
-        [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", "run-windows.cmd"],
-        cwd=root, env=env, capture_output=True, text=True, check=True, timeout=30,
-    )
-    line = next(x for x in result.stdout.splitlines() if x.startswith("LAUNCH_ENV="))
-    actual = json.loads(line.removeprefix("LAUNCH_ENV="))["OPENRIPPER_DATABASE_URL"]
+    actual = launch(root, env)["OPENRIPPER_DATABASE_URL"]
     assert actual == (explicit or "sqlite:///" + str(root / "data" / expected))
     assert sorted(p.name for p in (root / "data").iterdir()) == sorted(existing)
     for name in existing:
         assert (root / "data" / name).read_bytes() == b"untouched database sentinel"
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_launcher_prefers_explicit_path_over_local_uvrip(launcher_workspace, explicit):
+    root = launcher_workspace
+    local = root / "build" / "uvrip" / "uvrip.exe"
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.touch()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OPENRIPPER_")}
+    expected = root / "Other folder" / "uvrip.exe" if explicit else local
+    if explicit:
+        env["OPENRIPPER_ENGINE_COMMAND"] = str(expected)
+    assert launch(root, env)["OPENRIPPER_ENGINE_COMMAND"] == str(expected)

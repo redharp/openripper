@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "openripper"
 version = "0.4.1"
-description = "Self-hosted automatic DVD and Blu-ray ripping to your own storage"
+description = "Self-hosted automatic Blu-ray ripping with UVRIP"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }

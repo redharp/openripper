@@ -45,13 +45,27 @@ def main() -> None:
         raise SystemExit("Expected one wheel and one source distribution in dist/")
     with zipfile.ZipFile(wheels[0]) as archive:
         names = archive.namelist()
-        for filename in ("index.html", "app.js", "episodes.js", "integrations.js", "styles.css"):
+        for filename in (
+            "index.html",
+            "app.js",
+            "episodes.js",
+            "integrations.js",
+            "styles.css",
+            "geist.woff2",
+            "Geist-LICENSE.txt",
+        ):
             if f"openripper/static/{filename}" not in names:
                 raise SystemExit(f"Wheel missing dashboard asset: {filename}")
     with tarfile.open(sources[0]) as archive:
         members = archive.getnames()
         names.extend(members)
-        for filename in ("Dockerfile", "alembic.ini", "README.md", "LICENSE"):
+        for filename in (
+            "Dockerfile",
+            "alembic.ini",
+            "README.md",
+            "LICENSE",
+            "scripts/install_uvrip.py",
+        ):
             if not any(name.endswith(f"/{filename}") for name in members):
                 raise SystemExit(f"Source distribution missing {filename}")
     forbidden = {".git", ".agents", ".codex", ".venv", "data", "library", "config"}

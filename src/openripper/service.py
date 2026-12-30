@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import errno
-import inspect
 import json
 import os
 import shutil
@@ -26,7 +25,6 @@ from .artwork import (
     save_thumbnail,
     verify_video,
 )
-from .compatibility import is_uhd_capable
 from .config import Settings
 from .db import Database, Job, _model_dict, now_iso
 from .discovery import optical_hotplug_events, optical_media_labels
@@ -54,8 +52,10 @@ from .notifications import NotificationDispatcher
 from .output import render_name
 from .ripper import (
     DriveInfo,
+    ProgressCallback,
     RipperBackend,
     RipperError,
+    StatsCallback,
     TitleInfo,
     choose_titles,
     content_key,
@@ -79,17 +79,6 @@ TERMINAL_STATUSES = {"complete", "failed", "cancelled"}
 ACTIVE_TRANSFER_PHASES = ("reading", "decrypting", "muxing", "finalizing", "ripping")
 DIRECT_RIP_MARKER = ".openripper-in-progress"
 STORAGE_CACHE_TTL_SECONDS = 5.0
-
-
-def _ripper_error(message: str, *, code: str | None = None) -> RipperError:
-    if not code:
-        return RipperError(message)
-    try:
-        return RipperError(message, code=code)
-    except TypeError:
-        exc = RipperError(message)
-        exc.code = code  # type: ignore[attr-defined]
-        return exc
 
 
 def _enqueue_subscriber(
@@ -129,66 +118,6 @@ def _nonempty_file(path: Path) -> bool:
         return path.is_file() and path.stat().st_size > 0
     except OSError:
         return False
-
-
-async def _invoke_scan_disc(scan_fn: Any, device: str, progress: Any) -> list[TitleInfo]:
-    """Pass scan progress when the backend's scan_disc accepts it."""
-    try:
-        params = list(inspect.signature(scan_fn).parameters.values())
-    except (TypeError, ValueError):
-        return await scan_fn(device)
-    if any(
-        param.name == "progress"
-        and param.kind
-        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        for param in params
-    ) or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params):
-        return await scan_fn(device, progress=progress)
-    positional = [
-        param
-        for param in params
-        if param.kind
-        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    if len(positional) >= 2 or any(
-        param.kind == inspect.Parameter.VAR_POSITIONAL for param in params
-    ):
-        return await scan_fn(device, progress)
-    return await scan_fn(device)
-
-
-async def _invoke_rip_title(
-    rip_fn: Any,
-    device: str,
-    title_index: int,
-    destination: Path,
-    progress: Any,
-    *,
-    expected_selection: str | None = None,
-    keydb_path: str | None = None,
-    on_stats: Any = None,
-) -> Path:
-    """Pass optional engine kwargs only when the backend's rip_title accepts them."""
-    try:
-        params = list(inspect.signature(rip_fn).parameters.values())
-    except (TypeError, ValueError):
-        return await rip_fn(device, title_index, destination, progress)
-    has_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params)
-    accepts = {
-        param.name
-        for param in params
-        if param.kind
-        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-    }
-    kwargs: dict[str, Any] = {}
-    for name, value in (
-        ("expected_selection", expected_selection),
-        ("keydb_path", keydb_path),
-        ("on_stats", on_stats),
-    ):
-        if value is not None and (has_var_kw or name in accepts):
-            kwargs[name] = value
-    return await rip_fn(device, title_index, destination, progress, **kwargs)
 
 
 def stage_bytes(stage: Path) -> int:
@@ -292,7 +221,7 @@ class RipperService:
     def _capture_selection_ids(self, job_id: str, titles: list[TitleInfo]) -> dict[int, str]:
         mapping: dict[int, str] = {}
         for title in titles:
-            selection_id = str(getattr(title, "selection_id", "") or "").strip()
+            selection_id = title.selection_id.strip()
             if selection_id:
                 mapping[title.index] = selection_id
         if mapping:
@@ -483,7 +412,7 @@ class RipperService:
                     completed_at=completed_at,
                 )
                 self.database.execute("UPDATE titles SET ripped_path='' WHERE job_id=?", (job_id,))
-                if self._cleanup_interrupted_direct(stage_path):
+                if self._cleanup_interrupted_direct(stage_path, job_id):
                     self._update_job(job_id, stage_path="")
                 else:
                     self._cleanup_staging(stage_path)
@@ -508,24 +437,30 @@ class RipperService:
             self.settings.tv_root.mkdir(parents=True, exist_ok=True)
         await self.handoffs.resume()
         self._watcher = asyncio.create_task(self._watch_loop(), name="disc-watcher")
-        if self.settings.udev_discovery:
+        if self.settings.udev_discovery and not self.settings.simulate:
             self._udev_watcher = asyncio.create_task(self._udev_loop(), name="udev-optical-watcher")
 
-    def _cleanup_interrupted_direct(self, stage_path: str) -> bool:
+    def _cleanup_interrupted_direct(self, stage_path: str, job_id: str) -> bool:
         if not stage_path:
             return False
         path = Path(stage_path)
         if ".openripper-staging" in path.parts:
             return False
         marker = path / DIRECT_RIP_MARKER
-        if not marker.is_file():
+        try:
+            if marker.read_text(encoding="utf-8") != job_id:
+                return False
+        except (OSError, UnicodeError):
             return False
-        for partial in path.glob("*.mkv"):
-            with suppress(OSError):
-                partial.unlink(missing_ok=True)
-        for leftover in ("makemkv.log", "openripper.mmcp.xml", DIRECT_RIP_MARKER):
-            with suppress(OSError):
-                (path / leftover).unlink(missing_ok=True)
+        for title in self.database.fetchall(
+            "SELECT title_index FROM titles WHERE job_id=? AND selected", (job_id,)
+        ):
+            index = title["title_index"]
+            for filename in (f"title_{index:02d}.mkv", f"title_{index:02d}.mkv.partial"):
+                with suppress(OSError):
+                    (path / filename).unlink(missing_ok=True)
+        with suppress(OSError):
+            marker.unlink()
         with suppress(OSError):
             path.rmdir()
         return True
@@ -621,9 +556,9 @@ class RipperService:
                 for drive in drives
                 if drive.device and self._media_labels.get(drive.id)
             }
-            # MakeMKV's --noscan listing omits loaded discs, so ask the OS. Windows
-            # has no udev, so its label lookup always runs.
-            if self.settings.simulate:
+            # Native discovery returns drive identities only. Skip label probes on
+            # drives currently in use so polling cannot interrupt an active read.
+            if self.settings.simulate or all(drive.disc_name for drive in drives):
                 media_labels: dict[str, str] = {}
             elif busy_devices or existing_labels:
                 media_labels = await asyncio.to_thread(
@@ -675,12 +610,7 @@ class RipperService:
                     drive.state = active_job["status"]
                     drive.status_text = active_job["status"].replace("_", " ").title()
                 data = drive.to_dict()
-                source_backend = (
-                    "native" if self.settings.native_discovery else self.settings.ripper_backend
-                )
-                data["discovery_source"] = (
-                    f"udev+{source_backend}" if self.settings.udev_discovery else source_backend
-                )
+                data["discovery_source"] = self.settings.discovery_source
                 data["online"] = True
                 self.database.upsert_drive(data)
                 if active_job:
@@ -711,7 +641,6 @@ class RipperService:
     async def check_compatibility(
         self, drive_id: str, *, drive: DriveInfo | None = None
     ) -> dict[str, Any]:
-        """Read-only MakeMKV drive info, summarized as what the drive can rip."""
         if drive is None:
             row = self.database.fetchone("SELECT * FROM drives WHERE id=?", (drive_id,))
             if not row:
@@ -746,7 +675,7 @@ class RipperService:
                 self.database.update_drive(
                     drive_id,
                     firmware_version=info.firmware_version or info.revision,
-                    libredrive_status=info.libredrive_status,
+                    libredrive_status=info.drive_init_status,
                     uhd_status=info.status,
                     firmware_message=info.message,
                 )
@@ -771,7 +700,7 @@ class RipperService:
             raise KeyError(drive_id)
         init_fn = getattr(self.backend, "init_drive", None)
         if not callable(init_fn):
-            raise ValueError("Drive initialization requires the openripper-engine backend")
+            raise ValueError("Drive initialization requires UVRIP")
         lock = self._drive_lock(drive_id)
         if lock.locked():
             raise ValueError("The drive has an active operation")
@@ -788,27 +717,24 @@ class RipperService:
                 raise ValueError("The drive has an active ingest job")
             result = await init_fn(row["device"], prepare_read=prepare_read)
             if not isinstance(result, dict):
-                raise _ripper_error("Drive initialization returned an invalid response")
+                raise RipperError("Drive initialization returned an invalid response")
             outcome = str(result.get("outcome") or "").strip().lower()
             firmware_version = str(result.get("firmware") or row["firmware_version"] or "")
-            libredrive_status = (
-                "Active" if outcome in {"activated", "already_active"} else "Supported"
-            )
-            read_setup = bool(result.get("read_setup_completed", False))
-            if outcome == "activated":
-                message = "Runtime drive initialization activated"
-            elif outcome == "already_active":
-                message = "Runtime drive initialization already active"
-            elif outcome == "compatible":
-                message = "Drive compatible with bundled runtime initialization"
-            else:
-                message = f"Drive initialized ({outcome})" if outcome else "Drive initialized"
+            messages = {
+                "activated": "Drive initialized",
+                "already_active": "Drive already initialized",
+                "compatible": "UVRIP recognizes this firmware",
+            }
+            if outcome not in messages:
+                raise RipperError("UVRIP could not confirm drive initialization")
+            message = messages[outcome]
+            read_setup = result.get("read_setup_completed") is True
             if read_setup:
-                message = f"{message}; read setup completed"
+                message = f"{message}. Disc read setup completed."
             self.database.update_drive(
                 drive_id,
                 firmware_version=firmware_version,
-                libredrive_status=libredrive_status,
+                libredrive_status="Supported" if outcome == "compatible" else "Active",
                 uhd_status="ready",
                 firmware_message=message,
             )
@@ -972,22 +898,6 @@ class RipperService:
                 await self.broadcast()
             raise
 
-    def _confirm_libredrive_if_observed(self, drive: DriveInfo) -> None:
-        check = getattr(self.backend, "libredrive_confirmed", None)
-        if not callable(check) or not check(drive.device):
-            return
-        if not is_uhd_capable(drive.name):
-            return
-        row = self.database.fetchone("SELECT uhd_status FROM drives WHERE id=?", (drive.id,))
-        if row and row["uhd_status"] == "ready":
-            return
-        self.database.update_drive(
-            drive.id,
-            libredrive_status="Enabled",
-            uhd_status="ready",
-            firmware_message="Rips 4K UHD, Blu-ray and DVD",
-        )
-
     async def _scan_disc(self, job_id: str, device: str) -> list[TitleInfo]:
         last_update = 0.0
         last_progress = -1.0
@@ -1031,7 +941,7 @@ class RipperService:
             await self.broadcast(telemetry_only=True)
 
         try:
-            return await _invoke_scan_disc(self.backend.scan_disc, device, report_scan)
+            return await self.backend.scan_disc(device, progress=report_scan)
         finally:
             if self._telemetry.get(job_id, {}).get("phase") == "scanning":
                 self._telemetry.pop(job_id, None)
@@ -1042,7 +952,6 @@ class RipperService:
         try:
             self._update_job(job_id, status="scanning")
             titles = await self._scan_disc(job_id, drive.device)
-            self._confirm_libredrive_if_observed(drive)
             if not titles:
                 raise RipperError("No usable titles were found on the disc")
             selection_map = self._capture_selection_ids(job_id, titles)
@@ -1090,17 +999,25 @@ class RipperService:
                     if catalog_match:
                         match = catalog_match
             season = disc_season(metadata_disc_name, titles) if kind == "tv" else None
-            selected = choose_titles(
-                titles,
-                min_seconds=self.settings.min_title_seconds,
-                mode=self.settings.rip_mode,
-                media_type=kind,
+            # UVRIP explicitly leaves every recommendation false when it cannot
+            # resolve the playlists. A duration heuristic must not pick a decoy.
+            unresolved = self.settings.rip_mode != "all" and all(
+                t.recommended is False for t in titles
             )
-            if not selected:
-                raise RipperError("No titles passed the configured selection rules")
+            selected: list[TitleInfo] = []
+            if not unresolved:
+                selected = choose_titles(
+                    titles,
+                    min_seconds=self.settings.min_title_seconds,
+                    mode=self.settings.rip_mode,
+                    media_type=kind,
+                )
+                if not selected:
+                    raise RipperError("No titles passed the configured selection rules")
             unique = unique_titles(titles)
             if (
-                kind == "tv"
+                not unresolved
+                and kind == "tv"
                 and self.settings.rip_mode == "smart"
                 and match.confidence >= self.settings.auto_publish_confidence
             ):
@@ -1111,8 +1028,9 @@ class RipperService:
                         title.selected = True
                         selected.append(title)
             # Evaluate ambiguity before opt-in extras expand a single-feature movie selection.
-            uncertain_selection = self.settings.rip_mode != "all" and has_ambiguous_selection(
-                selected, unique, media_type=kind
+            uncertain_selection = unresolved or (
+                self.settings.rip_mode != "all"
+                and has_ambiguous_selection(selected, unique, media_type=kind)
             )
             # Bonus titles are optional; never add short material to an episode cluster.
             if (
@@ -1160,14 +1078,18 @@ class RipperService:
                 job_id=job_id,
             )
             self.database.add_event(
-                f"Selected {len(selected)} title{'s' if len(selected) != 1 else ''}",
+                "UVRIP could not identify the main playlist"
+                if unresolved
+                else f"Selected {len(selected)} title{'s' if len(selected) != 1 else ''}",
                 job_id=job_id,
                 details={
                     "metadata_source": match.source,
                     "confidence": match.confidence,
                 },
             )
-            duplicate_review = bool(duplicate) and job_id not in self._approved_rerips
+            duplicate_review = (
+                not unresolved and bool(duplicate) and job_id not in self._approved_rerips
+            )
             if self.settings.review_before_rip or duplicate_review or uncertain_selection:
                 if duplicate_review:
                     assert duplicate is not None
@@ -1198,11 +1120,11 @@ class RipperService:
                         details=dup_details,
                     )
                 else:
-                    error_message = (
-                        "Same size and runtime: review possible alternate titles before ripping."
-                        if uncertain_selection
-                        else ""
-                    )
+                    error_message = ""
+                    if unresolved:
+                        error_message = "UVRIP found no clear match. Choose the titles to rip."
+                    elif uncertain_selection:
+                        error_message = "Same size and runtime. Review alternate titles first."
                     self._update_job(
                         job_id,
                         status="needs_review",
@@ -1397,6 +1319,42 @@ class RipperService:
                 error_code=str(getattr(exc, "code", None) or "").strip() or None,
             )
 
+    async def _rip_and_track(
+        self,
+        device: str,
+        title_index: int,
+        work_dir: Path,
+        progress: ProgressCallback,
+        *,
+        expected_selection: str | None,
+        on_stats: StatsCallback,
+        created_files: list[Path],
+    ) -> Path:
+        before = set(work_dir.iterdir())
+        output = await self.backend.rip_title(
+            device,
+            title_index,
+            work_dir,
+            progress,
+            expected_selection=expected_selection,
+            keydb_path=self.settings.keydb_path or None,
+            on_stats=on_stats,
+        )
+        # Record ownership inside the child task. The parent may be cancelled
+        # while waiting for the result or broadcasting the last progress tick.
+        if (
+            output in before
+            or output.parent != work_dir
+            or output.suffix.lower() != ".mkv"
+            or not output.is_file()
+            or output.is_symlink()
+        ):
+            raise RipperError("Ripping finished without a new MKV in the output folder")
+        created_files.append(output)
+        if not output.stat().st_size:
+            raise RipperError("Ripping finished without a non-empty MKV")
+        return output
+
     async def _rip(self, job_id: str, drive: DriveInfo, selected_titles: list[TitleInfo]) -> None:
         current = self.database.job_detail(job_id)
         assert current
@@ -1408,7 +1366,7 @@ class RipperService:
             for stale in work_dir.glob("*.mkv"):
                 with suppress(OSError):
                     stale.unlink()
-        created_dir = not work_dir.exists()
+        created_dir = False
         try:
             if not self.settings.simulate:
                 estimate = sum(title.size_bytes for title in selected_titles)
@@ -1417,8 +1375,10 @@ class RipperService:
                     required_bytes=estimate,
                     headroom_gb=self.settings.min_free_gb,
                 )
-            work_dir.mkdir(parents=True, exist_ok=True)
-            if direct and created_dir:
+            missing = direct or not work_dir.exists()
+            work_dir.mkdir(parents=True, exist_ok=not direct)
+            created_dir = missing
+            if direct:
                 (work_dir / DIRECT_RIP_MARKER).write_text(job_id, encoding="utf-8")
         except (StorageHealthError, OSError) as exc:
             if not self.settings.simulate:
@@ -1533,8 +1493,8 @@ class RipperService:
                     self._update_job(job_id, progress=round(overall, 4))
                     await self.broadcast(telemetry_only=True)
 
-                before_mkvs = set(work_dir.glob("*.mkv"))
-                before_partials = set(work_dir.glob("*.mkv.partial"))
+                partial = work_dir / f"title_{title.index:02d}.mkv.partial"
+                partial_existed = partial.exists() or partial.is_symlink()
                 baseline_bytes = stage_bytes(work_dir)
                 title_base_bytes = max(baseline_bytes, completed_bytes)
                 telemetry = {
@@ -1570,7 +1530,9 @@ class RipperService:
                         if raw_bytes_done is not None:
                             bytes_done = max(0, int(raw_bytes_done))
                             stats_state["bytes_done"] = max(stats_state["bytes_done"], bytes_done)
-                            current_telemetry["bytes_written"] = base_bytes + bytes_done
+                            current_telemetry["bytes_written"] = (
+                                base_bytes + stats_state["bytes_done"]
+                            )
                             if first_stats or bytes_done > stats_state["last_reported_bytes"]:
                                 stats_state["last_at"] = now
                                 stats_state["last_reported_bytes"] = bytes_done
@@ -1617,17 +1579,15 @@ class RipperService:
 
                 previous_attempt_bytes = 0
                 expected_selection = self._selection_id_for(job_id, title.index)
-                keydb_path = str(getattr(self.settings, "keydb_path", "") or "").strip() or None
                 rip_task = asyncio.create_task(
-                    _invoke_rip_title(
-                        self.backend.rip_title,
+                    self._rip_and_track(
                         drive.device,
                         title.index,
                         work_dir,
                         report,
                         expected_selection=expected_selection,
-                        keydb_path=keydb_path,
                         on_stats=on_stats,
+                        created_files=created_files,
                     ),
                     name=f"rip-title-{job_id}-{title.index}",
                 )
@@ -1656,26 +1616,16 @@ class RipperService:
                                 )
                         await self.broadcast(telemetry_only=True)
                     output = await rip_task
-                    if (
-                        output.parent != work_dir
-                        or output.suffix.lower() != ".mkv"
-                        or not output.is_file()
-                        or not output.stat().st_size
-                    ):
-                        raise RipperError("Ripping finished without a non-empty MKV")
                     await self._verify_video(output, job_id=job_id)
                 except BaseException:
                     if not rip_task.done():
                         rip_task.cancel()
                         with suppress(asyncio.CancelledError):
                             await rip_task
-                    for partial in (set(work_dir.glob("*.mkv")) - before_mkvs) | (
-                        set(work_dir.glob("*.mkv.partial")) - before_partials
-                    ):
+                    if not partial_existed:
                         with suppress(OSError):
-                            partial.unlink()
+                            partial.unlink(missing_ok=True)
                     raise
-                created_files.append(output)
                 output_size = 0
                 with suppress(OSError):
                     output_size = output.stat().st_size
@@ -1696,9 +1646,6 @@ class RipperService:
             for path in created_files:
                 with suppress(OSError):
                     path.unlink(missing_ok=True)
-            for leftover in ("makemkv.log", "openripper.mmcp.xml"):
-                with suppress(OSError):
-                    (work_dir / leftover).unlink(missing_ok=True)
             if direct and created_dir:
                 with suppress(OSError):
                     (work_dir / DIRECT_RIP_MARKER).unlink(missing_ok=True)
@@ -2213,7 +2160,7 @@ class RipperService:
                             elif issue:
                                 formatted.append(str(issue))
                     summary = "; ".join(formatted) or "structural check did not pass"
-                    raise _ripper_error(f"MKV verification failed: {summary}", code="mux_error")
+                    raise RipperError(f"MKV verification failed: {summary}", code="mux_error")
                 if job_id is not None:
                     tracks = report.get("tracks", [])
                     track_list = tracks if isinstance(tracks, list) else []
@@ -2644,12 +2591,19 @@ class RipperService:
                 assert job
                 self._update_job(job_id, status="scanning")
                 titles = await self._scan_disc(job_id, drive.device)
-                self._confirm_libredrive_if_observed(drive)
                 if not titles or fingerprint_disc(drive.disc_name, titles) != job["fingerprint"]:
                     raise ValueError(
                         "Insert the original disc before retrying. The scanned titles differ "
                         "from this job, even though the disc label matches."
                     )
+                by_index = {item.index: item for item in titles}
+                for title in selected:
+                    expected = self._selection_id_for(job_id, title.index)
+                    if expected and by_index[title.index].selection_id != expected:
+                        raise RipperError(
+                            "The selected playlist has changed. Scan the disc again.",
+                            code="stale_selection",
+                        )
                 self._capture_selection_ids(job_id, titles)
                 await self._rip(job_id, drive, selected)
         except asyncio.CancelledError:

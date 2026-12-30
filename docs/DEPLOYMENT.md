@@ -1,13 +1,10 @@
 # Deployment
 
-OpenRipper is a Linux Docker appliance. The container needs:
-
-- the optical drive's `/dev/sr*` block device;
-- the matching `/dev/sg*` SCSI generic device used by MakeMKV;
-- a writable host directory or mounted network share for `/media/library`;
-- persistent `/config` storage for MakeMKV settings and data;
-- PostgreSQL 17 for history, device state, jobs, and events;
-- a valid MakeMKV beta or paid key when MakeMKV requires one.
+The Docker image includes UVRIP and FFmpeg for Linux x64. For real rips, use
+a compatible Blu-ray drive, a writable host directory or mounted share for
+`/media/library`, persistent `/config` storage for preferences and artwork,
+and PostgreSQL 17 for history, device state, jobs and events. Compose starts
+the database for you.
 
 ## 1. Find the drive pairs
 
@@ -37,7 +34,7 @@ docker compose -f compose.yaml -f compose.devices.example.yaml up -d --build
 
 Edit `compose.devices.example.yaml` first so every `/dev/sr*` device is paired
 with the correct `/dev/sg*` device. This override removes the broad `/dev:/dev`
-bind and falls back to periodic MakeMKV reconciliation for the listed devices.
+bind. Recreate the service if your drive device numbers change.
 It requires Docker Compose 2.24.4 or newer for `!override` support.
 
 ## 2. Mount the destination on the host
@@ -75,16 +72,16 @@ Set at least:
 OPENRIPPER_LIBRARY_HOST_PATH=/path/to/writable/media
 OPENRIPPER_MOVIE_ROOT=/media/library/movies
 OPENRIPPER_TV_ROOT=/media/library/tv
-OPENRIPPER_MAKEMKV_KEY=your-current-key
 OPENRIPPER_TMDB_TOKEN=your-optional-tmdb-v4-read-token
 POSTGRES_PASSWORD=replace-this-with-a-long-random-password
 ```
 
-Then pull the prebuilt image and start (or pass `--build` to build locally):
+Compose derives the database URL from `POSTGRES_*`. If you set
+`OPENRIPPER_DATABASE_URL` explicitly, use the same credentials. Build the
+current checkout to include the pinned UVRIP release.
 
 ```sh
-docker compose pull
-docker compose up -d
+docker compose up -d --build
 docker compose logs -f openripper
 ```
 
@@ -105,36 +102,21 @@ OpenRipper currently has no built-in user accounts. Keep port 8080 on a trusted
 LAN, or put it behind the existing authenticated/access-listed reverse proxy.
 Do not expose it directly to the public internet.
 
-## 5. Update MakeMKV
-
-The MakeMKV runtime comes from the tag-and-digest-pinned
-`jlesage/makemkv` base in `Dockerfile`. To upgrade, review a published image,
-replace both its tag and digest in `Dockerfile`, then rebuild:
+## 5. Verify UVRIP and drive access
 
 ```sh
-docker compose build --no-cache
-docker compose up -d
+docker compose exec openripper uvrip scan --device mock:// --mock-titles 2 --json
+docker compose exec openripper uvrip drives
 ```
 
-MakeMKV beta builds are time-limited. A paid key avoids beta expiration; a
-current beta key also works while valid.
+The first command checks the [bundled CLI](UVRIP-PACKAGING.md) without using
+hardware. The second lists the drives visible to UVRIP. If the drive is
+missing, check its host device mappings and permissions. Drive details on
+the dashboard report compatibility when available. To skip the automatic
+check, set `OPENRIPPER_COMPATIBILITY_CHECK=false`. OpenRipper never flashes
+drive firmware.
 
-## 6. Drive compatibility
-
-When a drive appears, OpenRipper reads its details through MakeMKV once. This
-is read-only and never changes the drive. The dashboard shows one of:
-
-- **4K UHD ready**: a known UHD-capable model with LibreDrive enabled.
-- **UHD needs firmware**: a UHD-capable model where LibreDrive isn't enabled on
-  its current firmware. Blu-ray and DVD still rip normally.
-- **Blu-ray & DVD**: any other drive.
-
-OpenRipper does not flash firmware. Drives reported as needing firmware link to
-[trev.bot](https://trev.bot/) to check flashing support and UHD-compatible
-models (read-only referral; no drive identifiers are sent). Set
-`OPENRIPPER_COMPATIBILITY_CHECK=false` to skip the check.
-
-## 7. Simulation mode
+## 6. Simulation mode
 
 To exercise the entire UI without optical hardware:
 

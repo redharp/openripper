@@ -1,9 +1,7 @@
-"""Validated filename templates and isolated MakeMKV track selection."""
+"""Validated filename templates."""
 
 import re
-from pathlib import Path
 from string import Formatter
-from xml.etree import ElementTree as ET
 
 from .naming import clean_component
 
@@ -48,25 +46,3 @@ def render_name(template: str, **values) -> str:
     defaults.update(year=0, season=1, episode=1, title_index=0)
     defaults.update(values)
     return clean_component(template.format_map(defaults))
-
-
-def track_profile(path: Path, *, audio: str, subtitles: str, languages: str) -> Path:
-    """Literal selection on the output avoids changing MakeMKV's global preferences."""
-    if not re.fullmatch(r"[a-z]{3}(,[a-z]{3})*", languages):
-        raise ValueError("Use comma-separated three-letter language codes, such as eng,jpn")
-    lang = languages.replace(",", "|")
-    selection = "+sel:all,-sel:mvcvideo"
-    if audio == "preferred":
-        selection += f",-sel:audio,+sel:(audio*({lang}|nolang))"
-    if subtitles == "none":
-        selection += ",-sel:subtitle"
-    elif subtitles == "preferred":
-        selection += f",-sel:subtitle,+sel:(subtitle*({lang}))"
-    profile = ET.Element("profile")
-    ET.SubElement(profile, "name", lang="eng").text = "OpenRipper track selection"
-    ET.SubElement(profile, "mkvSettings", setFirstSubtitleTrackAsDefault="false")
-    ET.SubElement(profile, "outputSettings", name="copy", outputFormat="directCopy")
-    track = ET.SubElement(profile, "trackSettings", input="default")
-    ET.SubElement(track, "output", outputSettingsName="copy", defaultSelection=selection)
-    ET.ElementTree(profile).write(path, encoding="utf-8", xml_declaration=True)
-    return path

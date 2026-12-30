@@ -4,7 +4,7 @@ import pytest
 
 from openripper.config import Settings
 from openripper.handbrake import encode
-from openripper.makemkv import MakeMKVError
+from openripper.ripper import RipperError
 
 
 def test_preset_parser_keeps_names_and_groups_not_descriptions():
@@ -82,7 +82,7 @@ async def test_encode_only_publishes_successful_output(tmp_path, monkeypatch, re
             await encode(source, settings, progress, verify=verify)
         assert not (tmp_path / "feature.encoded.mkv").exists()
     else:
-        with pytest.raises(MakeMKVError, match="Original retained"):
+        with pytest.raises(RipperError, match="Original retained"):
             await encode(source, settings, progress)
         assert not (tmp_path / "feature.encoded.mkv").exists()
     assert progress_values == [0.5]

@@ -7,7 +7,6 @@ import pytest
 
 from openripper.arr import ArrConfig
 from openripper.artwork import save_thumbnail
-from openripper.makemkv import TitleInfo
 from openripper.metadata import (
     MetadataResolver,
     disc_media_type,
@@ -18,6 +17,7 @@ from openripper.metadata import (
     resolve_library_movie,
     resolve_library_series,
 )
+from openripper.ripper import TitleInfo
 
 
 @pytest.mark.parametrize(
@@ -923,7 +923,7 @@ async def test_abbreviated_and_generic_movie_discs_use_unanimous_feature_title(m
 async def test_consonant_abbreviations_and_volume_typos_use_feature_title(monkeypatch):
     # Regression: real UHD movie volume labels like UHD_LNGL ("Longlegs"),
     # OUTBRTEAK ("Outbreak"), and HP_DH1 ("Harry Potter and the Deathly Hallows Part 1")
-    # must resolve from MakeMKV's BDMV feature title instead of keeping raw codes.
+    # must resolve from UVRIP's BDMV feature title instead of keeping raw codes.
     cases = [
         ("UHD_LNGL", "Longlegs", 6075, 2024, 101),
         ("OUTBRTEAK", "Outbreak", 7620, 1995, 127),

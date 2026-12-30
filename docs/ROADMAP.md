@@ -2,18 +2,22 @@
 
 OpenRipper's goal is to make ripping a stack of movies and TV shows effortless—whether you are swapping discs on a single desktop drive or feeding a multi-drive tower.
 
-This roadmap separates what is already shipped from planned work, prioritized by the real user pain each phase removes.
+## Current checkout
 
-## Shipped Baseline (`v0.2.x` – `v0.4.x`)
-
-- **Multi-drive ingestion & live dashboard:** Linux `pyudev` hotplug + polling discovery, Windows native drive support, configurable concurrent jobs (`max_concurrent_rips`) with per-job **Rip now** override, live MakeMKV scan & rip progress streaming, slim zero-SQL WebSocket telemetry ticks (`type: "telemetry"`) separate from full snapshots (`type: "snapshot"`), write-speed/stalled-drive telemetry (`Waiting for data`), browser ding alerts, and tray eject.
-- **Direct-to-destination, pre-flight storage health & safe staging:** Pre-flight storage and mounted-share health checks (detecting unmounted/stale NFS/SMB shares, read-only mounts, and configurable `min_free_gb` headroom before MakeMKV starts, plus live free-space/health pills in the Destinations sidebar); confident Library-mode movies and disc-folder rips write directly to their destination; uncertain matches stage in `.openripper-staging` beside the library for atomic same-filesystem rename (or temp-file cross-filesystem copy). Failed, cancelled, or interrupted rips automatically clean up partial `.mkv` files.
-- **Duplicate disc handling:** Explicit duplicate-disc detection in both Library and Disc modes showing the previously completed title/path/timestamp with **Skip & eject** and **Re-rip anyway** controls.
-- **Smart identification & naming:** Movie/TV auto-detection via TMDB v4 (optional), Radarr/Sonarr catalog lookup, and MakeMKV BDMV disc-title fallback (including abbreviated/coded labels and typos), canonical `Movie (Year)/Movie (Year).mkv` and `Show/Season NN/Show - SxxExx.mkv` templates, Jellyfin (` - `) and Plex (`{edition-Name}`) edition support, multi-episode dash ranges (`S01E01-02`/`1x01-02`), and explicit **Match episodes** review (never guessing broadcast order from disc track order).
-- **Decoupled HandBrake encode queue:** Separate background HandBrake encode queue with independent concurrency (`max_concurrent_encodes`), live queue reordering (**Up**, **Down**, **Encode next**), and immediate optical tray eject once MakeMKV finishes ripping so drives stay free for the next disc.
-- **Media servers, `*arr` handoffs & notifications:** Sonarr/Radarr v3 manual-import (copy + `RenameFiles`) with path mapping; Jellyfin and Plex targeted/path-aware library refreshes with connection testing and redacted credentials; outbound Webhook (generic JSON/Discord/Slack-compatible with optional HMAC signing) and Home Assistant event notifications with per-event controls, bounded retries, test delivery, persistent delivery history, and strict secret/URL redaction.
-- **Content policy, compatibility & UI:** `smart` / `main_feature` / `all` title selection (including UHD TV finale filtering), min-duration filter, audio/subtitle language selection, bonus-title policy, optional pre-rip title preview, multi-feature ambiguity hold, FFmpeg first-frame video verification, cached preview thumbnails (`artwork/<job-id>.jpg`), read-only MakeMKV 4K UHD / LibreDrive compatibility check (LG + Pioneer SCSI IDs + runtime confirmation), and lightweight vanilla CSS/JS design system with light/dark themes.
-- **Packaging & demo:** Linux Docker images on GHCR (`vX.Y.Z` / `latest` with MakeMKV + FFmpeg), Windows desktop companion (`pywebview` + `--connect` remote mode), and hardware-free simulation mode (`compose.simulate.yaml` / `run-local.cmd`).
+- UVRIP scans Blu-ray titles, preserves selected tracks without re-encoding
+  and verifies the resulting MKV structure. FFmpeg can also decode a frame.
+- Linux hotplug events and native polling on Linux and Windows detect media.
+  The dashboard tracks progress across multiple drives, warns when writes
+  stall and offers a one-job **Rip now** override.
+- Storage checks run before writing. Confident movies and disc folders can
+  go straight to their destination. Uncertain matches stay in staging until
+  reviewed. A duplicate-disc warning shows the previous output.
+- TMDB and optional Sonarr and Radarr integrations supply metadata. The
+  **Match episodes** workflow supports multiple episodes per file.
+- A separate HandBrake queue frees the drive while encoding. Jellyfin and
+  Plex refreshes, webhooks and Home Assistant notifications are optional.
+- Docker and the Windows desktop companion bundle the public UVRIP CLI.
+  Simulation lets you explore the dashboard without hardware.
 
 ---
 
@@ -22,7 +26,7 @@ This roadmap separates what is already shipped from planned work, prioritized by
 *Pain removed: manually babysitting multi-disc TV box sets and diagnosing aging optical drives.*
 
 1. **Queue control & multi-drive scheduling visibility**
-   - Pause new starts globally (or per-drive) without cancelling active rips, and reorder queued discs.
+   - Extend the queue’s global Auto-rip switch to individual drives and allow reordering queued discs.
    - Surface explicit scheduling reasons (e.g., *waiting for rip slot*, *waiting for encode slot*, *share unavailable*) and ETAs grounded in observed drive throughput.
    - Show per-drive health & slot telemetry: custom friendly slot labels (e.g., `Top Bay`, `USB UHD`), cumulative read-error indicators per disc, and quick-eject controls.
 2. **Faster TV episode matching ergonomics**
@@ -46,5 +50,5 @@ This roadmap separates what is already shipped from planned work, prioritized by
 
 ## Scope & Release Readiness
 
-- **Out of scope:** Audio CDs (video DVD, Blu-ray, and 4K UHD only), firmware flashing (OpenRipper stays strictly read-only; users needing UHD flashing are pointed to [trev.bot](https://trev.bot/)), and silent TV episode guessing.
+- **Out of scope:** DVD and audio CD ripping, firmware flashing and guessing TV episode order.
 - **Production readiness:** End-to-end hardware verification across single-drive and multi-drive setups remains necessary before removing the *Alpha* label.

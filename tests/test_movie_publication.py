@@ -3,14 +3,14 @@ from pathlib import Path
 import pytest
 from test_autorip import finish, make_service
 
-from openripper.makemkv import TitleInfo
 from openripper.metadata import MetadataMatch
+from openripper.ripper import TitleInfo
 
 
 async def rip_movies(tmp_path, monkeypatch, durations, names=None, **settings):
     service = make_service(tmp_path, output_mode="library", rip_mode="all", **settings)
 
-    async def scan(device):
+    async def scan(device, progress=None):
         return [
             TitleInfo(
                 index=index,
@@ -20,7 +20,7 @@ async def rip_movies(tmp_path, monkeypatch, durations, names=None, **settings):
             for index, duration in enumerate(durations)
         ]
 
-    async def rip(device, title_index, destination, progress):
+    async def rip(device, title_index, destination, progress, **kwargs):
         destination.mkdir(parents=True, exist_ok=True)
         path = destination / f"raw_title_{title_index}.mkv"
         path.write_bytes(f"video-{title_index}".encode())
@@ -122,10 +122,10 @@ async def test_confident_movie_rips_directly_to_destination_without_staging(tmp_
     ripped_into = []
     service = make_service(tmp_path, output_mode="library", rip_mode="all")
 
-    async def scan(device):
+    async def scan(device, progress=None):
         return [TitleInfo(index=0, name="Feature", duration_seconds=7200)]
 
-    async def rip(device, title_index, destination, progress):
+    async def rip(device, title_index, destination, progress, **kwargs):
         ripped_into.append(destination)
         destination.mkdir(parents=True, exist_ok=True)
         path = destination / "raw_title_0.mkv"
@@ -180,22 +180,22 @@ def test_library_staging_stays_inside_separate_mount_roots(tmp_path):
 async def test_retrying_failed_direct_rip_preserves_new_existing_movie_and_stages_retry(
     tmp_path, monkeypatch
 ):
-    from openripper.makemkv import MakeMKVError
+    from openripper.ripper import RipperError
 
     service = make_service(tmp_path, output_mode="library", rip_mode="all")
     ripped_into = []
     attempt = 0
 
-    async def scan(device):
+    async def scan(device, progress=None):
         return [TitleInfo(index=0, name="Feature", duration_seconds=7200)]
 
-    async def rip(device, title_index, destination, progress):
+    async def rip(device, title_index, destination, progress, **kwargs):
         nonlocal attempt
         attempt += 1
         ripped_into.append(destination)
         destination.mkdir(parents=True, exist_ok=True)
         if attempt == 1:
-            raise MakeMKVError("Read error mid-rip")
+            raise RipperError("Read error mid-rip")
         path = destination / "raw_title_0.mkv"
         path.write_bytes(b"new-rip")
         await progress(1, "Done")
@@ -247,10 +247,10 @@ async def test_handbrake_enabled_movie_rips_to_staging_instead_of_live_folder(
     ripped_into = []
     encoded_sources = []
 
-    async def scan(device):
+    async def scan(device, progress=None):
         return [TitleInfo(index=0, name="Feature", duration_seconds=7200)]
 
-    async def rip(device, title_index, destination, progress):
+    async def rip(device, title_index, destination, progress, **kwargs):
         ripped_into.append(destination)
         destination.mkdir(parents=True, exist_ok=True)
         path = destination / "raw_title_0.mkv"

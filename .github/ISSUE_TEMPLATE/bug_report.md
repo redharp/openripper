@@ -20,12 +20,12 @@ Describe the expected behavior and what happened instead.
 
 - OpenRipper commit/version:
 - OS and deployment (native Windows / Linux Docker):
-- MakeMKV version:
-- Drive model and disc type (DVD / Blu-ray):
+- UVRIP version:
+- Drive model and disc type (Blu-ray / UHD Blu-ray):
 - Output mode (disc / library):
 
 ## Diagnostics
 
 Include the relevant error and a short, sanitized log excerpt. Remove passwords,
-tokens, MakeMKV keys, personal paths, and media content before posting.
+tokens, disc keys, personal paths, and media content before posting.
 Report security vulnerabilities privately using SECURITY.md.

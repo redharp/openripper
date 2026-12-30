@@ -52,7 +52,7 @@ class Drive(Base):
     disc_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     state: Mapped[str] = mapped_column(String(32), nullable=False, default="empty")
     status_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    discovery_source: Mapped[str] = mapped_column(String(32), nullable=False, default="makemkv")
+    discovery_source: Mapped[str] = mapped_column(String(32), nullable=False, default="uvrip")
     online: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     firmware_version: Mapped[str] = mapped_column(String(80), nullable=False, default="")
     libredrive_status: Mapped[str] = mapped_column(String(80), nullable=False, default="")

@@ -1,32 +1,34 @@
 # OpenRipper
 
-Self-hosted DVD and Blu-ray auto ripper. Insert a disc to rip it, name confidently
-identified movies or episodes, and file them in your movie or TV library.
-Uncertain matches wait for review.
+Insert a Blu-ray and OpenRipper uses [UVRIP](https://github.com/redharp/uvrip)
+to save the original video as MKV. Confident matches go straight to your movie
+or TV library. Anything uncertain waits for your review.
 
-- Multiple drives, live progress and configurable concurrent jobs
-- Separate movie/TV folders, per-drive destinations and title previews
-- Audio, subtitles, extras and optional HandBrake presets
-- Sonarr/Radarr imports and naming for existing library titles
-- Windows desktop companion or Linux Docker deployment
-- Automatic 4K UHD / LibreDrive readiness detection (read-only; never flashes firmware — see compatible drives and flashing support at [trev.bot](https://trev.bot/))
+- Watch multiple drives, transfer speeds and remaining time from one dashboard.
+- Preview titles, choose audio and subtitle languages, and decide which extras to keep.
+- Set separate movie and TV folders, including per-drive destinations.
+- Hand completed files to Sonarr or Radarr, or optionally encode with HandBrake.
 
 [![OpenRipper demo queue showing active rips, transfer speeds, destinations and waiting discs](docs/screenshots/rip-queue.jpg)](docs/SCREENSHOTS.md)
 
-[More screenshots: settings and integrations](docs/SCREENSHOTS.md) · Demo data shown.
+[More screenshots](docs/SCREENSHOTS.md) · Demo data shown.
 
-## Docker
+## Try it without a drive
 
-Prebuilt images with MakeMKV included are published to the GitHub Container
-Registry:
+From a checkout with Docker Compose 2.24.4 or newer, run
 
-| Tag | Meaning |
-| --- | ------- |
-| `vX.Y.Z` | Release image, matching the version in `pyproject.toml` |
-| `latest` | Most recent release |
-| `sha-<12>` | Build of a specific `main` commit |
+```sh
+docker compose -f compose.yaml -f compose.simulate.yaml up -d --build
+```
 
-On a Linux host with your optical drive attached:
+Open [localhost:8081](http://localhost:8081). The simulation uses separate
+storage and history. It writes small placeholders instead of playable movies.
+
+## Linux with Docker
+
+The Linux x64 build includes [UVRIP v0.1.0](https://github.com/redharp/uvrip/releases/tag/v0.1.0)
+and FFmpeg. This version supports Blu-ray, including UHD on compatible drives.
+DVD and audio CD ripping are unsupported.
 
 ```sh
 git clone https://github.com/redharp/openripper.git
@@ -34,46 +36,47 @@ cd openripper
 cp .env.example .env
 ```
 
-Set `OPENRIPPER_LIBRARY_HOST_PATH` and `POSTGRES_PASSWORD` in `.env`, then pull
-the prebuilt image and start:
+Set `OPENRIPPER_LIBRARY_HOST_PATH` and `POSTGRES_PASSWORD` in `.env`.
+The default Compose configuration grants broad host device access. For a
+fixed list of drives, see [deployment options](docs/DEPLOYMENT.md).
 
 ```sh
-docker compose pull
-docker compose up -d
+docker compose up -d --build
 ```
 
-Prefer to build from source instead? Use `docker compose up -d --build` and
-skip `docker compose pull`.
-
-Open [localhost:8080](http://localhost:8080). The default Compose setup uses
-privileged device access; see [deployment options](docs/DEPLOYMENT.md) for explicit
-drive mappings and storage setup.
-
-## Releases
-
-Releases are cut by tagging `vX.Y.Z` while `__version__` in
-`src/openripper/__init__.py` and `version` in `pyproject.toml` carry the same
-value; the publish workflow refuses tags or metadata that disagree.
-Each stable `vX.Y.Z` tag publishes `vX.Y.Z` and `latest` (prerelease tags publish
-only their own tag), and every push to `main` publishes `sha-<12>`.
+Open [localhost:8080](http://localhost:8080). Check your destinations before
+inserting a disc. To review every disc first, turn off automatic ripping.
+Keep the dashboard on a trusted network as it has no built-in login.
 
 ## Windows
 
-Install Python 3.12+ and [MakeMKV](https://www.makemkv.com/download/).
-Install [FFmpeg](https://ffmpeg.org/download.html) for automatic thumbnails and video checks.
-Open MakeMKV once to activate your license or evaluation, then run in this folder:
+The [Windows x64 desktop package](docs/DESKTOP.md) includes UVRIP.
+For a source checkout, install Python 3.12+ and run these commands in PowerShell.
 
 ```powershell
 py -m venv .venv
 .venv\Scripts\python.exe -m pip install -e ".[dev]"
+.venv\Scripts\python.exe scripts/install_uvrip.py build/uvrip
 .\run-windows.cmd
 ```
 
-Open [localhost:8080](http://localhost:8080) and choose **Settings** to set your
-movie/TV folders and automatic-ripping preference. With automation off, inserted
-discs wait for **Start**. Use `run-local.cmd` for a hardware-free demo.
+Open [localhost:8080](http://localhost:8080). Install [FFmpeg](https://ffmpeg.org/download.html)
+for thumbnails and an additional video decode check. To try the dashboard
+without optical hardware, use `run-local.cmd` after installing the Python package.
 
-For the desktop companion, see [app packaging](docs/DESKTOP.md).
+## Upgrading
+
+OpenRipper now uses UVRIP for all real rips. Remove any old engine executable
+overrides from your environment before restarting. Keep your preferences,
+database and library. See [engine packaging](docs/UVRIP-PACKAGING.md) for the
+release pins and a hardware-free installation check.
+
+## Releases
+
+Stable `vX.Y.Z` tags publish both `ghcr.io/redharp/openripper:vX.Y.Z` and
+`latest`. Prerelease tags publish only their own tag. Every push to `main`
+publishes `sha-<12>`. The publish workflow checks the tag against the version
+in `src/openripper/__init__.py` and `pyproject.toml`.
 
 ## Documentation
 
@@ -81,5 +84,5 @@ For the desktop companion, see [app packaging](docs/DESKTOP.md).
 - [Deployment](docs/DEPLOYMENT.md) and [security](SECURITY.md)
 - [Contributing](CONTRIBUTING.md), [design system](docs/DESIGN-SYSTEM.md) and [roadmap](docs/ROADMAP.md)
 
-Alpha software. Use only with media you are permitted to copy. OpenRipper is
-[MIT licensed](LICENSE); MakeMKV has its own license. See [third-party notices](THIRD_PARTY_NOTICES.md).
+Alpha software. Use only with media you are permitted to copy.
+[MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

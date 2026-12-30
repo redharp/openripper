@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -13,65 +12,23 @@ from openripper.db import Database
 from openripper.ripper import DriveInfo, RipperError, TitleInfo
 from openripper.service import RipperService
 
-if "selection_id" in TitleInfo.__dataclass_fields__:
-    def _make_title(*, selection_id: str = "", **kwargs: Any) -> TitleInfo:
-        return TitleInfo(**kwargs, selection_id=selection_id)
-else:
-    @dataclass(slots=True)
-    class _EngineTitleInfo(TitleInfo):
-        selection_id: str = ""
 
-    def _make_title(*, selection_id: str = "", **kwargs: Any) -> TitleInfo:
-        return _EngineTitleInfo(**kwargs, selection_id=selection_id)
-
-
-def _make_error(message: str, *, code: str) -> RipperError:
-    try:
-        return RipperError(message, code=code)
-    except TypeError:
-        exc = RipperError(message)
-        exc.code = code  # type: ignore[attr-defined]
-        return exc
-
-
-if "keydb_path" in Settings.__dataclass_fields__:
-    def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
-        root = tmp_path / "library"
-        overrides.setdefault("output_mode", "disc")
-        overrides.setdefault("eject_on_success", False)
-        overrides.setdefault("udev_discovery", False)
-        overrides.setdefault("compatibility_check", False)
-        overrides.setdefault("artwork_enabled", False)
-        overrides.setdefault("simulate", False)
-        return Settings(
-            library_root=root,
-            movie_root=root / "Movies",
-            tv_root=root / "TV",
-            database_url=f"sqlite:///{tmp_path / 'engine_service.db'}",
-            preferences_path=tmp_path / "settings.json",
-            **overrides,
-        )
-else:
-    @dataclass(slots=True)
-    class _EngineSettings(Settings):
-        keydb_path: str = ""
-
-    def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
-        root = tmp_path / "library"
-        overrides.setdefault("output_mode", "disc")
-        overrides.setdefault("eject_on_success", False)
-        overrides.setdefault("udev_discovery", False)
-        overrides.setdefault("compatibility_check", False)
-        overrides.setdefault("artwork_enabled", False)
-        overrides.setdefault("simulate", False)
-        return _EngineSettings(
-            library_root=root,
-            movie_root=root / "Movies",
-            tv_root=root / "TV",
-            database_url=f"sqlite:///{tmp_path / 'engine_service.db'}",
-            preferences_path=tmp_path / "settings.json",
-            **overrides,
-        )
+def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
+    root = tmp_path / "library"
+    overrides.setdefault("output_mode", "disc")
+    overrides.setdefault("eject_on_success", False)
+    overrides.setdefault("udev_discovery", False)
+    overrides.setdefault("compatibility_check", False)
+    overrides.setdefault("artwork_enabled", False)
+    overrides.setdefault("simulate", False)
+    return Settings(
+        library_root=root,
+        movie_root=root / "Movies",
+        tv_root=root / "TV",
+        database_url=f"sqlite:///{tmp_path / 'engine_service.db'}",
+        preferences_path=tmp_path / "settings.json",
+        **overrides,
+    )
 
 
 async def _drain(service: RipperService) -> None:
@@ -101,7 +58,7 @@ class FakeEngineBackend:
         self.disc_name = disc_name
         self.scan_disc_name = scan_disc_name
         self.titles = titles if titles is not None else [
-            _make_title(
+            TitleInfo(
                 index=0,
                 name="MainFeature",
                 duration_seconds=6960,
@@ -213,7 +170,6 @@ async def test_selection_id_captured_persisted_and_forwarded_with_keydb(
     keydb.write_text("; test keydb\n", encoding="utf-8")
     settings = _make_settings(
         tmp_path,
-        ripper_backend="openripper-engine",
         keydb_path=str(keydb),
         ffmpeg_bin="__nonexistent_ffmpeg__",
     )
@@ -221,7 +177,7 @@ async def test_selection_id_captured_persisted_and_forwarded_with_keydb(
     database.initialize()
     backend = FakeEngineBackend(
         titles=[
-            _make_title(
+            TitleInfo(
                 index=2,
                 name="MainFeature",
                 duration_seconds=7100,
@@ -264,7 +220,6 @@ async def test_selection_id_reloads_from_db_after_restart_on_duplicate_rerip_and
     digest = "fedcba9876543210" * 4
     settings = _make_settings(
         tmp_path,
-        ripper_backend="openripper-engine",
         review_before_rip=True,
         ffmpeg_bin="__nonexistent_ffmpeg__",
     )
@@ -273,7 +228,7 @@ async def test_selection_id_reloads_from_db_after_restart_on_duplicate_rerip_and
     backend = FakeEngineBackend(
         disc_name="DUNE_PART_TWO_2024",
         titles=[
-            _make_title(
+            TitleInfo(
                 index=0,
                 name="MainFeature",
                 duration_seconds=9900,
@@ -349,7 +304,6 @@ async def test_last_scan_disc_name_improves_generic_label_without_breaking_drive
         tmp_path,
         output_mode="library",
         review_before_rip=True,
-        ripper_backend="openripper-engine",
         ffmpeg_bin="__nonexistent_ffmpeg__",
     )
     database = Database(settings.database_url)
@@ -384,17 +338,16 @@ async def test_engine_on_stats_telemetry_not_overwritten_by_transfer_meter_and_m
     settings = _make_settings(
         tmp_path,
         rip_mode="all",
-        ripper_backend="openripper-engine",
         verify_video=False,
     )
     database = Database(settings.database_url)
     database.initialize()
 
     snapshots: list[dict[str, Any]] = []
-    title0 = _make_title(
+    title0 = TitleInfo(
         index=0, name="Title 0", duration_seconds=3600, size_bytes=1_000_000_000, segment_map="1"
     )
-    title1 = _make_title(
+    title1 = TitleInfo(
         index=1, name="Title 1", duration_seconds=3600, size_bytes=2_000_000_000, segment_map="2"
     )
     backend = FakeEngineBackend(titles=[title0, title1])
@@ -446,6 +399,8 @@ async def test_engine_on_stats_telemetry_not_overwritten_by_transfer_meter_and_m
                     "eta_seconds": 12,
                 }
             )
+            # A late heartbeat must not wind the displayed transfer backward.
+            await on_stats({"bytes_done": 490_000_000})
             # Let the polling loop run at least two ticks while no MKV bytes exist on disk.
             await asyncio.sleep(0.09)
             snapshots.append(("t0_after_poll", dict(service._telemetry[job_id])))
@@ -517,7 +472,6 @@ async def test_verify_video_runs_backend_verify_mkv_pass_and_failure_without_ffm
     pass_dir.mkdir()
     pass_settings = _make_settings(
         pass_dir,
-        ripper_backend="openripper-engine",
         verify_video=True,
         ffmpeg_bin="__nonexistent_ffmpeg__",
     )
@@ -553,7 +507,6 @@ async def test_verify_video_runs_backend_verify_mkv_pass_and_failure_without_ffm
     fail_dir.mkdir()
     fail_settings = _make_settings(
         fail_dir,
-        ripper_backend="openripper-engine",
         verify_video=True,
         ffmpeg_bin="__nonexistent_ffmpeg__",
     )
@@ -587,7 +540,7 @@ async def test_init_drive_updates_db_logs_event_and_enforces_guards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """service.init_drive updates drive state, logs an event, and enforces guards."""
-    settings = _make_settings(tmp_path, ripper_backend="openripper-engine")
+    settings = _make_settings(tmp_path)
     database = Database(settings.database_url)
     database.initialize()
     backend = FakeEngineBackend(disc_name="")
@@ -662,7 +615,7 @@ async def test_init_drive_updates_db_logs_event_and_enforces_guards(
         pass
 
     no_init_service = RipperService(settings, database, NoInitBackend())  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="openripper-engine"):
+    with pytest.raises(ValueError, match="UVRIP"):
         await no_init_service.init_drive("drive-engine-0")
 
 
@@ -673,7 +626,6 @@ async def test_failure_preserves_error_code_and_poll_records_backend_discovery_s
     """Failure events/notifications record structured error_code and poll uses ripper_backend."""
     settings = _make_settings(
         tmp_path,
-        ripper_backend="openripper-engine",
         native_discovery=False,
         udev_discovery=False,
         verify_video=False,
@@ -681,7 +633,7 @@ async def test_failure_preserves_error_code_and_poll_records_backend_discovery_s
     database = Database(settings.database_url)
     database.initialize()
     backend = FakeEngineBackend(
-        rip_error=_make_error("no usable MakeMKV cache or KEYDB.cfg", code="key_unavailable")
+        rip_error=RipperError("No local key available", code="key_unavailable")
     )
     service = RipperService(settings, database, backend)  # type: ignore[arg-type]
     monkeypatch.setattr("openripper.service.optical_media_labels", lambda **_kw: {})
@@ -702,7 +654,7 @@ async def test_failure_preserves_error_code_and_poll_records_backend_discovery_s
 
     drive = database.fetchone("SELECT discovery_source FROM drives WHERE id='drive-engine-0'")
     assert drive is not None
-    assert drive["discovery_source"] == "openripper-engine"
+    assert drive["discovery_source"] == "uvrip"
 
     (failed_job,) = service.overview()["history"]
     assert failed_job["status"] == "failed"
@@ -713,3 +665,65 @@ async def test_failure_preserves_error_code_and_poll_records_backend_discovery_s
 
     fail_notif = next(item for item in notified if item["event"] == "rip_failed")
     assert fail_notif["details"]["error_code"] == "key_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_unresolved_uvrip_scan_requires_an_explicit_playlist_choice(tmp_path, monkeypatch):
+    settings = _make_settings(tmp_path, include_extras=True, verify_video=False)
+    database = Database(settings.database_url)
+    database.initialize()
+    backend = FakeEngineBackend(titles=[
+        TitleInfo(
+            index=0, duration_seconds=8400, size_bytes=18_000_000,
+            playlist="00800.mpls", selection_id="a" * 64, recommended=False,
+        ),
+        TitleInfo(
+            index=3, duration_seconds=6800, size_bytes=12_000_000,
+            playlist="00803.mpls", selection_id="b" * 64, recommended=False,
+        ),
+    ])
+    service = RipperService(settings, database, backend)
+    monkeypatch.setattr("openripper.service.optical_media_labels", lambda **_: {})
+    monkeypatch.setattr("openripper.service.preflight_storage", lambda *_a, **_kw: None)
+    await service.poll_once()
+    await _drain(service)
+
+    (pending,) = service.overview()["active_jobs"]
+    job = database.job_detail(pending["id"])
+    assert job["status"] == "needs_review"
+    assert "UVRIP" in job["error"]
+    assert not any(title["selected"] for title in job["titles"])
+    assert not backend.rip_calls
+    chosen = next(t for t in job["titles"] if t["playlist"] == "00803.mpls")
+    await service.update_metadata(
+        job["id"], media_type="movie", title="Arrival", year=2016, season=None,
+        episode_start=None, edition="", selected_title_ids=[chosen["id"]],
+    )
+    await _drain(service)
+    (rip,) = backend.rip_calls
+    assert rip["title_index"] == 3
+    assert rip["expected_selection"] == "b" * 64
+
+
+@pytest.mark.asyncio
+async def test_retry_rejects_changed_playlist_with_same_fingerprint(tmp_path, monkeypatch):
+    settings = _make_settings(tmp_path, verify_video=False)
+    database = Database(settings.database_url)
+    database.initialize()
+    backend = FakeEngineBackend(rip_error=RipperError("Tray was busy"))
+    service = RipperService(settings, database, backend)
+    monkeypatch.setattr("openripper.service.optical_media_labels", lambda **_: {})
+    monkeypatch.setattr("openripper.service.preflight_storage", lambda *_a, **_kw: None)
+    await service.poll_once()
+    await _drain(service)
+    (failed,) = service.overview()["history"]
+    assert "Tray was busy" in failed["error"]
+
+    backend.rip_error = None
+    backend.titles[0].selection_id = "c" * 64
+    await service.retry_job(failed["id"])
+    await _drain(service)
+    retried = database.job_detail(failed["id"])
+    assert retried["status"] == "failed"
+    assert "playlist has changed" in retried["error"]
+    assert len(backend.rip_calls) == 1

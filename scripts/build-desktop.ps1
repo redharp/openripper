@@ -15,6 +15,8 @@ Assert-Success
     --collect-submodules websockets --hidden-import sqlalchemy.dialects.sqlite `
     --exclude-module pytest --exclude-module tkinter packaging/desktop_entry.py
 Assert-Success
+& $buildPython scripts/install_uvrip.py dist/desktop/OpenRipper/uvrip
+Assert-Success
 Copy-Item LICENSE, THIRD_PARTY_NOTICES.md -Destination dist/desktop/OpenRipper
 Copy-Item docs/DESKTOP.md -Destination dist/desktop/OpenRipper/README.md
 & $buildPython scripts/collect_desktop_licenses.py

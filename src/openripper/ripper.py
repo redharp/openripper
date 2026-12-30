@@ -1,4 +1,4 @@
-"""Backend-neutral optical ripper types, title selection, and CLI adapter."""
+"""Optical media types, title selection and the UVRIP v1 CLI protocol."""
 
 from __future__ import annotations
 
@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .compatibility import CompatibilityInfo
-from .process import eject_device, process_group_options, stop_process
+from .config import Settings, uvrip_mock_enabled
+from .process import EJECT_TIMEOUT, process_group_options, stop_process
 
 ProgressCallback = Callable[[float, str], Awaitable[None]]
 StatsCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -22,10 +23,14 @@ DISC_SCAN_TIMEOUT = 600
 DISCOVERY_TIMEOUT = 30
 COMPATIBILITY_TIMEOUT = 45
 DRIVE_INIT_TIMEOUT = 120
-KEY_CHECK_TIMEOUT = 120
 VERIFY_MKV_TIMEOUT = 300
 VERIFY_MKV_MAX_TIMEOUT = 3600
 VERIFY_MKV_MIN_BYTES_PER_SECOND = 25 * 1024 * 1024
+SUBPROCESS_STREAM_LIMIT = 1_048_576
+EPISODE_MIN_BITRATE_RATIO = 0.45
+NEAR_TWIN_MAX_DURATION_DELTA_SECONDS = 2
+STDIN_EOF_CANCEL_GRACE_SECONDS = 2.0
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def _verify_mkv_timeout(path: Path) -> float:
@@ -37,21 +42,6 @@ def _verify_mkv_timeout(path: Path) -> float:
         return base
     scaled = base + (size / VERIFY_MKV_MIN_BYTES_PER_SECOND)
     return min(float(VERIFY_MKV_MAX_TIMEOUT), scaled) if base <= VERIFY_MKV_MAX_TIMEOUT else base
-DEFAULT_RIP_OPEN_TIMEOUT = 600
-DEFAULT_RIP_STALL_TIMEOUT = 600
-SUBPROCESS_STREAM_LIMIT = 1_048_576
-EPISODE_MIN_BITRATE_RATIO = 0.45
-NEAR_TWIN_MAX_DURATION_DELTA_SECONDS = 2
-STDIN_EOF_CANCEL_GRACE_SECONDS = 2.0
-_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_ACTIVE_RIP_PHASES = (
-    "ripping",
-    "saving",
-    "preparing",
-    "decrypting",
-    "muxing",
-    "finalizing",
-)
 
 
 class RipperError(RuntimeError):
@@ -88,8 +78,9 @@ class TitleInfo:
     selected: bool = False
     segment_map: str = ""
     selection_id: str = ""
+    recommended: bool | None = None
 
-    def to_dict(self) -> dict[str, str | int | bool]:
+    def to_dict(self) -> dict[str, str | int | bool | None]:
         return asdict(self)
 
 
@@ -106,6 +97,10 @@ class RipperBackend(Protocol):
         title_index: int,
         destination: Path,
         progress: ProgressCallback,
+        *,
+        expected_selection: str | None = None,
+        keydb_path: str | None = None,
+        on_stats: StatsCallback | None = None,
     ) -> Path: ...
 
     async def eject(self, device: str) -> None: ...
@@ -224,7 +219,7 @@ def has_ambiguous_selection(
 ) -> bool:
     """Detect ambiguous duplicates among selected titles or against unselected twins.
 
-    Catches missing-segment-map twins (e.g. DVDs or incomplete scans) as well as
+    Catches missing-segment-map twins from incomplete scans as well as
     exact and near-twin playlist obfuscation permutations without flagging
     unrelated extras, disjoint TV episodes, or in-place localized title-card cuts.
     """
@@ -281,6 +276,9 @@ def _filter_episode_quality_tier(episode_pool: list[TitleInfo]) -> list[TitleInf
 
 
 def _pick_primary_title(eligible: list[TitleInfo]) -> TitleInfo:
+    recommended = [item for item in eligible if item.recommended]
+    if len(recommended) == 1:
+        return recommended[0]
     if all(title.size_bytes > 0 for title in eligible):
         return max(eligible, key=lambda item: (item.size_bytes, item.duration_seconds))
     return max(eligible, key=lambda item: item.duration_seconds)
@@ -326,7 +324,7 @@ def _optional_int(value: Any) -> int | None:
         return None
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return parsed if parsed >= 0 else None
 
@@ -348,7 +346,7 @@ def _title_from_json(raw: dict[str, Any]) -> TitleInfo:
         playlist=str(raw.get("playlist", "")),
         source_filename=str(raw.get("source_filename", "")),
         segment_map=str(raw.get("segment_map", "")),
-        selection_id=_valid_selection_digest(raw.get("selection_id", "")),
+        recommended=raw.get("selected") if isinstance(raw.get("selected"), bool) else None,
     )
 
 
@@ -365,318 +363,222 @@ def _drive_from_json(raw: dict[str, Any], fallback_index: int) -> DriveInfo:
         device=device,
         disc_name=disc_name,
         state=str(raw.get("state", "ready" if has_disc else "empty")),
-        status_text=str(
-            raw.get("status_text", "Disc ready" if has_disc else "Waiting for a disc")
-        ),
+        status_text=str(raw.get("status_text", "Disc ready" if has_disc else "Waiting for a disc")),
     )
 
 
-class CommandRipperBackend:
-    """Backend-agnostic RipperBackend adapter for any JSON/NDJSON ripper CLI.
+def _mock_source(device: str) -> bool:
+    # UVRIP's mock flag simulates media commands but *not* eject or drive initialization.
+    return device.strip().startswith("mock://") or uvrip_mock_enabled()
 
-    Subcommands invoked on `command`:
-      - `<cmd> drives --json` -> JSON array or `{"drives": [...]}`
-        (skipped when native OS discovery succeeds)
-      - `<cmd> scan --json --device <dev>` -> NDJSON `progress` / `result` / `error`
-      - `<cmd> rip --json --device <dev> --title <idx> --output <dir> ...`
-        -> NDJSON `progress` / `result` (`path`) / `error`
-      - `<cmd> compatibility --json --device <dev>` -> JSON `CompatibilityInfo` fields
-      - `<cmd> verify-mkv <path> --json` -> JSON verification report
-    """
 
-    def __init__(
-        self,
-        command: str,
-        settings: Any = None,
-        *,
-        cancel_on_stdin_eof: bool | None = None,
-    ) -> None:
-        self.command = command
-        self.settings = settings
-        self._last_scan_disc_names: dict[str, str] = {}
-        self._last_selection_ids: dict[str, dict[int, str]] = {}
-        if cancel_on_stdin_eof is None:
-            self.cancel_on_stdin_eof = (
-                getattr(settings, "ripper_backend", "") == "openripper-engine"
-                or bool(getattr(settings, "cancel_on_stdin_eof", False))
-            )
-        else:
-            self.cancel_on_stdin_eof = bool(cancel_on_stdin_eof)
+async def _drain(stream: asyncio.StreamReader, *, keep: int = 0) -> str:
+    tail = b""
+    while chunk := await stream.read(16384):
+        if keep:
+            tail = (tail + chunk)[-keep:]
+    return tail.decode(errors="replace").strip()
 
-    def last_scan_disc_name(self, device: str) -> str:
-        return self._last_scan_disc_names.get(device, "")
 
-    def selection_id_for(self, device: str, title_index: int) -> str:
-        return self._last_selection_ids.get(device, {}).get(title_index, "")
-
-    def _open_timeout(self) -> float:
-        value = getattr(self.settings, "rip_open_timeout", DEFAULT_RIP_OPEN_TIMEOUT)
-        return float(value) if value and value > 0 else float(DEFAULT_RIP_OPEN_TIMEOUT)
-
-    def _stall_timeout(self) -> float:
-        value = getattr(self.settings, "rip_stall_timeout", DEFAULT_RIP_STALL_TIMEOUT)
-        return float(value) if value and value > 0 else float(DEFAULT_RIP_STALL_TIMEOUT)
-
-    @staticmethod
-    def _close_stdin(process: asyncio.subprocess.Process) -> None:
-        if process.stdin is not None and not process.stdin.is_closing():
-            with suppress(OSError):
-                process.stdin.close()
-
-    async def _cancel_process(self, process: asyncio.subprocess.Process) -> None:
-        self._close_stdin(process)
-        if self.cancel_on_stdin_eof and process.returncode is None:
+async def _stop_uvrip(process: asyncio.subprocess.Process) -> None:
+    # Keep stdout flowing while the CLI finalizes its cancellation report.
+    assert process.stdout
+    drain = asyncio.create_task(_drain(process.stdout))
+    try:
+        if process.stdin is not None:
+            process.stdin.close()
             with suppress(TimeoutError):
                 await asyncio.wait_for(process.wait(), timeout=STDIN_EOF_CANCEL_GRACE_SECONDS)
         await stop_process(process)
+    finally:
+        drain.cancel()
+        with suppress(asyncio.CancelledError):
+            await drain
 
-    async def _run_json(self, *args: str, timeout: float, operation: str) -> Any:
-        try:
-            process = await asyncio.create_subprocess_exec(
-                self.command,
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=SUBPROCESS_STREAM_LIMIT,
-                **process_group_options(),
-            )
-        except FileNotFoundError as exc:
-            raise RipperError(f"Ripper backend command was not found: {self.command}") from exc
-        except OSError as exc:
-            raise RipperError(f"Failed to start ripper backend for {operation}: {exc}") from exc
-        try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
-        except TimeoutError as exc:
-            await stop_process(process)
-            raise RipperError(
-                f"Ripper backend {operation} timed out after {timeout:g} seconds."
-            ) from exc
-        except BaseException:
-            await stop_process(process)
-            raise
-        text = stdout.decode(errors="replace").strip()
-        err = stderr.decode(errors="replace").strip()
-        if process.returncode:
-            raise RipperError(err or text or f"Ripper backend {operation} failed")
-        if not text:
-            return {}
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise RipperError(f"Invalid JSON from ripper backend during {operation}") from exc
 
-    async def _run_ndjson_result(
+def _frame(data: bytes, command: str, framed: bool) -> dict[str, Any]:
+    try:
+        event = json.loads(data)
+    except (ValueError, UnicodeError) as exc:
+        raise RipperError(f"Invalid JSON from UVRIP during {command}") from exc
+    if not isinstance(event, dict) or (framed and event.get("v") != 1):
+        raise RipperError(f"Unexpected UVRIP protocol during {command}")
+    if event.get("type") == "error":
+        message = event.get("message") or f"UVRIP {command} failed"
+        detail = event.get("detail")
+        # The event history can include local paths. Only forward the recovery hint.
+        if isinstance(detail, dict) and (hint := detail.get("likely_cause")):
+            message = f"{message} (UVRIP suggests {hint})"
+        raise RipperError(message, code=event.get("code"))
+    return event
+
+
+def _progress(event: dict[str, Any], command: str) -> dict[str, Any]:
+    value = event.get("fraction")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+        raise RipperError("Invalid progress from UVRIP")
+    return {
+        "fraction": float(value),
+        "phase": str(event.get("phase") or command),
+        "bytes_done": _optional_int(event.get("bytes_done")),
+        "total_bytes": _optional_int(event.get("total_bytes")),
+        "bytes_per_sec": _optional_int(event.get("bytes_per_sec")),
+        "eta_seconds": _optional_int(event.get("eta_seconds")),
+    }
+
+
+class UVRIPBackend:
+    """One UVRIP process per command. Only a matching selection can reuse a playlist."""
+
+    supports_drive_init = True
+
+    def __init__(self, command: str, settings: Settings) -> None:
+        self.command = command
+        self.settings = settings
+        self._disc_names: dict[str, str] = {}
+        self._selections: dict[str, dict[int, tuple[str, str]]] = {}
+
+    def last_scan_disc_name(self, device: str) -> str:
+        return self._disc_names.get(device, "")
+
+    def selection_id_for(self, device: str, title_index: int) -> str:
+        return self._selections.get(device, {}).get(title_index, ("", ""))[0]
+
+    def _forget_scan(self, device: str) -> None:
+        self._disc_names.pop(device, None)
+        self._selections.pop(device, None)
+
+    async def _run(
         self,
+        command: str,
         *args: str,
         timeout: float,
-        operation: str,
-        stdin_cancel: bool = True,
+        progress: ProgressCallback | None = None,
+        on_stats: StatsCallback | None = None,
     ) -> dict[str, Any]:
-        arguments = list(args)
-        use_stdin_cancel = bool(stdin_cancel and self.cancel_on_stdin_eof)
-        if use_stdin_cancel and "--cancel-on-stdin-eof" not in arguments:
-            arguments.append("--cancel-on-stdin-eof")
+        framed = command in {"scan", "rip", "check-drive-init", "init-drive"}
         try:
             process = await asyncio.create_subprocess_exec(
                 self.command,
-                *arguments,
-                stdin=asyncio.subprocess.PIPE if use_stdin_cancel else None,
+                command,
+                *args,
+                "--json",
+                *(["--cancel-on-stdin-eof"] if framed else []),
+                stdin=asyncio.subprocess.PIPE if framed else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=SUBPROCESS_STREAM_LIMIT,
                 **process_group_options(),
             )
         except FileNotFoundError as exc:
-            raise RipperError(f"Ripper backend command was not found: {self.command}") from exc
+            raise RipperError(f"UVRIP executable not found: {self.command}") from exc
         except OSError as exc:
-            raise RipperError(f"Failed to start ripper backend for {operation}: {exc}") from exc
+            raise RipperError(f"Could not start UVRIP for {command}: {exc}") from exc
+
         assert process.stdout and process.stderr
-        result_payload: dict[str, Any] | None = None
-        last_error = ""
-        last_error_code: str | None = None
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
+        stderr = asyncio.create_task(_drain(process.stderr, keep=8192))
+        result = None
+        last_fraction = 0.0
+        last_bytes = 0
         try:
-            while True:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    raise TimeoutError
-                raw_line = await asyncio.wait_for(process.stdout.readline(), timeout=remaining)
-                if not raw_line:
-                    break
-                line = raw_line.decode(errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                kind = str(event.get("type", "")).lower()
-                if kind == "error":
-                    last_error = str(event.get("message", "") or last_error)
-                    raw_code = event.get("code")
-                    if isinstance(raw_code, str) and raw_code.strip():
-                        last_error_code = raw_code.strip()
-                elif kind == "result":
-                    result_payload = event
-            remaining = max(1.0, deadline - loop.time())
-            return_code = await asyncio.wait_for(process.wait(), timeout=remaining)
-            stderr_text = (await process.stderr.read()).decode(errors="replace").strip()
-            if return_code:
-                raise RipperError(
-                    last_error or stderr_text or f"Ripper backend {operation} failed",
-                    code=last_error_code,
-                )
+            async with asyncio.timeout(timeout) as deadline:
+                while True:
+                    try:
+                        line = await process.stdout.readline()
+                    except ValueError as exc:
+                        raise RipperError("UVRIP frame exceeds 1 MiB") from exc
+                    if not line:
+                        break
+                    event = _frame(line, command, framed)
+                    kind = event.get("type") if framed else "result"
+                    if result is not None:
+                        raise RipperError(f"Unexpected output after UVRIP {command} result")
+                    if kind == "result":
+                        result = event
+                    elif kind == "progress":
+                        stats = _progress(event, command)
+                        fraction = stats["fraction"]
+                        done = stats["bytes_done"] or 0
+                        # Logs and repeated heartbeats must not keep a stalled read alive.
+                        if command == "rip" and (fraction > last_fraction or done > last_bytes):
+                            timeout = self.settings.rip_stall_timeout
+                            deadline.reschedule(asyncio.get_running_loop().time() + timeout)
+                            last_fraction = max(last_fraction, fraction)
+                            last_bytes = max(last_bytes, done)
+                        if progress is not None:
+                            await progress(fraction, stats["phase"])
+                        if on_stats is not None:
+                            await on_stats(stats)
+                code = await process.wait()
+                diagnostic = await stderr
         except TimeoutError as exc:
-            await self._cancel_process(process)
-            raise RipperError(
-                f"Ripper backend {operation} timed out after {timeout:g} seconds."
-            ) from exc
+            await _stop_uvrip(process)
+            raise RipperError(f"UVRIP {command} timed out after {timeout:g} seconds.") from exc
         except BaseException:
-            await self._cancel_process(process)
+            await _stop_uvrip(process)
             raise
         finally:
-            self._close_stdin(process)
-        if result_payload is None:
-            raise RipperError(
-                last_error or f"Ripper backend returned no result for {operation}",
-                code=last_error_code,
-            )
-        return result_payload
+            if process.stdin is not None:
+                process.stdin.close()
+            stderr.cancel()
+            with suppress(asyncio.CancelledError):
+                await stderr
+
+        # verify-mkv exits 60 with a useful report on structural defects.
+        if command == "verify-mkv" and code == 60 and result and result.get("passed") is False:
+            return result
+        if code:
+            raise RipperError(diagnostic or f"UVRIP {command} failed with exit code {code}")
+        if result is None:
+            raise RipperError(f"UVRIP returned no result for {command}")
+        return result
 
     async def list_drives(self) -> list[DriveInfo]:
-        if getattr(self.settings, "native_discovery", True):
+        if self.settings.native_discovery and not uvrip_mock_enabled():
             from .discovery import native_list_drives
 
             native = await asyncio.to_thread(native_list_drives)
             if native is not None:
                 return native
-        payload = await self._run_json(
-            "drives", "--json", timeout=DISCOVERY_TIMEOUT, operation="drive discovery"
-        )
-        rows = payload.get("drives", []) if isinstance(payload, dict) else payload
-        if not isinstance(rows, list):
-            return []
-        return [
-            _drive_from_json(item, idx)
-            for idx, item in enumerate(rows)
-            if isinstance(item, dict)
-        ]
+        payload = await self._run("drives", timeout=DISCOVERY_TIMEOUT)
+        rows = payload.get("drives")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise RipperError("UVRIP returned an invalid drive list")
+        return [_drive_from_json(row, index) for index, row in enumerate(rows)]
 
     async def scan_disc(
         self, device: str, progress: ProgressCallback | None = None
     ) -> list[TitleInfo]:
-        arguments = ["scan", "--json", "--device", device]
-        if self.cancel_on_stdin_eof:
-            arguments.append("--cancel-on-stdin-eof")
+        self._forget_scan(device)
+        result = await self._run(
+            "scan", "--device", device, timeout=DISC_SCAN_TIMEOUT, progress=progress
+        )
+        rows = result.get("titles")
+        ids = result.get("selection_ids", {})
+        if not isinstance(rows, list) or not isinstance(ids, dict):
+            raise RipperError("UVRIP returned an invalid title list")
+        if not rows:
+            raise RipperError("UVRIP found no usable titles on the disc")
         try:
-            process = await asyncio.create_subprocess_exec(
-                self.command,
-                *arguments,
-                stdin=asyncio.subprocess.PIPE if self.cancel_on_stdin_eof else None,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=SUBPROCESS_STREAM_LIMIT,
-                **process_group_options(),
-            )
-        except FileNotFoundError as exc:
-            raise RipperError(f"Ripper backend command was not found: {self.command}") from exc
-        except OSError as exc:
-            raise RipperError(f"Failed to start ripper backend for disc scan: {exc}") from exc
-        assert process.stdout and process.stderr
-        titles_raw: list[dict[str, Any]] | None = None
-        selection_ids_map: dict[int, str] = {}
-        scan_disc_name = ""
-        last_error = ""
-        last_error_code: str | None = None
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + DISC_SCAN_TIMEOUT
-        try:
-            while True:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    raise TimeoutError
-                raw_line = await asyncio.wait_for(process.stdout.readline(), timeout=remaining)
-                if not raw_line:
-                    break
-                line = raw_line.decode(errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(event, list):
-                    titles_raw = [item for item in event if isinstance(item, dict)]
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                kind = str(event.get("type", "")).lower()
-                if kind == "progress" and progress is not None:
-                    fraction = max(0.0, min(1.0, float(event.get("fraction", 0.0))))
-                    phase = str(event.get("phase", "") or "Scanning disc")
-                    await progress(fraction, phase)
-                elif kind == "error":
-                    last_error = str(event.get("message", "") or last_error)
-                    raw_code = event.get("code")
-                    if isinstance(raw_code, str) and raw_code.strip():
-                        last_error_code = raw_code.strip()
-                elif kind == "result" or "titles" in event:
-                    raw_list = event.get("titles", [])
-                    if isinstance(raw_list, list):
-                        titles_raw = [item for item in raw_list if isinstance(item, dict)]
-                    raw_disc_name = event.get("disc_name")
-                    if isinstance(raw_disc_name, str) and raw_disc_name.strip():
-                        scan_disc_name = raw_disc_name.strip()
-                    raw_selection_ids = event.get("selection_ids")
-                    if isinstance(raw_selection_ids, dict):
-                        parsed_ids: dict[int, str] = {}
-                        for raw_key, raw_digest in raw_selection_ids.items():
-                            digest = _valid_selection_digest(raw_digest)
-                            if not digest:
-                                continue
-                            try:
-                                parsed_ids[int(raw_key)] = digest
-                            except (TypeError, ValueError):
-                                continue
-                        selection_ids_map = parsed_ids
-            remaining = max(1.0, deadline - loop.time())
-            return_code = await asyncio.wait_for(process.wait(), timeout=remaining)
-            stderr_text = (await process.stderr.read()).decode(errors="replace").strip()
-            if return_code:
-                raise RipperError(
-                    last_error or stderr_text or "Disc scan failed",
-                    code=last_error_code,
-                )
-        except TimeoutError as exc:
-            await self._cancel_process(process)
-            raise RipperError(f"Disc scan timed out after {DISC_SCAN_TIMEOUT} seconds.") from exc
-        except BaseException:
-            await self._cancel_process(process)
-            raise
-        finally:
-            self._close_stdin(process)
-        if not titles_raw:
-            raise RipperError(
-                last_error or "Ripper backend found no usable titles on the disc",
-                code=last_error_code,
-            )
-        titles = sorted((_title_from_json(item) for item in titles_raw), key=lambda t: t.index)
+            titles = sorted((_title_from_json(row) for row in rows), key=lambda t: t.index)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise RipperError("UVRIP returned an invalid title") from exc
+        selections = {}
         for title in titles:
-            if digest := selection_ids_map.get(title.index):
-                title.selection_id = digest
-            elif title.selection_id:
-                selection_ids_map[title.index] = title.selection_id
-        if scan_disc_name:
-            self._last_scan_disc_names[device] = scan_disc_name
-        else:
-            self._last_scan_disc_names.pop(device, None)
-        if selection_ids_map:
-            self._last_selection_ids[device] = dict(selection_ids_map)
-        else:
-            self._last_selection_ids.pop(device, None)
+            if title.index < 0 or title.index in selections:
+                raise RipperError("UVRIP returned invalid or duplicate title numbers")
+            selection = ids.get(str(title.index))
+            title.selection_id = _valid_selection_digest(selection)
+            if selection is not None and not title.selection_id:
+                raise RipperError("UVRIP returned an invalid selection ID")
+            playlist = ""
+            if result.get("supports_playlist") is True and re.fullmatch(
+                r"[0-9]{5}\.mpls", title.playlist
+            ):
+                playlist = title.playlist
+            selections[title.index] = (title.selection_id, playlist)
+        self._disc_names[device] = str(result.get("disc_name") or "").strip()
+        self._selections[device] = selections
         return titles
 
     async def rip_title(
@@ -691,402 +593,123 @@ class CommandRipperBackend:
         on_stats: StatsCallback | None = None,
     ) -> Path:
         destination.mkdir(parents=True, exist_ok=True)
-        before_mkv = set(destination.glob("*.mkv"))
-        before_partial = set(destination.glob("*.mkv.partial"))
-        arguments = [
-            "rip",
-            "--json",
+        output = destination / f"title_{title_index:02d}.mkv"
+        partial = output.with_suffix(".mkv.partial")
+        if any(path.exists() or path.is_symlink() for path in (output, partial)):
+            raise RipperError(f"UVRIP output already exists for title {title_index}")
+        args = [
             "--device",
             device,
             "--title",
             str(title_index),
             "--output",
             str(destination),
+            "--audio",
+            self.settings.audio_mode,
+            "--subtitles",
+            self.settings.subtitle_mode,
+            "--languages",
+            self.settings.preferred_languages,
         ]
-        if self.settings is not None:
-            arguments.extend(
-                [
-                    "--audio",
-                    str(getattr(self.settings, "audio_mode", "all")),
-                    "--subtitles",
-                    str(getattr(self.settings, "subtitle_mode", "all")),
-                    "--languages",
-                    str(getattr(self.settings, "preferred_languages", "eng")),
-                ]
-            )
-        effective_keydb = (
-            keydb_path
-            if keydb_path is not None
-            else str(getattr(self.settings, "keydb_path", "") or "")
-        ).strip()
-        if effective_keydb:
-            arguments.extend(["--keydb", effective_keydb])
-        effective_selection = (
-            expected_selection
-            if expected_selection is not None
-            else self.selection_id_for(device, title_index)
-        )
-        if valid_selection := _valid_selection_digest(effective_selection):
-            arguments.extend(["--expected-selection", valid_selection])
-        if self.cancel_on_stdin_eof:
-            arguments.append("--cancel-on-stdin-eof")
-        try:
-            process = await asyncio.create_subprocess_exec(
-                self.command,
-                *arguments,
-                stdin=asyncio.subprocess.PIPE if self.cancel_on_stdin_eof else None,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=SUBPROCESS_STREAM_LIMIT,
-                **process_group_options(),
-            )
-        except FileNotFoundError as exc:
-            raise RipperError(f"Ripper backend command was not found: {self.command}") from exc
-        except OSError as exc:
-            raise RipperError(f"Failed to start ripper backend for rip: {exc}") from exc
-        assert process.stdout and process.stderr
-        loop = asyncio.get_running_loop()
-        open_deadline = loop.time() + self._open_timeout()
-        stall_timeout = self._stall_timeout()
-        saving_started = False
-        result_path: Path | None = None
-        last_error = ""
-        last_error_code: str | None = None
-        succeeded = False
-        try:
-            while True:
-                wait_limit = stall_timeout
-                waiting_on_open = False
-                if not saving_started:
-                    open_remaining = open_deadline - loop.time()
-                    if open_remaining <= 0:
-                        raise RipperError(
-                            "Ripper backend timed out opening disc after "
-                            f"{self._open_timeout():g} seconds."
-                        )
-                    if open_remaining <= wait_limit:
-                        wait_limit = open_remaining
-                        waiting_on_open = True
-                try:
-                    raw_line = await asyncio.wait_for(process.stdout.readline(), timeout=wait_limit)
-                except TimeoutError as exc:
-                    if waiting_on_open:
-                        raise RipperError(
-                            "Ripper backend timed out opening disc after "
-                            f"{self._open_timeout():g} seconds."
-                        ) from exc
-                    raise RipperError(
-                        f"Ripper backend stalled with no progress for {stall_timeout:g} seconds."
-                    ) from exc
-                if not raw_line:
-                    break
-                line = raw_line.decode(errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                kind = str(event.get("type", "")).lower()
-                if kind == "progress":
-                    fraction = max(0.0, min(1.0, float(event.get("fraction", 0.0))))
-                    phase = str(event.get("phase", "") or "Ripping title")
-                    lowered_phase = phase.casefold()
-                    if fraction > 0.0 or any(
-                        token in lowered_phase for token in _ACTIVE_RIP_PHASES
-                    ):
-                        saving_started = True
-                    await progress(fraction, phase)
-                    if on_stats is not None:
-                        await on_stats(
-                            {
-                                "fraction": fraction,
-                                "phase": phase,
-                                "bytes_done": _optional_int(event.get("bytes_done")),
-                                "total_bytes": _optional_int(event.get("total_bytes")),
-                                "bytes_per_sec": _optional_int(event.get("bytes_per_sec")),
-                                "eta_seconds": _optional_int(event.get("eta_seconds")),
-                            }
-                        )
-                elif kind == "error":
-                    last_error = str(event.get("message", "") or last_error)
-                    raw_code = event.get("code")
-                    if isinstance(raw_code, str) and raw_code.strip():
-                        last_error_code = raw_code.strip()
-                elif kind == "result":
-                    saving_started = True
-                    if path_val := event.get("path"):
-                        result_path = Path(str(path_val))
-            return_code = await asyncio.wait_for(process.wait(), timeout=stall_timeout)
-            stderr_text = (await process.stderr.read()).decode(errors="replace").strip()
-            if return_code:
+        keydb = self.settings.keydb_path if keydb_path is None else keydb_path
+        if keydb and not _mock_source(device):
+            args.extend(["--keydb", str(keydb)])
+
+        cached_id, playlist = self._selections.get(device, {}).get(title_index, ("", ""))
+        selection = expected_selection or cached_id
+        if selection:
+            digest = _valid_selection_digest(selection)
+            if not digest:
                 raise RipperError(
-                    last_error or stderr_text or "Ripper backend failed",
-                    code=last_error_code,
+                    "Invalid selection ID. Scan the disc again.", code="stale_selection"
                 )
-            if result_path is None:
-                created = list(set(destination.glob("*.mkv")) - before_mkv)
-                if not created:
-                    raise RipperError(
-                        last_error or "Ripping finished but no MKV file was created",
-                        code=last_error_code,
-                    )
-                result_path = max(created, key=lambda path: path.stat().st_mtime)
-            elif not result_path.is_file():
-                raise RipperError(f"Ripper backend reported missing output: {result_path}")
-            succeeded = True
-            return result_path
-        except BaseException:
-            await self._cancel_process(process)
+            args.extend(["--expected-selection", digest])
+            if playlist and cached_id == digest:
+                args.extend(["--playlist", playlist])
+        try:
+            result = await self._run(
+                "rip",
+                *args,
+                timeout=self.settings.rip_open_timeout,
+                progress=progress,
+                on_stats=on_stats,
+            )
+            path = result.get("path")
+            if (
+                not isinstance(path, str)
+                or Path(path) != output
+                or output.is_symlink()
+                or not output.is_file()
+                or not output.stat().st_size
+            ):
+                raise RipperError(f"UVRIP did not produce the expected MKV: {output}")
+            return output
+        except BaseException as exc:
+            if isinstance(exc, RipperError) and exc.code == "stale_selection":
+                self._forget_scan(device)
+            # A cross-volume final copy can still be incomplete when the CLI is killed.
+            if isinstance(exc, asyncio.CancelledError) or isinstance(exc.__cause__, TimeoutError):
+                with suppress(OSError):
+                    output.unlink(missing_ok=True)
+            with suppress(OSError):
+                partial.unlink(missing_ok=True)
             raise
-        finally:
-            self._close_stdin(process)
-            if not succeeded:
-                for partial in (set(destination.glob("*.mkv")) - before_mkv) | (
-                    set(destination.glob("*.mkv.partial")) - before_partial
-                ):
-                    with suppress(OSError):
-                        partial.unlink(missing_ok=True)
 
     async def verify_mkv(self, path: Path) -> dict[str, Any]:
-        """Run `<cmd> verify-mkv <path> --json` and return the parsed report dict.
-
-        Exit code 60 is treated as a structured verification failure when stdout
-        contains a valid JSON report object (e.g. `{"passed": false, ...}`).
-        """
-        try:
-            process = await asyncio.create_subprocess_exec(
-                self.command,
-                "verify-mkv",
-                str(path),
-                "--json",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=SUBPROCESS_STREAM_LIMIT,
-                **process_group_options(),
-            )
-        except FileNotFoundError as exc:
-            raise RipperError(f"Ripper backend command was not found: {self.command}") from exc
-        except OSError as exc:
-            raise RipperError(
-                f"Failed to start ripper backend for MKV verification: {exc}"
-            ) from exc
-        timeout = _verify_mkv_timeout(path)
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(), timeout=timeout
-            )
-        except TimeoutError as exc:
-            await stop_process(process)
-            raise RipperError(
-                f"Ripper backend MKV verification timed out after {int(round(timeout))} seconds."
-            ) from exc
-        except BaseException:
-            await stop_process(process)
-            raise
-        text = stdout.decode(errors="replace").strip()
-        err = stderr.decode(errors="replace").strip()
-        if process.returncode in (0, 60) and text:
-            try:
-                payload = json.loads(text)
-            except json.JSONDecodeError as exc:
-                if process.returncode == 0:
-                    raise RipperError(
-                        "Invalid JSON from ripper backend during MKV verification"
-                    ) from exc
-            else:
-                if isinstance(payload, dict):
-                    return payload
-                if process.returncode == 0:
-                    raise RipperError(
-                        "Invalid JSON report from ripper backend during MKV verification"
-                    )
-        if process.returncode:
-            raise RipperError(err or text or "Ripper backend MKV verification failed")
-        raise RipperError("Ripper backend returned an empty MKV verification report")
+        report = await self._run("verify-mkv", str(path), timeout=_verify_mkv_timeout(path))
+        if not isinstance(report.get("passed"), bool):
+            raise RipperError("Invalid MKV verification report from UVRIP")
+        return report
 
     async def eject(self, device: str) -> None:
-        await eject_device(device, error_cls=RipperError)
+        if not _mock_source(device):
+            report = await self._run("eject", "--device", device, timeout=EJECT_TIMEOUT)
+            if report.get("ejected") is not True:
+                raise RipperError(f"UVRIP could not confirm ejection for {device}")
+        self._forget_scan(device)
 
-    async def compatibility_info(
-        self, device: str, product_hint: str = ""
-    ) -> CompatibilityInfo:
-        if not device or not device.strip():
-            raise RipperError("No optical device path is available for compatibility check")
-        try:
-            payload = await self._run_json(
-                "compatibility",
-                "--json",
-                "--device",
-                device,
-                timeout=COMPATIBILITY_TIMEOUT,
-                operation="drive compatibility check",
-            )
-        except RipperError:
-            return CompatibilityInfo(
-                product=product_hint,
-                status="unknown",
-                message="Compatibility reporting is not provided by the configured ripper backend",
-            )
-        if not isinstance(payload, dict):
-            return CompatibilityInfo(product=product_hint, status="unknown")
-        valid_fields = set(CompatibilityInfo.__dataclass_fields__)
-        filtered = {k: v for k, v in payload.items() if k in valid_fields}
-        if not filtered.get("product") and product_hint:
-            filtered["product"] = product_hint
-        return CompatibilityInfo(**filtered)
-
-
-class OpenRipperEngineBackend(CommandRipperBackend):
-    """Dedicated adapter for `openripper-engine` with drive-init and key-check support."""
-
-    supports_drive_init = True
-
-    def __init__(
-        self,
-        command: str,
-        settings: Any = None,
-        *,
-        cancel_on_stdin_eof: bool = True,
-    ) -> None:
-        super().__init__(command, settings, cancel_on_stdin_eof=cancel_on_stdin_eof)
-
-    async def check_drive_init(
-        self,
-        device: str,
-        *,
-        sdf_path: Path | None = None,
-    ) -> dict[str, Any]:
-        if not device or not device.strip():
-            raise RipperError("No optical device path is available for drive check")
-        arguments = ["check-drive-init", "--device", device]
-        if sdf_path is not None:
-            arguments.extend(["--sdf", str(sdf_path)])
-        arguments.append("--json")
-        return await self._run_ndjson_result(
-            *arguments,
-            timeout=COMPATIBILITY_TIMEOUT,
-            operation="drive initialization check",
-            stdin_cancel=True,
-        )
-
-    async def init_drive(
-        self,
-        device: str,
-        *,
-        prepare_read: bool = False,
-        sdf_path: Path | None = None,
-    ) -> dict[str, Any]:
-        if not device or not device.strip():
-            raise RipperError("No optical device path is available for drive initialization")
-        arguments = ["init-drive", "--device", device]
+    async def init_drive(self, device: str, *, prepare_read: bool = False) -> dict[str, Any]:
+        if not device.strip() or _mock_source(device):
+            raise RipperError("Drive initialization requires a physical drive")
+        args = ["--device", device]
         if prepare_read:
-            arguments.append("--prepare-read")
-        if sdf_path is not None:
-            arguments.extend(["--sdf", str(sdf_path)])
-        arguments.append("--json")
-        return await self._run_ndjson_result(
-            *arguments,
-            timeout=DRIVE_INIT_TIMEOUT,
-            operation="drive initialization",
-            stdin_cancel=True,
-        )
+            args.append("--prepare-read")
+        return await self._run("init-drive", *args, timeout=DRIVE_INIT_TIMEOUT)
 
-    async def check_keys(
-        self,
-        device: str,
-        clip: str,
-        *,
-        keydb: Path | None = None,
-        hk_cache: Path | None = None,
-    ) -> dict[str, Any]:
-        if not device or not device.strip():
-            raise RipperError("No optical device path is available for key check")
-        if not clip or not clip.strip():
-            raise RipperError("A clip path is required for key check")
-        if (keydb is None) == (hk_cache is None):
-            raise ValueError("Provide exactly one of keydb or hk_cache")
-        arguments = ["check-keys", "--device", device, "--clip", clip]
-        if keydb is not None:
-            arguments.extend(["--keydb", str(keydb)])
-        elif hk_cache is not None:
-            arguments.extend(["--hk-cache", str(hk_cache)])
-        arguments.append("--json")
-        return await self._run_ndjson_result(
-            *arguments,
-            timeout=KEY_CHECK_TIMEOUT,
-            operation="disc key check",
-            stdin_cancel=True,
-        )
-
-    async def compatibility_info(
-        self, device: str, product_hint: str = ""
-    ) -> CompatibilityInfo:
-        if not device or not device.strip():
+    async def compatibility_info(self, device: str, product_hint: str = "") -> CompatibilityInfo:
+        if not device.strip():
             raise RipperError("No optical device path is available for compatibility check")
+        # 'compatibility' probes a source's BDMV tree and cannot identify empty drives.
+        optical = device.startswith("/dev/") or re.fullmatch(r"[A-Za-z]:", device)
         try:
-            payload = await self._run_json(
-                "compatibility",
-                "--json",
-                "--device",
-                device,
-                timeout=COMPATIBILITY_TIMEOUT,
-                operation="drive compatibility check",
-            )
-        except RipperError:
-            try:
-                report = await self.check_drive_init(device)
-            except RipperError as exc:
-                if exc.code in {"unsupported_drive", "unsupported_drive_firmware"}:
-                    return CompatibilityInfo(
-                        product=product_hint,
-                        status="needs_firmware",
-                        message=str(exc),
-                    )
-                return CompatibilityInfo(
-                    product=product_hint,
-                    status="unknown",
-                    message=str(exc),
+            if optical and not _mock_source(device):
+                report = await self._run(
+                    "check-drive-init", "--device", device, timeout=COMPATIBILITY_TIMEOUT
                 )
-            outcome = str(report.get("outcome", "")).strip().lower()
-            model = str(report.get("model") or product_hint).strip()
-            firmware = str(report.get("firmware") or "").strip()
-            record_number = report.get("record_number")
-            if outcome in {"compatible", "already_active", "activated"}:
-                active = outcome in {"already_active", "activated"}
-                libredrive_status = "Active" if active else "Supported (bundled payload)"
-                label = " ".join(part for part in (model, firmware) if part) or "Optical drive"
-                profile_note = f", profile #{record_number}" if record_number is not None else ""
-                if active:
-                    message = f"Drive runtime active ({label}{profile_note})"
-                else:
-                    message = (
-                        f"Supported by openripper-engine bundled runtime ({label}{profile_note})"
-                    )
+                outcome = report.get("outcome")
+                if outcome not in {"compatible", "already_active", "activated"}:
+                    raise RipperError("UVRIP did not recognize this drive")
+                active = outcome != "compatible"
                 return CompatibilityInfo(
-                    product=model,
-                    firmware_version=firmware,
-                    libredrive_status=libredrive_status,
-                    bd_raw_data_read=True,
+                    product=report.get("model") or product_hint,
+                    firmware_version=report.get("firmware") or "",
+                    drive_init_status="Active" if active else "Supported",
+                    bd_raw_data_read=report.get("content_read_verified") is True,
                     status="ready",
-                    message=message,
+                    message="Drive initialized" if active else "UVRIP recognizes this firmware",
                 )
-            return CompatibilityInfo(
-                product=model,
-                firmware_version=firmware,
-                status="unknown",
-                message=f"Unexpected drive check outcome: {outcome or 'unknown'}",
+            report = await self._run(
+                "compatibility", "--device", device, timeout=COMPATIBILITY_TIMEOUT
             )
-        if not isinstance(payload, dict):
+        except RipperError as exc:
             return CompatibilityInfo(
                 product=product_hint,
-                status="unknown",
-                message="openripper-engine returned an invalid compatibility payload",
+                status="needs_firmware" if exc.code == "unsupported_drive_firmware" else "unknown",
+                message=str(exc),
             )
-        valid_fields = set(CompatibilityInfo.__dataclass_fields__)
-        filtered = {k: v for k, v in payload.items() if k in valid_fields}
-        if not filtered.get("product") and product_hint:
-            filtered["product"] = product_hint
-        return CompatibilityInfo(**filtered)
+        report["product"] = report.get("product") or product_hint
+        if _mock_source(device):
+            report["message"] = "Simulated Blu-ray drive"
+        return CompatibilityInfo(
+            **{k: v for k, v in report.items() if k in CompatibilityInfo.__dataclass_fields__}
+        )

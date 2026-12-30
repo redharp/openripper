@@ -36,8 +36,17 @@ function updateEpisodeReview() {
   $("#review-heading").textContent = matching ? "Match episodes" : appState.reviewBeforeRip ? "Preview this rip" : "Name this rip";
   $("#review-description").textContent = matching
     ? "Ripping is finished. Confirm the show and match each selected file to its actual episode. You can close this screen and return later."
-    : appState.reviewBeforeRip ? "Choose which titles to copy. TV episodes will wait for matching after ripping." : "Confirm the name and selected files to publish this rip.";
+    : appState.reviewBeforeRip
+      ? appState.reviewJob?.error || "Choose the titles to copy. You can match TV episodes after ripping."
+      : "Confirm the name and selected files to publish this rip.";
   $("#publish-button").textContent = appState.reviewBeforeRip ? "Start selected titles" : matching ? "Publish matched episodes" : "Publish to library";
+  const chosen = new Set($$('input[name="selected_title"]:checked').map(el => Number(el.value)));
+  const selectedBytes = (appState.reviewJob?.titles || [])
+    .filter(title => chosen.has(title.id))
+    .reduce((sum, title) => sum + (title.size_bytes || 0), 0);
+  $("#selection-summary").textContent = chosen.size
+    ? `${chosen.size} ${chosen.size === 1 ? "title" : "titles"} selected${selectedBytes ? " · " + formatBytes(selectedBytes) : ""}`
+    : "Select at least one title to continue.";
   for (const row of $$("[data-episode-file]")) {
     const selected = $(`input[name="selected_title"][value="${row.dataset.episodeFile}"]`).checked;
     row.dataset.selected = String(selected);

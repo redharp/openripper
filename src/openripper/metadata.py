@@ -713,7 +713,7 @@ class MetadataResolver:
         title, year = disc_title(disc_name)
         raw_title = title
         kind = disc_media_type(disc_name)
-        # Volume labels can be generic while MakeMKV's title names carry the season.
+        # Volume labels can be generic while playlist names carry the season.
         if kind != "tv" and disc_season(disc_name, titles) is not None:
             kind = "tv"
         if kind == "tv" and (generic_disc_name(disc_name) or generic_disc_name(title)):
