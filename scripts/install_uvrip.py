@@ -13,10 +13,10 @@ import zipfile
 from pathlib import Path
 from urllib.request import urlopen
 
-VERSION = "v0.1.0"
+VERSION = "v0.2.0"
 CHECKSUMS = {
-    "linux-x86_64.tar.gz": "aa71fc535a6bb905b00777a22ca19b592b0f62d9e0267ce4b1a3cf2bbc6a5cb6",
-    "windows-x86_64.zip": "784b8a8dc991205daf16403c0096ece6510ddcd7f6dc281a9cf7add0ad295662",
+    "linux-x86_64.tar.gz": "1cd9846aee5d4ebecb9f9f975334bbae1f591af05064f7ec66d355320114e9be",
+    "windows-x86_64.zip": "d96b6eb030222c16ea84cb72473f266dd4817eb5b21b48b870963a1ff099dc05",
 }
 
 
@@ -44,7 +44,7 @@ def install(destination: Path) -> Path:
         else:
             with tarfile.open(path) as package:
                 package.extractall(payload, filter="data")
-            payload /= archive.removesuffix(".tar.gz")
+        payload /= archive.removesuffix(".zip" if windows else ".tar.gz")
         # Keep UVRIP's license and Rust dependency notices alongside the executable.
         shutil.copytree(payload, destination, dirs_exist_ok=True)
     return destination / ("uvrip.exe" if windows else "uvrip")

@@ -49,7 +49,7 @@ For manual starts on a fresh demo, also set `OPENRIPPER_AUTO_RIP=false`.
 
 ## Linux with Docker
 
-The Linux x64 build includes [UVRIP v0.1.0](https://github.com/redharp/uvrip/releases/tag/v0.1.0)
+The Linux x64 build includes [UVRIP v0.2.0](https://github.com/redharp/uvrip/releases/tag/v0.2.0)
 and FFmpeg. This version supports Blu-ray, including UHD on compatible drives.
 DVD and audio CD ripping are unsupported.
 
