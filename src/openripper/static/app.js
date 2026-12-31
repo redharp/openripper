@@ -681,7 +681,8 @@ function renderMetrics(data) {
   }
   const queueSummary = $("#queue-summary");
   if (queueSummary) {
-    queueSummary.textContent = !jobs.length ? "No active jobs" :
+    queueSummary.textContent = !jobs.length ? data.drives.length
+      ? "Ready for a disc" : "Waiting for a drive" :
       [
         [running, "ripping"], [waiting, "waiting"], [scanning, "scanning"],
         [duplicates, "duplicate"], [episodeReview, "awaiting episode matching"],
@@ -789,6 +790,32 @@ function renderStorageHealth(data) {
   alert.textContent = [...new Set(warnings)].join(" ") + " Check storage";
 }
 
+function driveJob(drive, jobs) {
+  // A completed rip can still need naming after the drive has moved on.
+  const current = jobs.filter(job => job.drive_id === drive.id);
+  return current.find(job => ["ripping", "scanning", "queued", "awaiting_start"].includes(job.status))
+    || current.find(job => ["needs_review", "publishing"].includes(job.status) &&
+      drive.disc_name && job.disc_name === drive.disc_name);
+}
+
+function updateDriveProgress(job) {
+  const meter = $(`[data-drive-progress="${CSS.escape(job.id)}"]`);
+  if (!meter) return;
+  const progress = job.status === "scanning" ? scanProgressPercent(job) : (job.progress || 0) * 100;
+  const value = progress == null ? null : Math.min(100, Math.max(0, Math.round(progress)));
+  $("span", meter).textContent = value == null ? "…" : `${value}%`;
+  if (value == null) $("progress", meter).removeAttribute("value");
+  else $("progress", meter).value = value;
+}
+
+function highlightSource(id) {
+  for (const row of $$(".source-list [data-source-job]")) {
+    const selected = Boolean(id && row.dataset.sourceJob === id);
+    row.classList.toggle("selected", selected);
+    $(".source-select", row)?.setAttribute("aria-current", String(selected));
+  }
+}
+
 function renderDrives(data) {
   const grid = $("#drive-grid");
   const drives = data.drives.filter(drive => drive.online !== false);
@@ -821,12 +848,7 @@ function renderDrives(data) {
 
   const reading = ["queued", "scanning", "ripping"];
   drives.forEach((drive, index) => {
-    // A drive can already hold a new disc while an older rip awaits review.
-    const jobs = data.active_jobs.filter(job => job.drive_id === drive.id);
-    const job = jobs.find(j => reading.includes(j.status))
-      || jobs.find(j => j.status === "publishing")
-      || jobs.find(j => j.status === "awaiting_start")
-      || jobs.find(j => j.status === "needs_review" && j.disc_name === drive.disc_name);
+    const job = driveJob(drive, data.active_jobs);
     const operation = job?.status || drive.state;
     const busy = reading.includes(operation) || operation === "publishing";
     const status = job || busy ? operation : drive.disc_name ? "ready" : "empty";
@@ -834,13 +856,13 @@ function renderDrives(data) {
     const feedback = appState.driveInitFeedback.get(drive.id);
     const canInit = appState.capabilities?.drive_init_supported && !busy;
     const number = `Drive ${String(index + 1).padStart(2, "0")}`;
-    const label = job ? jobStatus(job)
+    const label = job?.status === "awaiting_start" ? "Ready" : job ? jobStatus(job)
       : busy ? humanStatus(status) : drive.disc_name ? "Ready" : "Empty";
     const title = job || drive.disc_name ? titleFor(job || drive) : shortDrive(drive);
     const signature = JSON.stringify([
       number, drive.name, drive.device, drive.disc_name, drive.firmware_version,
       drive.uhd_status, drive.firmware_message, job?.id, status, label, title,
-      canInit, feedback, data.runtime?.slot_override_supported,
+      canInit, feedback, job?.has_ripped_files, data.runtime?.slot_override_supported,
     ]);
     signatures.set(drive.id, signature);
     let row = rows.get(drive.id);
@@ -850,7 +872,10 @@ function renderDrives(data) {
       row.dataset.drive = drive.id;
     }
     if (grid.children[index] !== row) grid.insertBefore(row, grid.children[index] || null);
-    if (previous && rows.has(drive.id) && previous.get(drive.id) === signature) return;
+    if (previous && rows.has(drive.id) && previous.get(drive.id) === signature) {
+      if (job) updateDriveProgress(job);
+      return;
+    }
 
     const open = $("details", row)?.open;
     const driveId = escapeHtml(drive.id);
@@ -867,7 +892,7 @@ function renderDrives(data) {
     } else if (job?.status === "publishing") {
       actions = control("job-detail", "Details");
     } else if (job && busy) {
-      actions = control("focus", "View progress") + control("cancel", "Cancel", true);
+      actions = control("cancel", "Cancel", true);
     } else if (!busy) {
       if (job?.status === "needs_review") actions = control("review", reviewAction(job));
       else if (job?.status === "awaiting_start") actions = control("start-pending", "Start rip");
@@ -887,30 +912,37 @@ function renderDrives(data) {
     const standardHint = drive.uhd_status === "standard"
       ? `<p class="field-help"><a href="https://trev.bot/" target="_blank" rel="noopener noreferrer">Browse 4K UHD compatible drives</a></p>`
       : "";
+    row.dataset.sourceJob = job?.id || "";
+    const select = !job ? "" : isDuplicateHold(job) || job.status === "queued"
+      ? "job-detail" : job.status === "needs_review" ? "review" : "focus";
+    const art = job ? discMarkup(job, select) : discMarkup();
+    const meter = job && ["scanning", "ripping"].includes(job.status)
+      ? `<div class="source-progress" data-drive-progress="${jobId}"><progress max="100" aria-label="${number}"></progress><span></span></div>` : "";
     row.setAttribute("aria-label", number);
     row.innerHTML = `
+      <div class="source-cover${drive.disc_name || job ? "" : " vacant"}">${art}</div>
+      <div class="source-info">
+        <div class="source-meta">${number}<span class="state-pill ${escapeHtml(status || "")}">${escapeHtml(label)}</span></div>
+        ${select ? `<button type="button" class="source-select" data-action="${select}" data-job="${jobId}">${escapeHtml(title)}</button>`
+          : `<strong class="source-select">${escapeHtml(title)}</strong>`}
+        ${meter}
+      </div>
       <details${open ? " open" : ""}>
-        <summary>
-          <svg class="glyph drive-icon" aria-hidden="true" viewBox="0 0 24 24">
-            <path d="M2 14 5 5q.4-1 2-1h10q1.6 0 2 1l3 9M4 13h16a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2ZM6 16.5h.2M15 16.5h3"/>
-          </svg>
-          <span class="drive-info">
-            <strong>${escapeHtml(title)}</strong>
-            <span class="drive-meta-row">${number} · ${device}</span>
-          </span>
-          <span class="state-pill ${escapeHtml(status || "")}">${escapeHtml(label)}</span>
-          <svg class="glyph disclosure" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+        <summary aria-label="Hardware and tray for ${number}" title="Drive controls">
+          <svg class="glyph disclosure" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
         </summary>
         <div class="drive-hardware">
-          <p>${escapeHtml(drive.name)}${firmware}</p>
+          <p>${escapeHtml(drive.name)}${firmware} · ${device}</p>
           ${drive.disc_name ? `<p>Disc label · ${escapeHtml(drive.disc_name)}</p>` : ""}
           ${compatibility}
           ${firmwareMessage ? `<p>${escapeHtml(firmwareMessage)}</p>` : ""}
           ${driveUpgrade(drive)}${standardHint}${init}
         </div>
+        ${job && ["ripping", "scanning"].includes(job.status) ? `<div class="drive-actions">${actions}</div>` : ""}
       </details>
-      <div class="drive-actions">${actions}</div>
+      ${["ripping", "scanning"].includes(status) ? "" : `<div class="drive-actions">${actions}</div>`}
       ${feedback?.message ? `<p class="drive-feedback ${escapeHtml(feedback.tone || "ok")}" role="status">${escapeHtml(feedback.message)}</p>` : ""}`;
+    if (job) updateDriveProgress(job);
   });
 
   if (focusedId && !focused.isConnected) {
@@ -1151,7 +1183,7 @@ function discMarkup(job, action = "job-detail") {
     <span class="print">${artwork}</span><span class="glint"></span><span class="spindle"></span>
   </span>`;
   if (!job) return `<div class="sleeve">${disc}</div>`;
-  const label = action === "focus" ? "Show progress for" : "Details for";
+  const label = action === "focus" ? "Show progress for" : action === "review" ? "Review" : "Details for";
   return `<button type="button" class="sleeve" data-action="${action}" data-job="${escapeHtml(job.id)}"
     aria-label="${label} ${escapeHtml(titleFor(job))}">${disc}</button>`;
 }
@@ -1179,7 +1211,7 @@ function idleFeature(drives) {
   let hint = "Attach a Blu-ray drive to your OpenRipper server, then refresh the drive list.";
   if (connected) {
     title = loaded ? "Disc loaded" : "Ready for a disc";
-    hint = loaded ? "Open Drives to start another rip or eject the disc." :
+    hint = loaded ? "Select a drive to start another rip or eject its disc." :
       auto && appState.preferences?.review_before_rip ? "Insert a Blu-ray to scan it. You’ll choose titles before ripping." :
       auto ? "Insert a Blu-ray to start ripping automatically." :
         "Insert a Blu-ray to choose how to save it.";
@@ -1189,7 +1221,7 @@ function idleFeature(drives) {
       <div class="cue">${connected ? `${drives.length} ${drives.length === 1 ? "drive" : "drives"} connected` : "No drives detected"}</div>
       <h2 class="film-title long">${title}</h2>
       <p class="idle-hint">${hint}</p>
-      <button class="pill" data-action="${loaded ? "drives" : "refresh-drives"}">${loaded ? "Open drives" : "Refresh drives"}</button>
+      ${!connected ? '<button class="pill" data-action="refresh-drives">Refresh drives</button>' : ""}
     </div>${discMarkup()}
   </article>`;
 }
@@ -1281,9 +1313,9 @@ function renderQueue(data) {
   const duplicates = sorted.filter(isDuplicateHold);
   const waiting = sorted.filter((j) => j.status === "queued");
   const pending = sorted.filter((j) => j.status === "awaiting_start");
-  const matching = sorted.filter(
-    (j) => j.id !== editing && needsEpisodeMatching(j) && !isDuplicateHold(j),
-  );
+  const mounted = new Set(data.drives.map(drive => driveJob(drive, sorted)?.id));
+  const reviews = sorted.filter(job => job.status === "needs_review");
+  const detached = reviews.filter(job => !mounted.has(job.id) && !isDuplicateHold(job));
   const eq = data.encode_queue || {};
   const encodeWaitingOrder = new Map(
     (eq.waiting || []).map((id, idx) => [id, idx]),
@@ -1323,8 +1355,12 @@ function renderQueue(data) {
   const detail = (job) =>
     `<button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}" aria-label="Details for ${escapeHtml(titleFor(job))}"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.1"/></svg>Details</button>`;
   const prefs = appState.preferences || {};
-  const feature = editing ? null : working.find(job => job.id === appState.focusJobId)
-    || working.find(job => job.status === "ripping") || working[0] || pending[0];
+  const selected = sorted.find(job => job.id === appState.focusJobId &&
+    (working.includes(job) || pending.includes(job)));
+  const feature = editing ? null : selected || working.find(job => job.status === "ripping")
+    || working[0] || pending[0] || detached[0];
+  const selection = appState.detailJobId || editing || feature?.id;
+  highlightSource(selection);
   const phaseCategory = jobPhaseCategory;
   const layoutKey =
     !sorted.length && !showEncodeQueue
@@ -1346,7 +1382,8 @@ function renderQueue(data) {
             j.duplicate_info?.duplicate_final_path || "",
             j.duplicate_info?.duplicate_completed_at || "",
           ]),
-          matching: matching.map((j) => [j.id, titleFor(j), j.error || ""]),
+          mounted: [...mounted],
+          detached: detached.map(j => [j.id, titleFor(j), j.media_type, j.has_ripped_files, j.error]),
           pending: pending.map((j) => [
             j.id,
             titleFor(j),
@@ -1460,21 +1497,29 @@ function renderQueue(data) {
       ? feature.status === "awaiting_start"
         ? pendingDiscMarkup(feature, true)
         : transferRow(feature, data, detail, true)
-      : !sorted.length && !showEncodeQueue ? idleFeature(data.drives) : "";
-    const ready = pending.filter(j => j !== feature);
-    const running = working.filter(j => j !== feature);
-    const rest = ready.length + running.length + waiting.length;
-    const hasLineup = rest || matching.length || duplicates.length || showEncodeQueue;
-    const reviews = sorted.filter(job => job.status === "needs_review").length;
-    $("#clear-reviews").hidden = reviews < 2;
-    $("#clear-reviews").textContent = `Clear reviews (${reviews})`;
-    $("#lineup-heading").hidden = !hasLineup;
-    $("#lineup-heading").textContent = feature && rest ? "Also in queue" : "Queue";
-    $("#storage-button").hidden = Boolean(hasLineup);
-    $("#lineup").innerHTML = `${duplicateSection}${matching.length ? `<div class="group-heading matching-heading"><strong>Needs episode matching</strong><span>${matching.length} ${matching.length === 1 ? "rip" : "rips"} held outside the TV folder</span></div><div class="waiting-list">${matching.map((job) => `<article class="pending-row matching-row"><div><h3>${escapeHtml(titleFor(job))}</h3><p>Ripping finished. Match each file before it enters your TV library.</p>${job.error ? `<p class="form-error">${escapeHtml(problemCopy(job.error)[0])}</p>` : ""}</div><div class="job-actions">${reviewActions(job, detail)}</div></article>`).join("")}</div>` : ""}
+      : editing ? "" : duplicates.length ? duplicateSection
+      : waiting.length ? waitingRow(waiting[0], detail) : idleFeature(data.drives);
+    $("#clear-reviews").hidden = reviews.length < 2;
+    $("#clear-reviews").textContent = `Clear reviews (${reviews.length})`;
+    $("#reviews-heading").hidden = !detached.length && reviews.length < 2;
+    $("#lineup-heading").textContent = "Waiting for review";
+    $("#lineup-heading").hidden = !detached.length;
+    $("#review-list").innerHTML = detached.map(job => `
+      <article data-source-job="${escapeHtml(job.id)}" class="drive-row detached">
+        <div class="source-cover">${discMarkup(job, "review")}</div>
+        <div class="source-info">
+          <div class="source-meta">${hasRippedFiles(job) ? "Files saved" : "Before ripping"}</div>
+          <button class="source-select" data-action="review" data-job="${escapeHtml(job.id)}">${escapeHtml(titleFor(job))}</button>
+        </div>
+        <div class="drive-actions">${reviewActions(job, detail)}</div>
+      </article>`).join("");
+    highlightSource(selection);
+    const ready = pending.filter(j => j !== feature && !mounted.has(j.id));
+    const running = working.filter(j => j !== feature && !mounted.has(j.id) && j.status !== "needs_review");
+    $("#lineup").innerHTML = `${editing || feature ? duplicateSection : ""}
       ${running.map(job => transferRow(job, data, detail, false)).join("")}
       ${ready.length ? `<div class="waiting-list">${ready.map(job => pendingDiscMarkup(job)).join("")}</div>` : ""}
-      ${waiting.map(job => waitingRow(job, detail)).join("")}
+      ${waiting.filter(job => !mounted.has(job.id) && (feature || editing || duplicates.length || job !== waiting[0])).map(job => waitingRow(job, detail)).join("")}
       ${encodeSection}`;
   }
 
@@ -1591,73 +1636,130 @@ function renderCompletedList(completed, artworkEnabled, detail) {
   });
 }
 
+function activitySummary(event, job) {
+  const message = conciseEvent(event);
+  if (message === `Detected ${job.disc_name}`) return "Disc detected";
+  if (message === "Title scan evidence") return "Title scan recorded";
+  if (message === "Start requested") return "Rip requested";
+  if (message === "Dashboard preview thumbnail saved") return "Preview saved";
+  if (message === "Drive ejected") return "Tray opened";
+  return message;
+}
+
+function activityMarker(event) {
+  const icons = {
+    warning: '<path d="M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3Z M12 10v4m0 3v.1"/>',
+    error: '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/>',
+    saved: '<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
+    info: '<circle cx="12" cy="12" r="4" fill="currentColor" stroke="none"/>',
+  };
+  const saved = /^(Rip saved to destination|Published [0-9]+ files?)$/.test(event.message);
+  const kind = event.level === "info" && saved ? "saved" : event.level;
+  return `<span class="activity-marker" aria-hidden="true">
+    <svg class="glyph ${kind}" viewBox="0 0 24 24">${icons[kind]}</svg>
+  </span>`;
+}
+
 function renderActivity() {
   const list = $("#activity-log");
   const filter = appState.activityFilter || "all";
-  const details = [...appState.activityJobs.values()];
-  const allEvents = details
-    .flatMap((job) =>
-      (job.events || []).map((event) => ({
-        ...event,
-        jobId: job.id,
-        jobTitle: titleFor(job),
-      })),
-    )
-    .sort((left, right) => utcDate(right.created_at) - utcDate(left.created_at));
-  const events = allEvents
-    .filter((event) => filter === "all" || (event.level || "info") === filter)
-    .slice(0, 30);
+  const query = $("#activity-search").value.trim().toLowerCase();
+  const jobs = appState.pausedActivity || [...appState.activityJobs.values()];
+  const matches = [];
+  const counts = { all: 0, warning: 0, error: 0 };
+  for (const job of jobs) {
+    const title = titleFor(job);
+    for (const event of job.events || []) {
+      const summary = activitySummary(event, job);
+      if (query && !`${title} ${job.disc_name} ${summary} ${event.message}`.toLowerCase().includes(query)) continue;
+      const level = ["warning", "error"].includes(event.level) ? event.level : "info";
+      counts.all++;
+      if (level !== "info") counts[level]++;
+      if (filter === "all" || filter === level) {
+        matches.push({ ...event, level, title, summary, jobId: job.id, date: utcDate(event.created_at) });
+      }
+    }
+  }
+  matches.sort((a, b) => b.date - a.date || b.id - a.id);
+  const events = matches.slice(0, appState.activityLimit || 30);
+  const today = new Date();
   const signature = JSON.stringify([
-    filter,
-    events.map((e) => [e.id, e.jobTitle, e.created_at, e.level, conciseEvent(e)]),
+    filter, query, counts, today.toDateString(), Boolean(appState.pausedActivity),
+    appState.activityUnavailable,
+    events.map(e => [e.id, e.jobId, e.title, e.created_at, e.level, e.summary]),
   ]);
   if (signature === appState.renderedSignatures.activity) return;
   appState.renderedSignatures.activity = signature;
-  $("#activity-note").textContent = events.length
-    ? `${events.length} recent ${filter === "all" ? "" : `${filter} `}event${events.length === 1 ? "" : "s"}`
-    : "";
-  if (!events.length) {
-    list.innerHTML = `<li class="activity-empty">${filter === "all" ? "Job events will appear here as discs are processed." : `No recent ${escapeHtml(filter)} events.`}</li>`;
+
+  for (const button of $$("[data-activity-filter]")) {
+    const key = button.dataset.activityFilter;
+    button.classList.toggle("selected", key === filter);
+    button.setAttribute("aria-pressed", String(key === filter));
+    $("span", button).textContent = counts[key];
+  }
+  const count = matches.length;
+  const more = count > events.length;
+  const scope = count === 1 ? "1 event" : `${count} events`;
+  const jobCount = new Set(matches.map(e => e.jobId)).size;
+  const note = more ? `Showing ${events.length} of ${scope}`
+    : jobCount > 1 ? `${scope} across ${jobCount} jobs` : scope;
+  $("#activity-note").textContent = appState.pausedActivity ? "Feed paused"
+    : appState.activityUnavailable ? "Some events could not be refreshed" : note;
+  $("#activity-more").hidden = !more;
+  $("#activity-reset").hidden = Boolean(count) || (!query && filter === "all");
+  if (!count) {
+    const empty = query ? "No events match your search."
+      : filter !== "all" ? `No recent ${filter}s.`
+      : appState.activityUnavailable ? "Waiting for a connection."
+      : "Activity will appear here when you insert a disc.";
+    list.innerHTML = `<li class="activity-empty">${escapeHtml(empty)}</li>`;
     return;
   }
+
   const focusedEvent = document.activeElement?.dataset.eventId;
-  const dayFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "full" });
-  const clock = new Intl.DateTimeFormat(undefined, {
-    timeStyle: "medium",
-    hourCycle: "h23",
-  });
+  const detailEvent = appState.detailTrigger?.dataset.eventId;
+  const dayFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "long" });
+  const clock = new Intl.DateTimeFormat(undefined, { timeStyle: "medium", hourCycle: "h23" });
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
   let previousDay;
-  list.innerHTML = events
-    .map((event) => {
-      const date = utcDate(event.created_at);
-      const validDate = Number.isFinite(date.getTime());
-      const day = validDate ? dayFormat.format(date) : "Date unavailable";
-      const heading = day === previousDay ? "" : `<h2>${escapeHtml(day)}</h2>`;
-      previousDay = day;
-      const level = escapeHtml(event.level || "info");
-      return `
-        <li>
-          ${heading}
-          <button class="activity-item ${level}" data-action="job-detail" data-job="${escapeHtml(event.jobId)}" data-event-id="${escapeHtml(event.id)}">
-            ${validDate ? `<time datetime="${date.toISOString()}">${escapeHtml(clock.format(date))}</time>` : "<span>—</span>"}
-            <span class="activity-dot" aria-hidden="true"></span>
-            <span class="activity-copy">
-              <strong><span class="sr-only">${level} </span>${escapeHtml(conciseEvent(event))}</strong>
-              <small>${escapeHtml(event.jobTitle)}</small>
-            </span>
-          </button>
-        </li>`;
-    })
-    .join("");
-  if (focusedEvent) {
-    list.querySelector(`[data-event-id="${CSS.escape(focusedEvent)}"]`)?.focus({ preventScroll: true });
-  }
+  list.innerHTML = events.map(event => {
+    const { date, level } = event;
+    const valid = Number.isFinite(date.getTime());
+    const key = date.toDateString();
+    let heading = "";
+    if (key !== previousDay) {
+      const when = key === today.toDateString() ? "Today"
+        : key === yesterday.toDateString() ? "Yesterday" : "";
+      const day = valid ? escapeHtml(dayFormat.format(date)) : "Date unavailable";
+      heading = `<h2>${when ? `${when} <span>${day}</span>` : day}</h2>`;
+      previousDay = key;
+    }
+    const time = valid
+      ? `<time datetime="${date.toISOString()}">${escapeHtml(clock.format(date))}</time>` : "<span>—</span>";
+    return `
+      <li>
+        ${heading}
+        <button class="activity-item ${level}" data-action="job-detail" data-job="${escapeHtml(event.jobId)}" data-event-id="${escapeHtml(event.id)}">
+          ${time}
+          ${activityMarker(event)}
+          <span class="activity-copy">
+            <strong>${level === "info" ? "" : `<span class="sr-only">${level} </span>`}${escapeHtml(event.summary)}</strong>
+            <small>${escapeHtml(event.title)}</small>
+          </span>
+        </button>
+      </li>`;
+  }).join("");
+  const findEvent = id => list.querySelector(`[data-event-id="${CSS.escape(id)}"]`);
+  if (focusedEvent) findEvent(focusedEvent)?.focus({ preventScroll: true });
+  if (detailEvent) appState.detailTrigger = findEvent(detailEvent) || appState.detailTrigger;
 }
 
 async function hydrateActivity() {
   appState.activityTimer = null;
   if (appState.destroyed) return;
-  if (appState.view !== "activity" && !appState.detailJobId) return;
+  const refreshFeed = appState.view === "activity" && !appState.pausedActivity;
+  if (!refreshFeed && !appState.detailJobId) return;
   if (appState.activityInFlight) {
     appState.activityPending = true;
     return;
@@ -1665,7 +1767,7 @@ async function hydrateActivity() {
   appState.activityInFlight = true;
   appState.lastActivityHydration = Date.now();
   try {
-    if (appState.view === "activity") {
+    if (refreshFeed) {
       const jobs = [
         ...appState.overview.active_jobs,
         ...appState.overview.history.slice(0, 8),
@@ -1676,13 +1778,16 @@ async function hydrateActivity() {
         (job, index, all) =>
           all.findIndex((item) => item.id === job.id) === index,
       );
+      let unavailable = false;
       const details = await Promise.all(
         jobs.map((job) =>
-          api(`/api/jobs/${job.id}`).catch(
-            () => appState.activityJobs.get(job.id) || null,
-          ),
+          api(`/api/jobs/${encodeURIComponent(job.id)}`).catch(() => {
+            unavailable = true;
+            return appState.activityJobs.get(job.id) || null;
+          }),
         ),
       );
+      appState.activityUnavailable = unavailable;
       appState.activityJobs = new Map(
         details.filter(Boolean).map((detail) => [detail.id, detail]),
       );
@@ -1710,7 +1815,7 @@ async function hydrateActivity() {
 
 function scheduleActivityHydration() {
   if (appState.activityTimer || appState.destroyed) return;
-  if (appState.view !== "activity" && !appState.detailJobId) return;
+  if ((appState.view !== "activity" || appState.pausedActivity) && !appState.detailJobId) return;
   const delay = Math.max(
     250,
     2000 - (Date.now() - appState.lastActivityHydration),
@@ -1718,98 +1823,150 @@ function scheduleActivityHydration() {
   appState.activityTimer = setTimeout(hydrateActivity, delay);
 }
 
+function historySearchText(value) {
+  return value.normalize("NFKD").toLowerCase().replace(/\p{M}/gu, "").replace(/[_\s]+/g, " ");
+}
+
+function historyOutcome(job) {
+  if (job.status === "complete") return job.final_path || "";
+  if (job.status === "failed") return problemCopy(job.error)[0];
+  if (job.status === "cancelled")
+    return job.error && job.error !== "Cancelled" ? job.error : "Stopped by user";
+  if (needsEpisodeMatching(job)) return job.error || "Files saved. Assign episodes to publish.";
+  return statusCopy(job);
+}
+
+function historyActions(job, canClear) {
+  const id = escapeHtml(job.id);
+  const title = escapeHtml(titleFor(job));
+  const control = (action, label, description = label) =>
+    `<button class="mini-button" data-action="${action}" data-job="${id}"
+      aria-label="${description} ${title}">${label}</button>`;
+  let primary = "", remove = "";
+  if (job.status === "needs_review") {
+    const label = escapeHtml(reviewAction(job));
+    primary = isDuplicateHold(job)
+      ? control("duplicate-skip", "Skip &amp; eject") + control("duplicate-rerip", "Re-rip")
+      : control("review", label, label + " for");
+    remove = discardButton(job);
+  } else if (job.status === "failed" || job.status === "cancelled") {
+    primary = control("retry", "Retry");
+    if (canClear)
+      remove = `<button class="text-button" data-action="dismiss-terminal" data-job="${id}"
+        data-status="${job.status}" aria-label="Clear ${job.status} rip of ${title} from history">Clear</button>`;
+  }
+  return `${primary}${control("job-detail", "Details", "Details for")}${remove}`;
+}
+
 function renderHistory(data) {
   if (appState.view !== "history") return;
   const canClear = Boolean(data.runtime?.queue_controls_supported);
-  const clearable = (job) => ["failed", "cancelled"].includes(job.status);
+  const clearable = job => ["failed", "cancelled"].includes(job.status);
   $("#view-history [data-action='clear-terminal']").hidden =
     !canClear || !(data.totals?.failed || data.totals?.cancelled || data.history.some(clearable));
-  const filter = $("#history-filter").value,
-    query = $("#history-search").value.trim().toLowerCase();
-  const jobs = data.history.filter(
-    (j) =>
-      (filter === "all" || j.status === filter) &&
-      `${titleFor(j)} ${j.disc_name}`.toLowerCase().includes(query),
-  );
+
+  const filter = $("#history-filter").value;
+  const order = $("#history-order").value;
+  const query = historySearchText($("#history-search").value).trim();
+  const today = new Date();
   const signature = JSON.stringify([
-    filter,
-    query,
-    canClear,
-    data.history.length,
-    jobs.map((j) => [
-      j.id,
-      j.title || "",
-      j.disc_name || "",
-      j.year || "",
-      j.status,
-      jobStatus(j),
-      j.final_path || "",
-      j.error || "",
-      j.completed_at || "",
-      j.created_at || "",
-      j.integration?.message || "",
+    filter, order, query, canClear, today.toDateString(),
+    data.history.map(j => [
+      j.id, j.title, j.disc_name, j.year, j.status, jobStatus(j), j.has_ripped_files,
+      j.final_path, j.error, j.completed_at, j.created_at, j.integration?.message,
     ]),
   ]);
   if (signature === appState.renderedSignatures.history) return;
   appState.renderedSignatures.history = signature;
-  const countEl = $("#history-count");
-  if (countEl) {
-    const filtered = filter !== "all" || Boolean(query.trim());
-    countEl.textContent = filtered
-      ? `Showing ${jobs.length} of ${data.history.length} jobs`
-      : data.history.length
-        ? `${data.history.length} recent ${data.history.length === 1 ? "job" : "jobs"}`
-        : "No history yet";
+
+  const words = query.split(" ");
+  const jobs = data.history.filter(job => {
+    if (filter !== "all" && filter !== job.status) return false;
+    if (!query) return true;
+    const text = historySearchText([
+      titleFor(job), job.disc_name, jobStatus(job), historyOutcome(job), job.error,
+      job.integration?.message,
+    ].join(" "));
+    return words.every(word => text.includes(word));
+  });
+  const filtered = filter !== "all" || Boolean(query);
+  $("#history-reset").hidden = !filtered && order === "newest";
+  const total = data.history.length;
+  const noun = total === 1 ? "job" : "jobs";
+  $("#history-count").textContent = filtered
+    ? `${jobs.length} of ${total} ${noun}`
+    : total ? `${total} recent ${noun}` : "";
+
+  const body = $("#history-body");
+  const focused = body.contains(document.activeElement) ? document.activeElement : null;
+  const trigger = body.contains(appState.detailTrigger) ? appState.detailTrigger : null;
+  if (!jobs.length) {
+    body.innerHTML = `<tr class="history-empty"><td colspan="4">
+      <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M3 11a9 9 0 1 1 3 7M3 5v6h6M12 7v5l3 2"/>
+      </svg>
+      <h2>${total ? "No matching jobs" : "No rip history yet"}</h2>
+      <p>${total ? "Try another title or reset the filters." : "Finished rips and jobs awaiting review will appear here."}</p>
+      ${total ? "" : '<button class="mini-button" data-view="queue">View queue</button>'}
+    </td></tr>`;
+    if (focused) $("#history-search").focus();
+    return;
   }
+
+  const byTitle = order === "title";
+  const dateFor = job => utcDate(job.completed_at || job.created_at);
+  const names = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  jobs.sort((a, b) => byTitle
+    ? names.compare(titleFor(a), titleFor(b))
+    : (order === "oldest" ? 1 : -1) * (dateFor(a) - dateFor(b)));
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
   const day = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
   const clock = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
-  $("#history-body").innerHTML = jobs.length
-    ? jobs
-        .map((job) => {
-          const dup = isDuplicateHold(job);
-          const quickAction = dup
-            ? `<button class="mini-button" data-action="duplicate-skip" data-job="${escapeHtml(job.id)}">Skip &amp; eject</button><button class="mini-button" data-action="duplicate-rerip" data-job="${escapeHtml(job.id)}">Re-rip</button>`
-            : job.status === "needs_review"
-              ? `<button class="button button-primary" data-action="review" data-job="${escapeHtml(job.id)}">${escapeHtml(reviewAction(job))}</button>`
-              : clearable(job)
-                ? `<button class="mini-button" data-action="retry" data-job="${escapeHtml(job.id)}">Retry</button>`
-                : "";
-          const removeAction = job.status === "needs_review"
-            ? discardButton(job)
-            : canClear && clearable(job)
-              ? `<button class="mini-button" data-action="dismiss-terminal" data-job="${escapeHtml(job.id)}" data-status="${job.status}" aria-label="Clear ${job.status} rip of ${escapeHtml(titleFor(job))} from history">Clear</button>`
-              : "";
-          const statusPill = `<span class="status-pill ${escapeHtml(job.status)}">${escapeHtml(jobStatus(job))}</span>`;
-          const reason =
-            job.status === "complete"
-              ? `<span class="path">${escapeHtml(job.final_path).replace(/[\\/]/g, "$&<wbr>")}</span>`
-              : escapeHtml(
-                  dup
-                    ? job.error || "Duplicate disc detected"
-                    : job.status === "failed"
-                      ? problemCopy(job.error)[0]
-                      : job.status === "cancelled"
-                        ? job.error && job.error !== "Cancelled" ? job.error : "Stopped by user"
-                        : "Awaiting review",
-                );
-          const date = utcDate(job.completed_at || job.created_at);
-          const timestamp = Number.isFinite(date.getTime())
-            ? `<time datetime="${date.toISOString()}">${escapeHtml(day.format(date))}<small>${escapeHtml(clock.format(date))}</small></time>`
-            : "—";
-          const title = titleFor({ ...job, year: null });
-          const disc = job.disc_name && job.disc_name !== title
-            ? `<small>${escapeHtml(job.disc_name)}</small>`
-            : "";
-          return `<tr>
-            <td><strong>${escapeHtml(title)}${job.year ? ` <span>${escapeHtml(job.year)}</span>` : ""}</strong>${disc}</td>
-            <td>${statusPill}${job.integration?.message ? `<small>${escapeHtml(job.integration.message)}</small>` : ""}</td>
-            <td>${reason}</td>
-            <td>${timestamp}</td>
-            <td><div class="history-actions">${quickAction}<button class="mini-button" data-action="job-detail" data-job="${escapeHtml(job.id)}" aria-label="Details for ${escapeHtml(titleFor(job))}">Details</button>${removeAction}</div></td>
-          </tr>`;
-        })
-        .join("")
-    : `<tr><td colspan="5">${data.history.length ? "No matching jobs. Try another title or status." : "Finished jobs will appear here."}</td></tr>`;
+  let lastDay = "";
+  body.innerHTML = jobs.map(job => {
+    const date = dateFor(job);
+    const valid = Number.isFinite(date.getTime());
+    const dateLabel = valid ? day.format(date) : "Date unknown";
+    let divider = "";
+    if (!byTitle && lastDay !== dateLabel) {
+      lastDay = dateLabel;
+      const relative = date.toDateString() === today.toDateString() ? "Today"
+        : date.toDateString() === yesterday.toDateString() ? "Yesterday" : "";
+      divider = `<tr class="history-day"><td colspan="4"><h2>${relative || dateLabel}
+        ${relative ? `<span>${dateLabel}</span>` : ""}</h2></td></tr>`;
+    }
+    const timestamp = valid
+      ? `<time datetime="${date.toISOString()}" title="${exactTime(date.toISOString())}">
+          ${byTitle ? `<span>${dateLabel}</span>` : ""}${clock.format(date)}</time>`
+      : "—";
+    const statusPill = `<span class="status-pill ${escapeHtml(job.status)}">${escapeHtml(jobStatus(job))}</span>`;
+    const title = titleFor({ ...job, year: null });
+    const source = job.disc_name && job.disc_name !== title
+      ? `<small title="${escapeHtml(job.disc_name)}">${escapeHtml(job.disc_name)}</small>` : "";
+    const outcome = escapeHtml(historyOutcome(job));
+    const integration = escapeHtml(job.integration?.message || "");
+    return `${divider}<tr class="history-entry" data-history-job="${escapeHtml(job.id)}">
+      <td class="history-film">
+        <strong>${escapeHtml(title)}${job.year ? ` <span>${escapeHtml(job.year)}</span>` : ""}</strong>
+        ${source}
+      </td>
+      <td class="history-outcome">
+        ${statusPill}
+        ${outcome ? `<small title="${outcome}">${outcome}</small>` : ""}
+        ${integration ? `<small title="${integration}">${integration}</small>` : ""}
+      </td>
+      <td class="history-time">${timestamp}</td>
+      <td class="history-controls"><div class="history-actions">
+        ${historyActions(job, canClear)}
+      </div></td>
+    </tr>`;
+  }).join("");
+  const restored = el => body.querySelector(
+    `[data-action="${CSS.escape(el.dataset.action)}"][data-job="${CSS.escape(el.dataset.job)}"]`
+  );
+  if (focused) (restored(focused) || $("#history-search")).focus({ preventScroll: true });
+  if (trigger) appState.detailTrigger = restored(trigger) || $("#history-search");
 }
 
 function structuralSnapshotKey(data) {
@@ -2057,6 +2214,7 @@ function applyTelemetryTick(payload) {
         }
       }
     }
+    if (typeof updateDriveProgress === "function") updateDriveProgress(job);
     if (job.status !== prevStatus || jobPhaseCategory(job) !== prevPhase) {
       needsQueueRebuild = true;
     } else {
@@ -2323,13 +2481,16 @@ function renderJobDetail(job) {
 function revealPanel(panel) {
   panel.hidden = false;
   panel.focus({ preventScroll: true });
-  panel.scrollIntoView({ block: "start" });
+  const bounds = panel.getBoundingClientRect();
+  if (bounds.top < 0 || bounds.top > innerHeight * .45)
+    panel.scrollIntoView({ block: "start" });
 }
 
 function closeJobDetail(restore = false) {
   appState.detailJobId = null;
   appState.detailRequest++;
   $("#job-panel").hidden = true;
+  if (appState.view === "queue") highlightSource(appState.reviewJob?.id || $("#feature [data-job]")?.dataset.job);
   if (restore) {
     const trigger = appState.detailTrigger;
     (trigger?.isConnected ? trigger : $(".nav-button.selected"))?.focus();
@@ -2345,7 +2506,10 @@ async function openJobDetail(jobId, trigger) {
   $("#job-dialog-body").dataset.jobId = "";
   $("#job-dialog-body").innerHTML = `<p class="dialog-copy">Loading job…</p>`;
   const panel = $("#job-panel");
-  if (appState.view === "queue") $("#queue").prepend(panel);
+  if (appState.view === "queue") {
+    $("#now-playing").prepend(panel);
+    highlightSource(jobId);
+  }
   else $(`#view-${appState.view} .page-heading`).after(panel);
   revealPanel(panel);
   try {
@@ -2388,7 +2552,7 @@ function hideReview(restore = false) {
   renderQueue(appState.overview);
   const trigger = appState.reviewTrigger;
   const id = CSS.escape($("#review-job-id").value);
-  const fallback = $(`:is(#feature, #lineup) [data-action="review"][data-job="${id}"]`) || $("#drives-button");
+  const fallback = $(`.source-list .source-select[data-job="${id}"]`) || $("#drives-button");
   (trigger?.isConnected && !trigger.closest("[hidden]") ? trigger : fallback).focus();
 }
 
@@ -2411,8 +2575,10 @@ function syncReview(jobs) {
   if (appState.reviewJob || loadingReview || appState.view !== "queue" ||
       !$("#job-panel").hidden || document.querySelector("dialog[open]")) return;
   const pending = held.filter(job => !isDuplicateHold(job) && !deferredReviews.has(job.id));
-  const next = pending.find(job => !hasRippedFiles(job)) ||
-    (jobs.length === 1 && pending[0]);
+  const focused = jobs.find(job => job.id === appState.focusJobId);
+  if (focused && !pending.includes(focused) && focused.status !== "needs_review") return;
+  const next = pending.find(job => job === focused) || pending.find(job => !hasRippedFiles(job))
+    || (jobs.length === 1 && pending[0]);
   if (!next) return;
   openReview(next.id).catch(error => {
     deferredReviews.add(next.id);
@@ -2426,6 +2592,7 @@ async function openReview(jobId, trigger) {
   if (trigger) {
     if (appState.view !== "queue") await showView("queue", undefined, false);
     closeJobDetail();
+    appState.focusJobId = jobId;
     appState.reviewTrigger = trigger.closest("#job-panel") ? appState.detailTrigger : trigger;
   } else appState.reviewTrigger = null;
   if (appState.reviewJob?.id === jobId) {
@@ -2487,7 +2654,10 @@ async function openReview(jobId, trigger) {
 
 document.addEventListener("keydown", event => {
   if (event.key !== "Escape" || event.defaultPrevented || event.target.closest("dialog")) return;
-  if (event.target.closest("#job-panel")) closeJobDetail(true);
+  if (event.target.closest("#storage-panel")) {
+    $("#storage-button").click();
+    $("#storage-button").focus();
+  } else if (event.target.closest("#job-panel")) closeJobDetail(true);
   else if (event.target.closest("#review-panel")) deferReview();
   else if (event.target.closest("#drives-panel, #drives-button")) toggleDrives(false);
 });
@@ -2641,13 +2811,24 @@ async function performAction(action, target) {
     toggleDrives(target.id !== "drives-button" || $("#drives-panel").hidden);
     return;
   }
+  if (action === "storage") {
+    const panel = $("#storage-panel");
+    panel.hidden = target.id === "storage-button" && !panel.hidden;
+    $("#storage-button").setAttribute("aria-expanded", String(!panel.hidden));
+    if (!panel.hidden) revealPanel(panel);
+    return;
+  }
   if (action === "focus") {
-    if (appState.reviewJob) deferReview();
+    if ($("#review-form").hasAttribute("aria-busy")) return;
+    closeJobDetail();
+    if (appState.reviewJob) {
+      rememberReview();
+      hideReview();
+    }
     appState.focusJobId = target.dataset.job;
     renderQueue(appState.overview);
     updateTransferFeedback();
-    $("#feature .sleeve")?.focus({preventScroll: true});
-    window.scrollTo(0, 0);
+    revealPanel($("#now-playing"));
     return;
   }
   if (action === "refresh-drives") {
@@ -2688,7 +2869,9 @@ async function performAction(action, target) {
   if (action === "start-pending") {
     const job = appState.overview.active_jobs.find(j => j.id === target.dataset.job);
     if (!job) return;
+    appState.focusJobId = job.id;
     await api(`/api/jobs/${job.id}/start`, {method: "POST", body: JSON.stringify({media_type: appState.pendingTypes.get(job.id) || "auto"})});
+    if (appState.detailJobId === job.id) closeJobDetail();
     appState.pendingTypes.delete(job.id);
     toast(appState.preferences?.review_before_rip
       ? "Queued to scan. Choose titles here when the scan finishes."
@@ -3035,7 +3218,8 @@ function updateSettingsLockState(data = appState.overview) {
     $("#settings-encode-slots").disabled = p.max_concurrent_encodes == null;
   if ($("#settings-min-free-gb"))
     $("#settings-min-free-gb").disabled = p.min_free_gb == null;
-  $("#settings-save").disabled = busy && p.max_concurrent_rips == null;
+  $("#settings-save").disabled = $("#settings-form").hasAttribute("aria-busy") || (busy && p.max_concurrent_rips == null);
+  updateQueueLimits();
   $$(".advanced-protected").forEach((el) => (el.disabled = busy || !supported));
 }
 
@@ -3057,6 +3241,7 @@ function renderPreferences(preferences) {
 }
 function renderAutomation(prefs) {
   const mode = $("#automation-status");
+  $("#start-waiting").hidden = true;
   mode.disabled = false;
   mode.value = !prefs.auto_rip ? "manual" : prefs.review_before_rip ? "preview" : "auto";
   mode.title = {
@@ -3083,17 +3268,39 @@ function syncAutomation(runtime) {
   renderAutomation(prefs);
 }
 
-$("#automation-status").addEventListener("change", async event => {
-  const control = event.currentTarget;
-  const mode = control.value;
-  const startWaiting = mode !== "manual" && !appState.preferences.auto_rip &&
-    appState.overview.active_jobs.some(j => j.status === "awaiting_start");
-  if (startWaiting && !confirm(mode === "preview"
-      ? "Scan all waiting discs using automatic media detection and pause for title review?"
-      : "Start all waiting discs using automatic media detection?")) {
+$("#automation-status").addEventListener("change", event => {
+  const mode = event.currentTarget.value;
+  const waiting = appState.overview.active_jobs.filter(job => job.status === "awaiting_start");
+  if (mode !== "manual" && !appState.preferences.auto_rip && waiting.length) {
+    // Do not start discs already in the trays just because the select changed.
     renderAutomation(appState.preferences);
+    const count = waiting.length === 1 ? "1 waiting disc" : `${waiting.length} waiting discs`;
+    const action = mode === "preview" ? "Scan" : "Start";
+    $("#start-waiting-question").textContent = `${action} ${count} using automatic media detection?`;
+    const confirm = $("#start-waiting-confirm");
+    confirm.dataset.mode = mode;
+    confirm.textContent = mode === "preview" ? "Scan for review" : "Turn on Auto-rip";
+    $("#start-waiting").hidden = false;
+    $("#keep-manual").focus();
     return;
   }
+  saveAutomation(mode, false);
+});
+
+$("#keep-manual").addEventListener("click", () => {
+  $("#start-waiting").hidden = true;
+  $("#automation-status").focus();
+});
+$("#start-waiting").addEventListener("keydown", event => {
+  if (event.key === "Escape") $("#keep-manual").click();
+});
+$("#start-waiting-confirm").addEventListener("click", event => {
+  $("#start-waiting").hidden = true;
+  saveAutomation(event.currentTarget.dataset.mode, true);
+});
+
+async function saveAutomation(mode, startWaiting) {
+  const control = $("#automation-status");
   control.disabled = true;
   try {
     const settings = { auto_rip: mode !== "manual" };
@@ -3121,30 +3328,178 @@ $("#automation-status").addEventListener("change", async event => {
     toast(error.message, "error");
   } finally {
     control.disabled = false;
+    if (startWaiting) control.focus();
   }
-});
+}
 
-function selectSettingsSection(id) {
+const settingsSearch = $("#settings-search");
+const settingsMenu = $("#settings-menu");
+
+function selectSettingsSection(id, target) {
   const section = document.getElementById(id);
   if (!section?.matches(".settings-section")) return;
+  if ($("#settings-undo").hidden) $("#settings-feedback").textContent = "";
   for (const el of $$(".settings-section")) el.hidden = el !== section;
   $("#settings-form").hidden = !section.closest("#settings-form");
   for (const link of $$(".settings-nav a")) {
     if (link.hash === "#" + id) link.setAttribute("aria-current", "location");
     else link.removeAttribute("aria-current");
   }
+  settingsSearch.value = "";
+  searchSettings();
+  settingsMenu.setAttribute("aria-expanded", "false");
   window.scrollTo(0, 0);
+  if (!target) return;
+  const details = target.closest("details");
+  if (details) details.open = true;
+  if (target.matches(":disabled")) target = target.labels?.[0] || target;
+  if (target.matches("label, h2")) target.tabIndex = -1;
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: "center" });
 }
+
+const settingsAliases = {
+  "settings-auto": "auto rip automatic manual insertion",
+  "cfg-review_before_rip": "preview",
+  "settings-slots": "maximum parallel slots",
+  "settings-encode-slots": "maximum parallel slots handbrake",
+  "settings-destination": "library root paths storage",
+  "settings-output": "output mode disc library",
+  "settings-selection": "rip mode main feature",
+  "settings-min-free-gb": "storage reserve",
+  "cfg-movie_root": "movies paths",
+  "cfg-tv_root": "shows paths",
+  "cfg-handbrake_bin": "paths",
+  "cfg-artwork_enabled": "tmdb posters ffmpeg thumbnails",
+  "alert-mode": "sound ding mute",
+};
+
+function searchSettings() {
+  const words = settingsSearch.value.toLowerCase().trim().split(/[\s_]+/);
+  const searching = Boolean(words[0]);
+  $("#settings-groups").hidden = searching;
+  $("#settings-results").hidden = !searching;
+  const results = $("#settings-hits");
+  results.replaceChildren();
+  if (!searching) return;
+  settingsMenu.setAttribute("aria-expanded", "false");
+  const matches = text => words.every(word => text.toLowerCase().includes(word));
+  const outputPaths = "#settings-destination, #cfg-movie_root, #cfg-tv_root, [data-drive-path]";
+  const destinations = document.createDocumentFragment();
+  function add(section, label, target, context) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    if (context) {
+      const small = document.createElement("small");
+      small.textContent = context;
+      button.append(small);
+    }
+    button.onclick = () => selectSettingsSection(section.id, target);
+    if (target.matches(outputPaths)) destinations.append(button);
+    else results.append(button);
+  }
+  for (const section of $$(".settings-section")) {
+    const heading = $("h2", section);
+    const name = heading.textContent;
+    if (matches(name)) {
+      add(section, name, heading);
+      continue;
+    }
+    for (const field of $$("input, select", section)) {
+      const label = field.labels?.[0];
+      if (!label) continue;
+      const title = $("span", label) || label;
+      const text = [...title.childNodes].filter(node => node.nodeType === Node.TEXT_NODE)
+        .map(node => node.textContent).join(" ").replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      const context = field.closest(".arr-form")?.querySelector("h3")?.textContent || name;
+      // Only destination values are searchable. Connection settings use labels.
+      const path = field.matches(outputPaths) ? field.value + " paths folder" : "";
+      const key = (field.dataset.setting || field.name || "").replaceAll("_", " ");
+      const summary = field.closest("details")?.querySelector("summary")?.textContent || "";
+      if (matches([name, context, text, key, summary, settingsAliases[field.id], path].join(" ")))
+        add(section, text, field, context);
+    }
+  }
+  results.prepend(destinations);
+  const count = results.childElementCount;
+  $("#settings-matches").textContent = count
+    ? count + (count === 1 ? " result" : " results")
+    : "No matching settings. Try a folder, app or setting name.";
+}
+
+settingsSearch.addEventListener("input", searchSettings);
+settingsMenu.addEventListener("click", () => {
+  settingsSearch.value = "";
+  searchSettings();
+  settingsMenu.setAttribute("aria-expanded", String(settingsMenu.getAttribute("aria-expanded") !== "true"));
+});
+$(".settings-nav").addEventListener("keydown", event => {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    settingsSearch.value = "";
+    searchSettings();
+    settingsMenu.setAttribute("aria-expanded", "false");
+    settingsSearch.focus();
+    return;
+  }
+  const hits = $$("#settings-hits button");
+  if (!hits.length) return;
+  if (event.key === "Enter" && event.target === settingsSearch) {
+    event.preventDefault();
+    hits[0].click();
+  } else if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+    event.preventDefault();
+    const index = hits.indexOf(event.target) + (event.key === "ArrowDown" ? 1 : -1);
+    (hits[index] || settingsSearch).focus();
+  }
+});
 $(".settings-nav").addEventListener("click", (event) => {
   const link = event.target.closest("a");
   if (!link) return;
   event.preventDefault();
-  selectSettingsSection(link.hash.slice(1));
+  const id = link.hash.slice(1);
+  const fromMenu = settingsMenu.getAttribute("aria-expanded") === "true";
+  selectSettingsSection(id, fromMenu ? $("#" + id + " h2") : null);
 });
 $("#settings-form").addEventListener("invalid", (event) => {
   const section = event.target.closest(".settings-section");
   if (section?.hidden) selectSettingsSection(section.id);
+  const details = event.target.closest("details");
+  if (details) details.open = true;
 }, true);
+
+function updateQueueLimits() {
+  for (const button of $$("#settings-queue [data-step]")) {
+    const input = $("input", button.parentElement);
+    button.disabled = input.disabled || (button.dataset.step === "1"
+      ? input.valueAsNumber >= Number(input.max)
+      : input.valueAsNumber <= Number(input.min));
+  }
+}
+$("#settings-queue").addEventListener("click", event => {
+  const button = event.target.closest("[data-step]");
+  if (!button) return;
+  const input = $("input", button.parentElement);
+  input.stepUp(Number(button.dataset.step));
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+});
+
+function showSettingsChanges(changed) {
+  $("#settings-undo").hidden = !changed;
+  $("#settings-feedback").textContent = changed ? "Unsaved changes" : "";
+  $("#settings-error").textContent = "";
+}
+$("#settings-form").addEventListener("input", event => {
+  if (event.target.id === "alert-mode") return;
+  showSettingsChanges(true);
+  updateQueueLimits();
+});
+$("#settings-undo").addEventListener("click", () => {
+  populateSettings(appState.preferences);
+  $("#settings-save").focus();
+});
 
 $("#queue").addEventListener("load", (event) => {
   const img = event.target;
@@ -3176,6 +3531,7 @@ $("#queue").addEventListener("load", (event) => {
 
 async function showView(view, section = "settings-queue", autoReview = true) {
   closeJobDetail();
+  $("#start-waiting").hidden = true;
   window.scrollTo(0, 0);
   appState.view = view;
   $$(".view").forEach((el) => (el.hidden = el.id !== `view-${view}`));
@@ -3204,6 +3560,11 @@ async function showView(view, section = "settings-queue", autoReview = true) {
 async function loadSettings() {
   const p = await api("/api/settings");
   renderPreferences(p);
+  populateSettings(p);
+  await loadIntegrationSettings();
+  if (settingsSearch.value) searchSettings();
+}
+function populateSettings(p) {
   $("#settings-auto").checked = p.auto_rip;
   $("#settings-eject").checked = p.eject_on_success;
   $("#settings-output").value = p.output_mode;
@@ -3213,12 +3574,10 @@ async function loadSettings() {
     $("#settings-encode-slots").value = p.max_concurrent_encodes ?? 1;
   if ($("#settings-min-free-gb"))
     $("#settings-min-free-gb").value = p.min_free_gb ?? 5;
-  $("#settings-error").textContent = "";
-  $("#settings-feedback").textContent = "";
+  showSettingsChanges(false);
   if (typeof loadAdvancedSettings === "function") loadAdvancedSettings(p);
   syncSettingsRoots(p);
   updateSettingsLockState();
-  await loadIntegrationSettings();
 }
 document.addEventListener("click", (e) => {
   const el = e.target.closest("[data-view]");
@@ -3227,12 +3586,23 @@ document.addEventListener("click", (e) => {
 $("#history-search").addEventListener("input", () =>
   renderHistory(appState.overview),
 );
-$("#history-filter").addEventListener("change", () =>
-  renderHistory(appState.overview),
-);
+for (const selector of ["#history-filter", "#history-order"]) {
+  $(selector).addEventListener("change", () => renderHistory(appState.overview));
+}
+$("#history-reset").addEventListener("click", () => {
+  $("#history-search").value = "";
+  $("#history-filter").value = "all";
+  $("#history-order").value = "newest";
+  renderHistory(appState.overview);
+  $("#history-search").focus();
+});
 $("#settings-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const b = $("#settings-save");
+  if (b.disabled) return;
+  $("#settings-form").setAttribute("aria-busy", "true");
+  for (const section of $$("#settings-form .settings-section")) section.inert = true;
+  $("#settings-undo").disabled = true;
   b.disabled = true;
   b.textContent = "Saving…";
   $("#settings-error").textContent = "";
@@ -3284,11 +3654,15 @@ $("#settings-form").addEventListener("submit", async (e) => {
     renderPreferences(p);
     syncSettingsRoots(p);
     await refreshCapabilities();
+    showSettingsChanges(false);
     $("#settings-feedback").textContent = "Settings saved.";
     await syncAfterAction();
   } catch (err) {
     $("#settings-error").textContent = err.message;
   } finally {
+    $("#settings-form").removeAttribute("aria-busy");
+    for (const section of $$("#settings-form .settings-section")) section.inert = false;
+    $("#settings-undo").disabled = false;
     b.textContent = "Save settings";
     updateSettingsLockState();
   }
@@ -3497,6 +3871,12 @@ function loadAdvancedSettings(p) {
           `<label class="field"><span>${escapeHtml(label)}</span><input data-drive-path="${escapeHtml(id)}" value="${escapeHtml(p.drive_paths?.[id] || "")}" placeholder="Use default destination"></label>`,
       )
       .join("");
+  if (!known.size) {
+    const message = document.createElement("p");
+    message.className = "muted";
+    message.textContent = "No drives found. Connect a drive and refresh the drive list in Queue.";
+    $("#drive-settings").append(message);
+  }
   $("#alert-mode").value = localStorage.getItem("openripper-alerts") || "muted";
   updateEngineStatus();
   refreshCapabilities();
@@ -3578,17 +3958,34 @@ $("#theme-toggle")?.addEventListener("click", () => {
   applyTheme(next);
 });
 
-// Activity severity filter
-$$("[data-activity-filter]").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    appState.activityFilter = btn.dataset.activityFilter || "all";
-    $$("[data-activity-filter]").forEach((other) => {
-      const selected = other === btn;
-      other.classList.toggle("selected", selected);
-      other.setAttribute("aria-pressed", String(selected));
-    });
-    renderActivity();
-  });
+function applyActivityFilter(filter) {
+  appState.activityFilter = filter;
+  appState.activityLimit = 30;
+  renderActivity();
+}
+$$("[data-activity-filter]").forEach(button => {
+  button.addEventListener("click", () => applyActivityFilter(button.dataset.activityFilter));
+});
+$("#activity-search").addEventListener("input", () => applyActivityFilter(appState.activityFilter));
+$("#activity-reset").addEventListener("click", () => {
+  $("#activity-search").value = "";
+  applyActivityFilter("all");
+  $("#activity-search").focus();
+});
+$("#activity-more").addEventListener("click", () => {
+  const offset = $("#activity-log").childElementCount;
+  appState.activityLimit = offset + 30;
+  renderActivity();
+  $("#activity-log").children[offset]?.querySelector("button")?.focus();
+});
+$("#activity-pause").addEventListener("click", (event) => {
+  const pause = !appState.pausedActivity;
+  appState.pausedActivity = pause ? [...appState.activityJobs.values()] : null;
+  const button = event.currentTarget;
+  $("span", button).textContent = pause ? "Resume feed" : "Pause feed";
+  $("path", button).setAttribute("d", pause ? "M7 4l12 8-12 8Z" : "M8 5v14M16 5v14");
+  renderActivity();
+  if (!pause) scheduleActivityHydration();
 });
 
 // Backdrop click-to-close for native <dialog> elements

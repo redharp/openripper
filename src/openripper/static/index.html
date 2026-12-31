@@ -20,10 +20,12 @@
     <link rel="stylesheet" href="/assets/styles.css?v=0.8.2" />
     <link rel="stylesheet" href="/assets/player.css?v=0.8.2" />
     <link rel="stylesheet" href="/assets/library.css?v=0.8.2" />
-    <link rel="stylesheet" href="/assets/preferences.css?v=0.8.2" />
-    <link rel="stylesheet" href="/assets/drives.css?v=1" />
-    <link rel="stylesheet" href="/assets/queue.css?v=1" />
-    <script src="/assets/app.js?v=0.8.2" defer></script>
+    <link rel="stylesheet" href="/assets/preferences.css?v=0.8.3" />
+    <link rel="stylesheet" href="/assets/drives.css?v=2" />
+    <link rel="stylesheet" href="/assets/queue.css?v=2" />
+    <link rel="stylesheet" href="/assets/activity.css?v=1" />
+    <link rel="stylesheet" href="/assets/history.css?v=1" />
+    <script src="/assets/app.js?v=0.8.3" defer></script>
     <script src="/assets/episodes.js?v=0.2.1" defer></script>
     <script src="/assets/integrations.js?v=0.2.1" defer></script>
   </head>
@@ -68,161 +70,17 @@
         restart after active rips finish to enable them.
       </p>
       <section id="view-queue" class="view">
-        <h1 class="sr-only">Rip queue</h1>
-        <p id="queue-summary" class="sr-only">Connecting to your ripper…</p>
         <div id="engine-warning" class="notice warning" role="status" hidden>
           UVRIP couldn’t be found. <button class="text-button" data-view="settings" data-section="settings-engine">Check engine settings</button>
         </div>
-        <button class="notice warning" id="storage-alert" data-action="drives" hidden></button>
+        <button class="notice warning" id="storage-alert" data-action="storage" hidden></button>
         <div id="queue">
-          <section id="job-panel" hidden tabindex="-1"
-            aria-labelledby="job-dialog-title"
-          >
-            <div class="job-dialog-shell">
-              <div class="dialog-head">
-                <div>
-                  <h2 id="job-dialog-title">Job details</h2>
-                </div>
-                <button id="detail-review" type="button" class="button button-primary" data-action="review" hidden></button>
-                <button
-                  class="icon-button"
-                  data-action="close-job"
-                  aria-label="Close job details"
-                >
-                  <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
-                    <path
-                      d="m5 5 10 10M15 5 5 15"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="1.8"
-                      stroke-linecap="round"
-                    />
-                  </svg>
-                </button>
-              </div>
-              <div id="job-dialog-body" class="job-dialog-body">
-                <p class="dialog-copy">Loading job…</p>
-              </div>
-            </div>
-          </section>
-          <section id="review-panel" hidden tabindex="-1" aria-labelledby="review-heading">
-            <form id="review-form">
-              <div class="dialog-head">
-                <div id="review-art"></div>
-                <div>
-                  <p class="cue" id="review-source"></p>
-                  <h2 id="review-heading">Name this rip</h2>
-                </div>
-                <button
-                  class="icon-button"
-                  type="button"
-                  data-action="close-review"
-                  aria-label="Close review"
-                >
-                  <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
-                    <path
-                      d="m5 5 10 10M15 5 5 15"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="1.8"
-                      stroke-linecap="round"
-                    />
-                  </svg>
-                </button>
-              </div>
-              <p class="dialog-copy" id="review-description">
-                The rip is saved in staging. Confirm the title and OpenRipper will
-                move it into your library with the folder and file names your media
-                server expects.
-              </p>
-              <input id="review-job-id" type="hidden" />
-              <div class="review-layout">
-                <div class="review-fields">
-                  <div class="type-switch" role="radiogroup" aria-label="Media type">
-                    <label>
-                      <input type="radio" name="media_type" value="movie" checked />
-                      <span>Movie</span>
-                    </label>
-                    <label>
-                      <input type="radio" name="media_type" value="tv" />
-                      <span>TV / Episodes</span>
-                    </label>
-                  </div>
-                  <div class="field-grid">
-                    <label class="field field-wide">
-                      <span>Title</span>
-                      <input id="review-title" name="title" required maxlength="180" />
-                    </label>
-                    <label class="field">
-                      <span>Year</span>
-                      <input
-                        id="review-year"
-                        name="year"
-                        type="number"
-                        min="1888"
-                        max="2200"
-                      />
-                    </label>
-                    <label class="field movie-only">
-                      <span>Edition <i>optional</i></span>
-                      <input
-                        id="review-edition"
-                        name="edition"
-                        placeholder="Director's Cut"
-                        maxlength="120"
-                      />
-                    </label>
-                    <label class="field tv-only">
-                      <span>Season</span>
-                      <input
-                        id="review-season"
-                        name="season"
-                        type="number"
-                        min="0"
-                        value="1"
-                      />
-                    </label>
-                    <input id="review-episode" type="hidden" />
-                  </div>
-                </div>
-                <fieldset class="title-picker">
-                  <legend>Disc titles</legend>
-                  <p class="tv-only">Choose which disc titles to copy. Disc title numbers do not identify episodes — you will match copied files to episodes after ripping.</p>
-                  <div id="review-titles"></div>
-                  <p id="selection-summary" class="field-help" role="status"></p>
-                </fieldset>
-                <section id="episode-matching" hidden aria-label="Episode matching">
-                  <div class="episode-lookup">
-                    <h3>Match to episodes</h3>
-                    <p class="field-help">Use Sonarr’s existing shows, or enter episode details yourself. No files enter the TV folder until you publish.</p>
-                    <div class="episode-search"><label class="field"><span>Find show in Sonarr</span><input id="episode-query" type="search" /></label><button id="episode-search-button" class="button" type="button">Find show</button></div>
-                    <label class="field" id="episode-show-field" hidden><span>Matching shows</span><select id="episode-show"><option value="">Choose a show</option></select></label>
-                    <p id="episode-lookup-status" class="field-help" role="status"></p>
-                  </div>
-                  <div id="episode-files"></div>
-                </section>
-              </div>
-              <div id="review-error" class="form-error" role="alert"></div>
-              <div class="dialog-actions">
-                <button type="button" class="text-button discard" data-action="discard-review">Discard</button>
-                <button class="button button-quiet" type="button" data-action="close-review">
-                  Later
-                </button>
-                <button
-                  id="publish-button"
-                  class="button button-primary"
-                  type="submit"
-                >
-                  Publish to library
-                </button>
-              </div>
-            </form>
-          </section>
-          <div id="feature"><div class="loading-state">Loading your rip queue…</div></div>
           <div class="queue-toolbar">
-            <h2 id="lineup-heading">Queue</h2>
-            <button id="clear-reviews" class="text-button" data-action="clear-reviews" hidden>Clear reviews</button>
-            <button id="storage-button" data-action="drives" aria-controls="drives-panel" aria-expanded="false" hidden>
+            <div class="queue-heading">
+              <h1>Rip queue</h1>
+              <p id="queue-summary">Connecting to your ripper…</p>
+            </div>
+            <button id="storage-button" data-action="storage" aria-controls="storage-panel" aria-expanded="false">
               <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v11H3ZM3 10h18"/></svg>
               <span>Storage</span>
             </button>
@@ -235,61 +93,218 @@
               </select>
               <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
             </label>
-            <button id="drives-button" data-action="drives" aria-controls="drives-panel" aria-expanded="false">
-              <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 14 5 5h14l3 9M4 13h16a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2ZM6 16.5h.2M15 16.5h3"/></svg>
-              Drives <span id="drive-count"></span>
-            </button>
           </div>
-          <section id="drives-panel" hidden aria-labelledby="drives-heading" tabindex="-1">
-            <div class="sidebar">
-              <section>
-                <div class="section-heading">
-                  <h2 id="drives-heading">Drives</h2>
-                  <button id="scan-button" class="text-button" type="button">
-                    <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 5v6h-6M3 19v-6h6M21 11a9 9 0 0 0-16-4M3 13a9 9 0 0 0 16 4"/></svg> Refresh
-                  </button>
-                </div>
+          <section id="start-waiting" hidden aria-labelledby="start-waiting-question">
+            <p id="start-waiting-question" role="status"></p>
+            <button type="button" class="text-button" id="keep-manual">Keep manual</button>
+            <button type="button" class="button button-primary" id="start-waiting-confirm">Start discs</button>
+          </section>
+          <div class="queue-workspace">
+            <div class="source-list">
+              <div class="source-heading">
+                <button id="drives-button" data-action="drives" aria-controls="drives-panel" aria-expanded="true">
+                  <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 14 5 5h14l3 9M4 13h16a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2ZM6 16.5h.2M15 16.5h3"/></svg>
+                  Drives <span id="drive-count"></span><svg class="glyph disclosure" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+                <button id="scan-button" class="text-button" type="button">
+                  <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 5v6h-6M3 19v-6h6M21 11a9 9 0 0 0-16-4M3 13a9 9 0 0 0 16 4"/></svg> Refresh
+                </button>
+              </div>
+              <section id="drives-panel" aria-labelledby="drives-button" tabindex="-1">
                 <p id="drive-summary" class="sr-only">
                   Looking for connected drives…
                 </p>
                 <div id="drive-grid"></div>
                 <button class="text-button" data-view="settings" id="capacity-button" title="Change concurrent rips">Concurrent rips</button>
               </section>
-              <section class="destination">
-                <div class="section-heading">
-                  <h2>Destinations</h2>
-                  <button class="text-button" data-view="settings" data-section="settings-naming">Edit</button>
-                </div>
-                <div class="destination-item">
-                  <div class="destination-head">
-                    <p class="field-help"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"/></svg> Movies</p>
-                    <span id="destination-movies-health" class="storage-health" hidden></span>
+              <div class="source-heading" id="reviews-heading" hidden>
+                <h2 id="lineup-heading">Waiting for review</h2>
+                <button id="clear-reviews" class="text-button" data-action="clear-reviews" hidden>Clear reviews</button>
+              </div>
+              <div id="review-list"></div>
+              <div class="sidebar" id="storage-panel" hidden tabindex="-1">
+                <section class="destination">
+                  <div class="section-heading">
+                    <h2>Destinations</h2>
+                    <button class="text-button" data-view="settings" data-section="settings-naming">Edit</button>
                   </div>
-                  <p id="destination-path" class="path">Loading…</p>
-                  <meter aria-label="Space used for movies" hidden></meter>
-                  <p id="destination-movies-warning" class="storage-warning" hidden></p>
-                </div>
-                <div class="destination-item">
-                  <div class="destination-head">
-                    <p class="field-help"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"/></svg> TV shows</p>
-                    <span id="destination-tv-health" class="storage-health" hidden></span>
+                  <div class="destination-item">
+                    <div class="destination-head">
+                      <p class="field-help"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"/></svg> Movies</p>
+                      <span id="destination-movies-health" class="storage-health" hidden></span>
+                    </div>
+                    <p id="destination-path" class="path">Loading…</p>
+                    <meter aria-label="Space used for movies" hidden></meter>
+                    <p id="destination-movies-warning" class="storage-warning" hidden></p>
                   </div>
-                  <p id="destination-tv-path" class="path">Loading…</p>
-                  <meter aria-label="Space used for tv" hidden></meter>
-                  <p id="destination-tv-warning" class="storage-warning" hidden></p>
-                </div>
-                <details class="output-info">
-                  <summary>After ripping</summary>
-                  <p id="output-description" class="muted"></p>
-                  <p id="eject-description" class="muted"></p>
-                </details>
-              </section>
-              <button class="engine-link" data-view="settings" data-section="settings-engine">
-                <span id="engine-label">UVRIP</span>
-                <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
-              </button>
+                  <div class="destination-item">
+                    <div class="destination-head">
+                      <p class="field-help"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"/></svg> TV shows</p>
+                      <span id="destination-tv-health" class="storage-health" hidden></span>
+                    </div>
+                    <p id="destination-tv-path" class="path">Loading…</p>
+                    <meter aria-label="Space used for tv" hidden></meter>
+                    <p id="destination-tv-warning" class="storage-warning" hidden></p>
+                  </div>
+                  <details class="output-info">
+                    <summary>After ripping</summary>
+                    <p id="output-description" class="muted"></p>
+                    <p id="eject-description" class="muted"></p>
+                  </details>
+                </section>
+                <button class="engine-link" data-view="settings" data-section="settings-engine">
+                  <span id="engine-label">UVRIP</span>
+                  <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+                </button>
+              </div>
             </div>
-          </section>
+            <div id="now-playing" tabindex="-1">
+              <section id="job-panel" hidden tabindex="-1"
+                aria-labelledby="job-dialog-title"
+              >
+                <div class="job-dialog-shell">
+                  <div class="dialog-head">
+                    <div>
+                      <h2 id="job-dialog-title">Job details</h2>
+                    </div>
+                    <button id="detail-review" type="button" class="button button-primary" data-action="review" hidden></button>
+                    <button
+                      class="icon-button"
+                      data-action="close-job"
+                      aria-label="Close job details"
+                    >
+                      <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
+                        <path
+                          d="m5 5 10 10M15 5 5 15"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.8"
+                          stroke-linecap="round"
+                        />
+                      </svg>
+                    </button>
+                  </div>
+                  <div id="job-dialog-body" class="job-dialog-body">
+                    <p class="dialog-copy">Loading job…</p>
+                  </div>
+                </div>
+              </section>
+              <section id="review-panel" hidden tabindex="-1" aria-labelledby="review-heading">
+                <form id="review-form">
+                  <div class="dialog-head">
+                    <div id="review-art"></div>
+                    <div>
+                      <p class="cue" id="review-source"></p>
+                      <h2 id="review-heading">Name this rip</h2>
+                    </div>
+                    <button
+                      class="icon-button"
+                      type="button"
+                      data-action="close-review"
+                      aria-label="Close review"
+                    >
+                      <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
+                        <path
+                          d="m5 5 10 10M15 5 5 15"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.8"
+                          stroke-linecap="round"
+                        />
+                      </svg>
+                    </button>
+                  </div>
+                  <p class="dialog-copy" id="review-description">
+                    The rip is saved in staging. Confirm the title and OpenRipper will
+                    move it into your library with the folder and file names your media
+                    server expects.
+                  </p>
+                  <input id="review-job-id" type="hidden" />
+                  <div class="review-layout">
+                    <div class="review-fields">
+                      <div class="type-switch" role="radiogroup" aria-label="Media type">
+                        <label>
+                          <input type="radio" name="media_type" value="movie" checked />
+                          <span>Movie</span>
+                        </label>
+                        <label>
+                          <input type="radio" name="media_type" value="tv" />
+                          <span>TV / Episodes</span>
+                        </label>
+                      </div>
+                      <div class="field-grid">
+                        <label class="field field-wide">
+                          <span>Title</span>
+                          <input id="review-title" name="title" required maxlength="180" />
+                        </label>
+                        <label class="field">
+                          <span>Year</span>
+                          <input
+                            id="review-year"
+                            name="year"
+                            type="number"
+                            min="1888"
+                            max="2200"
+                          />
+                        </label>
+                        <label class="field movie-only">
+                          <span>Edition <i>optional</i></span>
+                          <input
+                            id="review-edition"
+                            name="edition"
+                            placeholder="Director's Cut"
+                            maxlength="120"
+                          />
+                        </label>
+                        <label class="field tv-only">
+                          <span>Season</span>
+                          <input
+                            id="review-season"
+                            name="season"
+                            type="number"
+                            min="0"
+                            value="1"
+                          />
+                        </label>
+                        <input id="review-episode" type="hidden" />
+                      </div>
+                    </div>
+                    <fieldset class="title-picker">
+                      <legend>Disc titles</legend>
+                      <p class="tv-only">Choose which disc titles to copy. Disc title numbers do not identify episodes — you will match copied files to episodes after ripping.</p>
+                      <div id="review-titles"></div>
+                      <p id="selection-summary" class="field-help" role="status"></p>
+                    </fieldset>
+                    <section id="episode-matching" hidden aria-label="Episode matching">
+                      <div class="episode-lookup">
+                        <h3>Match to episodes</h3>
+                        <p class="field-help">Use Sonarr’s existing shows, or enter episode details yourself. No files enter the TV folder until you publish.</p>
+                        <div class="episode-search"><label class="field"><span>Find show in Sonarr</span><input id="episode-query" type="search" /></label><button id="episode-search-button" class="button" type="button">Find show</button></div>
+                        <label class="field" id="episode-show-field" hidden><span>Matching shows</span><select id="episode-show"><option value="">Choose a show</option></select></label>
+                        <p id="episode-lookup-status" class="field-help" role="status"></p>
+                      </div>
+                      <div id="episode-files"></div>
+                    </section>
+                  </div>
+                  <div id="review-error" class="form-error" role="alert"></div>
+                  <div class="dialog-actions">
+                    <button type="button" class="text-button discard" data-action="discard-review">Discard</button>
+                    <button class="button button-quiet" type="button" data-action="close-review">
+                      Later
+                    </button>
+                    <button
+                      id="publish-button"
+                      class="button button-primary"
+                      type="submit"
+                    >
+                      Publish to library
+                    </button>
+                  </div>
+                </form>
+              </section>
+              <div id="feature"><div class="loading-state">Loading your rip queue…</div></div>
+            </div>
+          </div>
           <div id="lineup"></div>
         </div>
         <section id="attention-section" class="attention-section" hidden>
@@ -320,63 +335,79 @@
       </section>
       <section id="view-history" class="view" hidden>
         <div class="page-heading">
-          <div>
+          <div class="history-title">
             <h1>Rip history</h1>
-            <p>Completed outputs, failed attempts, and cancelled jobs.</p>
+            <span id="history-count" role="status" aria-atomic="true"></span>
           </div>
-          <div class="job-actions">
-            <span id="history-count" class="muted">Last 50 jobs</span>
-            <button class="mini-button" data-action="clear-terminal" hidden>Clear failed &amp; cancelled</button>
-          </div>
+          <button class="text-button" data-action="clear-terminal" hidden>
+            <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/>
+            </svg>
+            Clear failed &amp; cancelled
+          </button>
         </div>
-        <div class="filter-bar">
-          <label class="field"
-            ><span class="sr-only">Search history</span
-            ><input
-              id="history-search"
-              type="search"
-              placeholder="Search by disc or title" /></label
-          ><label class="field"
-            ><span class="sr-only">Filter history status</span
-            ><select id="history-filter">
+        <div class="history-tools" role="search" aria-label="Rip history">
+          <label class="history-search-field">
+            <span class="sr-only">Search by title, disc, year, folder or error</span>
+            <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/>
+            </svg>
+            <input id="history-search" type="search" placeholder="Search titles, discs or folders" />
+          </label>
+          <label>
+            <span class="sr-only">Filter history status</span>
+            <select id="history-filter">
               <option value="all">All statuses</option>
               <option value="complete">Completed</option>
+              <option value="needs_review">Needs review</option>
               <option value="failed">Failed</option>
               <option value="cancelled">Cancelled</option>
-              <option value="needs_review">Needs review</option>
-            </select></label
-          >
+            </select>
+          </label>
+          <label>
+            <span class="sr-only">Sort history</span>
+            <select id="history-order">
+              <option value="newest">Newest first</option>
+              <option value="oldest">Oldest first</option>
+              <option value="title">Title A–Z</option>
+            </select>
+          </label>
+          <button id="history-reset" type="button" class="text-button" hidden>Reset filters</button>
         </div>
-        <div class="history-table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Disc / title</th>
-                <th>Status</th>
-                <th>Output / reason</th>
-                <th>Finished</th>
-                <th><span class="sr-only">Actions</span></th>
-              </tr>
-            </thead>
-            <tbody id="history-body"></tbody>
-          </table>
-        </div>
+        <table class="history-list" aria-label="Recent rips">
+          <thead class="sr-only">
+            <tr><th>Title and disc</th><th>Outcome</th><th>Time</th><th>Actions</th></tr>
+          </thead>
+          <tbody id="history-body"></tbody>
+        </table>
       </section>
       <section id="view-activity" class="view" hidden>
         <div class="page-heading">
           <div>
             <h1>Activity</h1>
-            <p id="activity-note">Recent job events</p>
+            <p id="activity-note" role="status">Loading recent activity…</p>
           </div>
-          <div class="activity-filters" role="group" aria-label="Filter activity severity">
-            <button class="activity-filter-btn selected" type="button" data-activity-filter="all" aria-pressed="true">All</button>
-            <button class="activity-filter-btn" type="button" data-activity-filter="warning" aria-pressed="false">Warnings</button>
-            <button class="activity-filter-btn" type="button" data-activity-filter="error" aria-pressed="false">Errors</button>
-          </div>
+          <button class="mini-button" id="activity-pause" type="button" aria-controls="activity-log">
+            <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>
+            <span>Pause feed</span>
+          </button>
         </div>
-        <ol id="activity-log" class="activity-log">
-          <li class="activity-empty">Loading recent activity…</li>
-        </ol>
+        <div class="activity-toolbar">
+          <div class="activity-filters" role="group" aria-label="Filter activity severity">
+            <button class="activity-filter-btn selected" type="button" data-activity-filter="all" aria-pressed="true">All <span></span></button>
+            <button class="activity-filter-btn" type="button" data-activity-filter="warning" aria-pressed="false">Warnings <span></span></button>
+            <button class="activity-filter-btn" type="button" data-activity-filter="error" aria-pressed="false">Errors <span></span></button>
+          </div>
+          <label class="activity-search">
+            <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>
+            </svg>
+            <input type="search" id="activity-search" placeholder="Search titles or events" aria-label="Search titles or events" />
+          </label>
+        </div>
+        <ol id="activity-log" class="activity-log" aria-label="Recent events, newest first"></ol>
+        <button type="button" id="activity-reset" class="text-button" hidden>Clear filters</button>
+        <button type="button" id="activity-more" class="text-button" hidden>Show more events</button>
       </section>
       <section id="view-settings" class="view settings-view" hidden>
         <div class="page-heading">
@@ -385,18 +416,44 @@
           </div>
         </div>
         <nav class="settings-nav" aria-label="Settings sections">
-          <a href="#settings-queue">Queue &amp; automation</a
-          ><a href="#settings-engine">UVRIP engine</a
-          ><a href="#settings-files">Files &amp; titles</a
-          ><a href="#settings-naming">Folders &amp; naming</a
-          ><a href="#settings-drives">Drive destinations</a
-          ><a href="#settings-content">Disc content</a
-          ><a href="#settings-artwork">Artwork</a
-          ><a href="#settings-handbrake">HandBrake</a
-          ><a href="#settings-alerts">Alerts</a
-          ><a href="#settings-integrations">Sonarr &amp; Radarr</a
-          ><a href="#settings-media-servers">Media servers</a
-          ><a href="#settings-notifications">Notifications</a>
+          <div class="settings-tools">
+            <label class="settings-search">
+              <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+              <input id="settings-search" type="search" placeholder="Find a setting"
+                aria-label="Search settings" aria-controls="settings-results" autocomplete="off" spellcheck="false" />
+            </label>
+            <button id="settings-menu" type="button" aria-expanded="false" aria-controls="settings-groups">
+              Sections
+              <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+          </div>
+          <div id="settings-groups">
+            <div class="settings-group">
+              <h2>Ripping</h2>
+              <a href="#settings-queue"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M3 12h11M3 19h9m5-7 5 4-5 4Z"/></svg>Queue &amp; automation</a>
+              <a href="#settings-engine"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="m16 8 2-2"/></svg>UVRIP engine</a>
+              <a href="#settings-content"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h5m4 0h7M4 12h11m4 0h1M4 18h2m4 0h10"/><circle cx="11" cy="6" r="2"/><circle cx="17" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg>Disc content</a>
+              <a href="#settings-handbrake"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m10 9 5 3-5 3Z"/></svg>HandBrake</a>
+            </div>
+            <div class="settings-group">
+              <h2>Library</h2>
+              <a href="#settings-files"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v5h5M9 13h6m-6 4h4"/></svg>Files &amp; titles</a>
+              <a href="#settings-naming"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Zm0 4h18"/></svg>Folders &amp; naming</a>
+              <a href="#settings-drives"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m3 13 3-8h12l3 8M6 16h.2M14 16h4"/><rect x="3" y="13" width="18" height="6" rx="2"/></svg>Drive destinations</a>
+              <a href="#settings-artwork"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m3 17 5-5 4 4 4-5 5 5"/><circle cx="14" cy="8" r="1"/></svg>Artwork</a>
+            </div>
+            <div class="settings-group">
+              <h2>Connections &amp; alerts</h2>
+              <a href="#settings-integrations"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 15 6-6m-4 8-2 2a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m0-2 2-2a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0"/></svg>Sonarr &amp; Radarr</a>
+              <a href="#settings-media-servers"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.2M7 17h.2"/></svg>Media servers</a>
+              <a href="#settings-notifications"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10a7 7 0 1 1 14 0v3l2 4H3l2-4Zm5 10q2 2 4 0"/></svg>Notifications</a>
+              <a href="#settings-alerts"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 9h4l5-5v16l-5-5H3Zm13-1a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></svg>Browser alerts</a>
+            </div>
+          </div>
+          <div id="settings-results" hidden>
+            <p id="settings-matches" role="status"></p>
+            <div id="settings-hits"></div>
+          </div>
         </nav>
         <form id="settings-form">
           <div id="settings-lock-banner" hidden>
@@ -406,59 +463,45 @@
           <section class="settings-section" id="settings-queue">
             <div>
               <h2>Queue &amp; automation</h2>
-              <p>
-                Scans and rips share rip slots. Post-rip HandBrake encodes run
-                in their own queue so drives stay free for the next disc.
-              </p>
+              <p>Choose when to start a disc and how many jobs can run at once.</p>
             </div>
-            <div class="settings-fields">
-              <label class="field"
-                ><span>Concurrent rips</span
-                ><input
-                  id="settings-slots"
-                  type="number"
-                  min="1"
-                  max="16"
-                  required
-                  aria-describedby="slots-help"
-              /></label>
-              <p id="slots-help" class="field-help">
-                Increase to start more waiting discs. Lowering the limit lets
-                existing jobs finish.
-              </p>
-              <label class="field"
-                ><span>Concurrent encodes</span
-                ><input
-                  id="settings-encode-slots"
-                  type="number"
-                  min="1"
-                  max="8"
-                  required
-                  aria-describedby="encode-slots-help"
-              /></label>
-              <p id="encode-slots-help" class="field-help">
-                Maximum HandBrake jobs encoding at the same time. Can be changed
-                while rips or encodes are active.
-              </p>
-              <label class="check-field"
-                ><input id="settings-auto" type="checkbox" /> Scan discs automatically on insertion</label
-              >
-              <p class="field-help">
-                Turning this off stops new automatic jobs. Jobs already in the
-                queue continue. Turning it on starts discs waiting in the drives.
-              </p>
-              <label class="check-field"
-                ><input
-                  id="cfg-review_before_rip"
-                  data-setting="review_before_rip"
-                  type="checkbox"
-                />
-                Review titles before every rip</label
-              >
-              <p class="field-help">
-                Leave this off to rip confident matches automatically. Duplicates
-                and uncertain selections still wait for you.
-              </p>
+            <div class="queue-options">
+              <h3>When you insert a disc</h3>
+              <label class="queue-option">
+                <span>Scan automatically
+                  <small>Turning this on starts waiting discs. Turning it off lets active jobs finish.</small>
+                </span>
+                <input id="settings-auto" type="checkbox" />
+              </label>
+              <label class="queue-option">
+                <span>Review titles before every rip
+                  <small>Leave this off to skip review for confident matches.</small>
+                </span>
+                <input id="cfg-review_before_rip" data-setting="review_before_rip" type="checkbox" />
+              </label>
+            </div>
+            <div class="queue-options">
+              <h3>Queue limits</h3>
+              <div class="queue-option">
+                <label for="settings-slots">Concurrent rips
+                  <small id="slots-help">Scans and rips share these slots. Reducing the limit lets active jobs finish.</small>
+                </label>
+                <div class="stepper">
+                  <button type="button" data-step="-1" aria-label="Decrease concurrent rips">−</button>
+                  <input id="settings-slots" type="number" min="1" max="16" required aria-describedby="slots-help" />
+                  <button type="button" data-step="1" aria-label="Increase concurrent rips">+</button>
+                </div>
+              </div>
+              <div class="queue-option">
+                <label for="settings-encode-slots">Concurrent encodes
+                  <small id="encode-slots-help">HandBrake runs in a separate queue, leaving drives free for the next disc.</small>
+                </label>
+                <div class="stepper">
+                  <button type="button" data-step="-1" aria-label="Decrease concurrent encodes">−</button>
+                  <input id="settings-encode-slots" type="number" min="1" max="8" required aria-describedby="encode-slots-help" />
+                  <button type="button" data-step="1" aria-label="Increase concurrent encodes">+</button>
+                </div>
+              </div>
             </div>
           </section>
           <section class="settings-section" id="settings-engine">
@@ -814,7 +857,7 @@
           </section>
           <section class="settings-section" id="settings-alerts">
             <div>
-              <h2>Alerts</h2>
+              <h2>Browser alerts</h2>
               <p>
                 Applies to this browser while the dashboard is open. These
                 preferences are saved on this device.
@@ -845,7 +888,9 @@
               type="submit"
             >
               Save settings</button
-            ><span id="settings-feedback" role="status"></span>
+            >
+            <button id="settings-undo" type="button" class="text-button" hidden>Undo changes</button>
+            <span id="settings-feedback" role="status"></span>
           </div>
         </form>
         <section class="settings-section" id="settings-integrations">

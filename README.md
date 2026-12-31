@@ -15,7 +15,7 @@ or TV library. Anything uncertain waits for your review.
 
 ## When you insert a disc
 
-Choose a mode beside **Drives** in the queue.
+Choose a mode at the top of the queue.
 
 - **Auto-rip** scans and starts confident selections automatically.
 - **Preview every disc** scans automatically and lets you choose titles before ripping.

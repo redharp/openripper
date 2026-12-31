@@ -54,6 +54,8 @@ def main() -> None:
             "player.css",
             "drives.css",
             "queue.css",
+            "history.css",
+            "activity.css",
             "preferences.css",
             "library.css",
             "showcase.webp",

@@ -6,7 +6,7 @@ comes from a local Docker build running the public UVRIP executable.
 
 ## Rip queue
 
-Select a second film to follow its progress. Both drives keep working.
+Select any drive to follow its progress. Other drives keep working.
 Select the large disc or **Details** to inspect the current title and output path.
 
 ![Afterlight in focus with two other Blu-rays in the queue](screenshots/rip-queue.jpg)
@@ -15,7 +15,7 @@ Select the large disc or **Details** to inspect the current title and output pat
 
 ## Choose titles in the queue
 
-Open **Drives** to see the disc and controls for each drive. When a scan needs
+The drive list shows each disc and its controls. When a scan needs
 your input, the title picker opens in the queue. Select **Later** to keep your
 draft in this tab while you work on another disc.
 
@@ -26,12 +26,16 @@ These simulated discs paused in **Preview every disc**. Switching back to
 
 [Review on a phone](screenshots/inline-phone.png)
 
-## Before inserting a disc
+## History and Activity
 
-The metallic disc also appears when artwork is unavailable. **Drives** opens
-hardware details, tray controls and destination storage.
+Search the latest 50 jobs by title, disc, folder or outcome.
 
-![A connected drive awaiting a Blu-ray](screenshots/ready.png)
+![History organized by day](screenshots/history.png)
+
+Pause the feed to inspect a warning while the queue keeps running. Events
+come from active jobs and the eight most recent jobs in History.
+
+![Activity timeline with searchable events](screenshots/activity.png)
 
 ## Discard without publishing
 
@@ -49,8 +53,8 @@ result confirms OpenRipper can read its responses.
 
 ## Queue settings
 
-Set independent limits for ripping and encoding. Disabling automatic starts
-leaves running jobs alone.
+Find a setting by name or folder. Set independent limits for ripping and
+encoding. Disabling automatic starts leaves running jobs alone.
 
 ![Queue automation settings](screenshots/settings.jpg)
 

@@ -17,22 +17,10 @@
   cursor: pointer;
 }
 #automation-status option { color: var(--ink); background: var(--surface); }
-#automation-status:hover, #drives-button[aria-expanded=true] { color: var(--accent-ink); }
+#automation-status:hover { color: var(--accent-ink); }
 .queue-toolbar { flex-wrap: wrap; row-gap: 4px; }
 #drives-panel, #review-panel, #job-panel { scroll-margin-top: 20px; }
 #drives-panel:focus, #review-panel:focus, #job-panel:focus { outline: none; }
-#drives-panel { scroll-margin-top: 86px; border-block: 1px solid var(--line); margin-bottom: 16px; }
-#drives-panel .sidebar {
-  display: grid;
-  grid-template-columns: minmax(0, 2.25fr) minmax(250px, 1fr);
-  column-gap: 4%;
-  margin: 0;
-}
-#drives-panel .sidebar section { border: 0; border-radius: 0; background: none; margin: 0; padding: 22px 0 12px; }
-#drives-panel .sidebar section:first-child { grid-row: span 2; }
-#drives-panel .engine-link { padding: 8px 0 16px; margin: 0; }
-#drives-panel .destination-item { margin-top: 12px; }
-#drives-panel .output-info { margin-top: 12px; }
 #review-panel { padding-top: clamp(8px, 2vw, 28px); }
 #review-panel .dialog-head { align-items: center; justify-content: flex-start; margin-bottom: 14px; }
 #review-art .sleeve { width: clamp(56px, 7vw, 84px); }
@@ -95,4 +83,133 @@
   #review-art .sleeve { width: 48px; }
   #review-form > .dialog-actions { font-size: .85rem; gap: 5px; }
   #review-form .discard { padding-inline: 0; }
+}
+
+/* The drive list stays in place while the selected disc changes. */
+.queue-toolbar {
+  border: 0;
+  padding: 24px 0 28px;
+  gap: 10px 26px;
+}
+.queue-heading { margin-right: auto; }
+.queue-heading h1 { color: var(--ink); font-size: clamp(2.15rem, 3.3vw, 3rem); font-weight: 580; letter-spacing: -.055em; line-height: 1.2; }
+#queue-summary { margin: 6px 0 0; color: var(--muted); font-size: .98rem; }
+#storage-button { margin: 0; flex-basis: auto; font-size: .93rem; }
+#storage-button[aria-expanded=true] { color: var(--accent-ink); }
+.automation { background: var(--surface-subtle); border-radius: 24px; }
+.automation svg:first-child { left: 15px; }
+.automation svg:last-child { right: 14px; }
+#automation-status { font-size: .94rem; padding-inline: 40px 36px; border-radius: inherit; }
+.queue-workspace {
+  display: grid;
+  grid-template-columns: minmax(320px, 33%) minmax(0, 1fr);
+  gap: 4%;
+  border-block: 1px solid var(--line);
+}
+.source-list { padding: 24px 0; }
+#now-playing {
+  border-left: 1px solid var(--line);
+  padding-left: 6%;
+  min-width: 0;
+  position: relative;
+  scroll-margin-top: 16px;
+  outline: none;
+}
+#now-playing:has(#job-panel:not([hidden])) :is(#feature,#review-panel) { display: none; }
+#now-playing .feature {
+  grid-template-columns: 1fr;
+  padding: 32px 0;
+  gap: 22px;
+  text-align: center;
+  min-height: 460px;
+  justify-items: center;
+  border: 0;
+}
+#now-playing .feature .sleeve {
+  grid-row: 1;
+  width: clamp(170px, 28vh, 270px);
+  min-width: 0;
+}
+#now-playing .feature .sleeve::before { inset: -28% -64%; opacity: .92; }
+#now-playing .feature :is(.cue, .film-meta,.job-actions) { justify-content: center; }
+#now-playing .feature .film-title { margin: 10px 0; font-size: clamp(2.4rem,4vw,3.65rem); }
+#now-playing .feature .film-title.long { font-size: clamp(2rem,3.2vw,2.85rem); }
+#now-playing .feature .film-title.very-long { font-size: 2rem; }
+#now-playing .film-meta { font-size: 1rem; }
+#now-playing .idle-hint { margin: 12px auto; max-width: 42ch; font-size: 1rem; }
+#now-playing .idle .pill { margin-top: 12px; }
+#now-playing .progress-summary:not(:empty) { margin-top: 22px; }
+#now-playing .feature .job-actions { margin-top: 22px; flex-wrap: wrap; }
+#now-playing .feature.pending-row .field { text-align: left; }
+#now-playing #review-panel { padding: 32px 0 8px; }
+#now-playing .review-layout { grid-template-columns: 100%; gap: 24px; }
+#now-playing .review-fields .field-grid { grid-template-columns: 1.6fr 85px 1fr; gap: 12px; }
+#now-playing .field-wide { grid-column: auto; }
+#now-playing .type-switch { margin-bottom: 12px; }
+#now-playing #review-art .sleeve { width: 68px; }
+#now-playing #review-heading { font-size: clamp(1.8rem,3.2vw,2.38rem); }
+#now-playing #review-description { margin-bottom: 22px; }
+#review-form > .dialog-actions { padding-top: 14px; }
+#now-playing #job-panel { margin: 24px 0; }
+#job-panel .dialog-head { gap: 10px; }
+#job-panel .detail-stats { gap: 14px; }
+#job-panel .detail-stats strong { overflow-wrap: anywhere; }
+#now-playing #job-panel .detail-stats { grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); }
+#review-list .mini-button, #review-list .button { border-radius: 0; }
+@media(min-width: 761px) {
+  #now-playing #feature { position: sticky; top: 0; }
+
+  .queue-workspace:has(#drives-panel[hidden]) .source-list { align-self: start; }
+}
+@media(max-width: 1030px) {
+  #now-playing .review-fields .field-grid { grid-template-columns: minmax(90px,.6fr) minmax(0,1.4fr); }
+  #now-playing .field-wide { grid-column: 1/-1; }
+}
+@media(max-width: 760px) {
+  .queue-workspace { grid-template-columns: minmax(0,1fr); gap: 0; }
+  .queue-toolbar { padding-block: 18px; gap: 6px 14px; }
+  .queue-heading { width: 100%; margin-bottom: 6px; display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 15px; }
+  #queue-summary { font-size: .9rem; }
+  .source-list { padding: 9px 0; }
+  .source-heading { margin-bottom: 4px; }
+  #now-playing { padding: 0; border: 0; border-top: 1px solid var(--line); }
+  #now-playing .feature { min-height: 0; padding: 23px 0 28px; gap: 22px; }
+  #now-playing .feature .sleeve { width: min(38vw, 170px); }
+  #now-playing #review-panel { padding-top: 22px; }
+  #now-playing #review-art .sleeve { width: 52px; }
+  #now-playing #review-heading { font-size: 1.65rem; }
+  .automation { margin-left: auto; }
+  #automation-status { font-size: .87rem; padding-inline: 32px 26px; min-height: 38px; }
+  .automation svg:first-child { left: 10px; }
+  .automation svg:last-child { right: 9px; }
+  #storage-button { font-size: .85rem; }
+}
+@media(max-width: 360px) {
+  #now-playing #review-art .sleeve { width: 42px; }
+  .queue-toolbar { gap: 6px; }
+  #storage-button svg { display: none; }
+}
+
+#start-waiting {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 16px 18px;
+  border-radius: var(--radius);
+  gap: 10px 20px;
+  margin-bottom: 20px;
+  background: var(--surface-subtle);
+}
+#start-waiting > p { flex: 1 1 280px; }
+#start-waiting .button { border-radius: var(--radius-pill); }
+#reviews-heading:has(h2[hidden]) { margin-top: 0; }
+#reviews-heading #clear-reviews { flex-basis: auto; padding-inline: 0; }
+#now-playing .duplicate-row { flex-wrap: wrap; }
+#now-playing .film-row:not(.job-row) { display: flex; flex-wrap: wrap; }
+#now-playing .film-row:not(.job-row) .sleeve { width: 58px; }
+#now-playing .film-row:not(.job-row) .job-actions { flex-wrap: wrap; }
+@media (max-width: 760px) {
+  #review-form > .dialog-actions { position: static; }
+  #now-playing #review-panel { scroll-margin-top: 12px; }
+  #reviews-heading:has(h2[hidden]) { display: inline-flex; margin: 0; }
 }

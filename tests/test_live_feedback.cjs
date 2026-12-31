@@ -444,6 +444,15 @@ assert.equal(wsCtx.reviewAction(scanned), "Choose titles");
 assert.equal(wsCtx.reviewAction({...scanned, has_ripped_files: true}), "Match episodes");
 assert.equal(wsCtx.reviewAction({...scanned, has_ripped_files: true, media_type: "movie"}), "Review & publish");
 assert.equal(wsCtx.reviewAction({titles: [{ripped_path: "/staging/movie.mkv"}]}), "Review & publish");
+// An ejected disc may still be waiting for a title or a library name.
+vm.runInContext(source.slice(source.indexOf("function driveJob("), source.indexOf("function updateDriveProgress(")), wsCtx);
+const tray = {id: "drive-1", disc_name: "NEW"};
+const held = {drive_id: "drive-1", status: "needs_review", disc_name: "OLD"};
+const inserted = {drive_id: "drive-1", status: "awaiting_start", disc_name: "NEW"};
+assert.equal(wsCtx.driveJob(tray, [held]), undefined);
+assert.equal(wsCtx.driveJob(tray, [held, inserted]), inserted);
+assert.equal(wsCtx.driveJob({...tray, disc_name: "OLD"}, [held]), held);
+assert.equal(wsCtx.driveJob({...tray, id: "drive-2"}, [inserted]), undefined);
 wsCtx.appState.detailJobId = "rip-1";
 wsCtx.appState.overview.active_jobs[0].status = "ripping";
 wsCtx.appState.overview.active_jobs[0].telemetry = {
