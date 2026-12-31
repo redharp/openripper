@@ -1,25 +1,29 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import re
 import shutil
+import tarfile
 import tempfile
+import zipfile
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
-from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+import httpx
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 from sqlalchemy.exc import IntegrityError
 
-from . import __version__
+from . import __version__, engine_upload
 from .arr import PROVIDERS, ArrClient, ArrConfig, ArrError
 from .artwork import dashboard_thumbnail_path, poster_path, published_videos, thumbnail_path
 from .config import Settings, uvrip_mock_enabled
@@ -670,11 +674,141 @@ def create_app(
             "ripper_backend": settings.active_backend,
             "engine_available": available,
             "engine_command": engine_cmd,
+            "engine_target": engine_upload.host_target(),
+            "engine_override": engine_upload.engine_override(),
+            "engine_upload_limit": engine_upload.MAX_UPLOAD,
+            "engine_release": await asyncio.to_thread(engine_upload.known_release, engine_cmd),
+            "engine_uploaded": Path(engine_cmd).parent.parent
+            == engine_upload.engine_directory(settings.preferences_path),
             "drive_init_supported": available
             and bool(getattr(service.backend, "supports_drive_init", False)),
             "verify_mkv_supported": available
             and callable(getattr(service.backend, "verify_mkv", None)),
         }
+
+    engine_update = asyncio.Lock()
+
+    def check_engine_idle() -> None:
+        if engine_upload.engine_override():
+            raise HTTPException(409, "OPENRIPPER_ENGINE_COMMAND controls this server’s engine.")
+        if database.fetchone(
+            "SELECT id FROM jobs WHERE status IN "
+            "('scanning','queued','ripping','publishing','needs_review',"
+            "'encoding_queued','encoding') LIMIT 1"
+        ):
+            raise HTTPException(409, "Finish active jobs and reviews before changing UVRIP.")
+
+    async def activate_engine(
+        command: str, staged: Path | None = None, digest: str = ""
+    ) -> dict[str, Any]:
+        previous = settings.engine_command
+        updated = replace(settings, engine_command=command)
+        probe = UVRIPBackend(str(staged) if staged else updated.resolved_engine_command(), updated)
+        try:
+            async with asyncio.timeout(10):
+                titles = await probe.scan_disc("mock://")
+        except TimeoutError as exc:
+            raise HTTPException(504, "The UVRIP test scan timed out.") from exc
+        except RipperError as exc:
+            raise HTTPException(422, f"UVRIP test failed. {exc}") from exc
+        async with service._poll_lock:
+            check_engine_idle()
+            if previous != settings.engine_command:
+                raise HTTPException(409, "The engine path changed during verification. Try again.")
+            updated = replace(settings, engine_command=command)
+            target = Path(command)
+            installed = False
+            try:
+                if staged:
+                    if target.parent.is_symlink() or target.is_symlink():
+                        raise HTTPException(409, "The engine destination must not be a link.")
+                    target.parent.mkdir(mode=0o700, exist_ok=True)
+                    if target.exists():
+                        with target.open("rb") as current:
+                            if hashlib.file_digest(current, "sha256").hexdigest() != digest:
+                                raise HTTPException(409, "The installed copy was modified.")
+                    else:
+                        staged.replace(target)
+                        installed = True
+                persist_settings(updated)
+            except OSError as exc:
+                if installed:
+                    target.unlink(missing_ok=True)
+                raise HTTPException(422, "Check write access to UVRIP settings.") from exc
+            settings.engine_command = command
+            if not custom_backend and not settings.simulate:
+                service.backend = create_ripper_backend(settings)
+                service._compatibility_checked.clear()
+        return {"engine_command": command, "titles": len(titles), "sha256": digest}
+
+    @app.post("/api/engine/upload")
+    async def upload_engine(request: Request, check_latest: bool = False):
+        if request.headers.get("content-type") != "application/octet-stream":
+            raise HTTPException(415, "Choose an extracted UVRIP executable.")
+        if engine_update.locked():
+            raise HTTPException(409, "An engine update is already in progress.")
+        async with engine_update:
+            check_engine_idle()
+            data = bytearray()
+            async for chunk in request.stream():
+                if len(data) + len(chunk) > engine_upload.MAX_UPLOAD:
+                    raise HTTPException(413, "The UVRIP executable exceeds 32 MiB.")
+                data.extend(chunk)
+            if not data:
+                raise HTTPException(422, "The selected file is empty.")
+            if data.startswith((b"PK\x03\x04", b"\x1f\x8b")):
+                raise HTTPException(422, "Extract the archive and choose the UVRIP executable.")
+            digest = hashlib.sha256(data).hexdigest()
+            try:
+                build = engine_upload.approved_build(settings.preferences_path, digest)
+            except (OSError, UnicodeError) as exc:
+                raise HTTPException(422, "Cannot read uvrip-trusted.sha256.") from exc
+            if not build and check_latest:
+                try:
+                    async with asyncio.timeout(35):
+                        build = await engine_upload.latest_build(digest)
+                except (
+                    TimeoutError,
+                    httpx.HTTPError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    OSError,
+                    EOFError,
+                    tarfile.TarError,
+                    zipfile.BadZipFile,
+                ) as exc:
+                    raise HTTPException(502, "Could not verify the latest GitHub release.") from exc
+            if not build:
+                raise HTTPException(
+                    422,
+                    f"Unrecognized build for {engine_upload.host_target()}. "
+                    f"Use an official release or a server-approved SHA-256. File SHA-256: {digest}",
+                )
+            folder = engine_upload.engine_directory(settings.preferences_path)
+            try:
+                if folder.is_symlink():
+                    raise HTTPException(409, "The engine directory must not be a link.")
+                folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=folder) as temp:
+                    staged = Path(temp) / engine_upload.EXECUTABLE
+                    staged.write_bytes(data)
+                    staged.chmod(0o700)
+                    command = str(folder / digest / engine_upload.EXECUTABLE)
+                    result = await activate_engine(command, staged, digest)
+            except OSError as exc:
+                raise HTTPException(422, "Cannot write to the engine directory.") from exc
+            return {**result, "build": build}
+
+    @app.post("/api/engine/default")
+    async def restore_engine(request: Request):
+        if request.headers.get("content-type") != "application/json":
+            raise HTTPException(415, "Expected JSON.")
+        if engine_update.locked():
+            raise HTTPException(409, "An engine update is already in progress.")
+        async with engine_update:
+            check_engine_idle()
+            return await activate_engine("")
 
     @app.post("/api/engine/test")
     async def test_engine() -> dict[str, int]:

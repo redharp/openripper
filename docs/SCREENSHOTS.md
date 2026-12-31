@@ -44,10 +44,12 @@ stay on disk unless you explicitly choose to delete them.
 
 ![Select reviews to discard](screenshots/discard.png)
 
-## Check UVRIP
+## Update and test UVRIP
 
 **Test UVRIP** asks the configured executable to scan a simulated disc. The
-result confirms OpenRipper can read its responses.
+result confirms OpenRipper can read its responses. You can also
+[upload a verified executable](UVRIP-PACKAGING.md#upload-an-executable)
+and switch back to the default engine from the same screen.
 
 ![UVRIP reported three titles from its test disc](screenshots/uvrip.png)
 

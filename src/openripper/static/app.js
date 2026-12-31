@@ -3218,7 +3218,8 @@ function updateSettingsLockState(data = appState.overview) {
     $("#settings-encode-slots").disabled = p.max_concurrent_encodes == null;
   if ($("#settings-min-free-gb"))
     $("#settings-min-free-gb").disabled = p.min_free_gb == null;
-  $("#settings-save").disabled = $("#settings-form").hasAttribute("aria-busy") || (busy && p.max_concurrent_rips == null);
+  engineFileControls();
+  $("#settings-save").disabled = $("#settings-form").hasAttribute("aria-busy") || $("#engine-install").hasAttribute("aria-busy") || (busy && p.max_concurrent_rips == null);
   updateQueueLimits();
   $$(".advanced-protected").forEach((el) => (el.disabled = busy || !supported));
 }
@@ -3492,7 +3493,7 @@ function showSettingsChanges(changed) {
   $("#settings-error").textContent = "";
 }
 $("#settings-form").addEventListener("input", event => {
-  if (event.target.id === "alert-mode") return;
+  if (event.target.id === "alert-mode" || event.target.closest("#engine-install")) return;
   showSettingsChanges(true);
   updateQueueLimits();
 });
@@ -3740,7 +3741,81 @@ async function loadHandbrakePresets() {
   }
 }
 
+function engineFileControls(c = appState.capabilities) {
+  const block = $("#engine-install");
+  const file = $("#engine-file").files[0];
+  const lock = !c?.engine_upload_limit || c.engine_override || $("#settings-protected").disabled;
+  block.disabled = lock || block.hasAttribute("aria-busy");
+  const executable = c?.engine_target?.startsWith("windows") ? "uvrip.exe" : "uvrip";
+  $("#engine-upload-help").textContent = !c?.engine_upload_limit
+    ? "This server does not support executable uploads yet."
+    : c.engine_override ? "Remove OPENRIPPER_ENGINE_COMMAND on the server to change engines here."
+    : lock ? "Finish active jobs and reviews to change engines."
+    : `Choose the extracted ${executable} for ${c.engine_target} (up to 32 MiB). The new engine takes over as soon as verification and a test scan pass.${c.ripper_backend === "simulation" ? " Simulated jobs still use the demo." : ""}`;
+  $("#engine-upload").disabled = !file || !file.size || file.size > c?.engine_upload_limit;
+  $("#engine-reset").hidden = !c?.engine_uploaded;
+}
+
+function engineUploadMessage(message, error = false) {
+  const result = $("#engine-upload-result");
+  result.textContent = message;
+  result.classList.toggle("form-error", error);
+}
+
+const engineFile = $("#engine-file");
+engineFile.addEventListener("change", () => {
+  const file = engineFile.files[0];
+  $("#engine-filename").textContent = file ? `${file.name} · ${formatBytes(file.size)}` : "or drop it here";
+  const invalid = file && (!file.size || file.size > appState.capabilities.engine_upload_limit);
+  engineUploadMessage(invalid ? "Select a non-empty executable up to 32 MiB." : "", Boolean(invalid));
+  engineFileControls();
+});
+
+async function changeEngine(useDefault) {
+  const block = $("#engine-install");
+  if (block.disabled || $("#settings-form").hasAttribute("aria-busy")) return;
+  if ($("#cfg-engine_command").value.trim() !== appState.preferences.engine_command) {
+    engineUploadMessage("Save or undo your edited engine path first.", true);
+    return;
+  }
+  const file = engineFile.files[0];
+  if (!useDefault && !file) return;
+  block.setAttribute("aria-busy", "true");
+  engineFileControls();
+  $("#engine-test").disabled = true;
+  $("#settings-save").disabled = true;
+  $("#cfg-engine_command").disabled = true;
+  engineUploadMessage(useDefault ? "Testing the default engine…" : "Verifying the executable and testing UVRIP…");
+  try {
+    const latest = $("#engine-check-latest").checked;
+    const result = useDefault
+      ? await api("/api/engine/default", { method: "POST", body: "{}" })
+      : await api(`/api/engine/upload?check_latest=${latest}`, {
+          method: "POST", body: file, headers: {"Content-Type": "application/octet-stream"},
+        });
+    appState.preferences.engine_command = result.engine_command;
+    $("#cfg-engine_command").value = result.engine_command;
+    engineFile.value = "";
+    $("#engine-filename").textContent = "or drop it here";
+    $("#engine-check-latest").checked = false;
+    await refreshCapabilities();
+    engineUploadMessage(`${useDefault ? "Default engine" : result.build} active · Test scan passed with ${result.titles} titles.`);
+  } catch (error) {
+    engineUploadMessage(error.message, true);
+  } finally {
+    block.removeAttribute("aria-busy");
+    $("#engine-test").disabled = false;
+    $("#cfg-engine_command").disabled = false;
+    updateSettingsLockState();
+    engineFileControls();
+  }
+}
+
+$("#engine-upload").addEventListener("click", () => changeEngine(false));
+$("#engine-reset").addEventListener("click", () => changeEngine(true));
+
 function updateEngineStatus(c = appState.capabilities) {
+  engineFileControls(c);
   const status = $("#engine-status");
   const simulation = c?.ripper_backend === "simulation";
   const missing = !simulation && c?.engine_available === false;
@@ -3753,7 +3828,7 @@ function updateEngineStatus(c = appState.capabilities) {
     : missing
       ? "UVRIP wasn’t found. Install it on the server or set its executable path below."
       : c?.engine_available
-        ? `UVRIP found · ${c.engine_command || "uvrip"}`
+        ? `UVRIP ${c.engine_release || "found"} · ${c.engine_uploaded ? "Uploaded executable" : c.engine_command || "uvrip"}`
         : "Unable to check UVRIP availability.";
 }
 

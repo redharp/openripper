@@ -53,6 +53,9 @@ The Linux x64 build includes [UVRIP v0.2.0](https://github.com/redharp/uvrip/rel
 and FFmpeg. This version supports Blu-ray, including UHD on compatible drives.
 DVD and audio CD ripping are unsupported.
 
+To change UVRIP without rebuilding, open **Settings → UVRIP engine** and
+[upload a verified executable](docs/UVRIP-PACKAGING.md#upload-an-executable).
+
 ```sh
 git clone https://github.com/redharp/openripper.git
 cd openripper
