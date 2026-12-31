@@ -1,0 +1,98 @@
+#drive-grid {
+  container: drives / inline-size;
+  min-width: 0;
+}
+#drive-grid .drive-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 13rem;
+  align-items: start;
+  gap: 10px 24px;
+  padding: 14px 0;
+}
+#drive-grid summary {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) 9rem 16px;
+  gap: 12px;
+  min-height: 44px;
+}
+#drive-grid .drive-icon {
+  width: 24px;
+  height: 24px;
+}
+#drive-grid .drive-info strong {
+  font-size: 1rem;
+  font-weight: 580;
+  letter-spacing: -.015em;
+}
+#drive-grid .drive-meta-row {
+  display: block;
+  font-size: .84rem;
+  margin-top: 3px;
+  font-variant-numeric: tabular-nums;
+}
+#drive-grid .state-pill {
+  line-height: 1.35;
+  gap: 7px;
+  font-size: .86rem;
+  font-weight: 520;
+}
+#drive-grid .state-pill::before { flex: 0 0 6px; height: 6px; }
+#drive-grid .state-pill.awaiting_start { color: var(--success); }
+#drive-grid .state-pill.publishing { color: var(--accent-ink); }
+#drive-grid .state-pill.needs_review { color: var(--warning); }
+#drive-grid .disclosure { width: 16px; transition: transform var(--ease); }
+#drive-grid .drive-hardware {
+  padding: 10px 0 4px 36px;
+  color: var(--muted);
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+#drive-grid .compat-pill { margin: 4px 0; }
+#drive-grid .drive-feedback { grid-column: 1 / -1; margin: 0; overflow-wrap: anywhere; }
+#drive-grid .drive-actions {
+  margin: 0;
+  min-height: 44px;
+  justify-content: flex-end;
+  gap: 6px 12px;
+}
+#drive-grid button {
+  padding: 8px 12px;
+  font-size: .86rem;
+  font-weight: 550;
+  min-height: 36px;
+}
+#drive-grid .mini-button {
+  color: var(--ink);
+  border-color: var(--line);
+  background: var(--surface-subtle);
+}
+#drive-grid :is([data-action="start-pending"], [data-action="rip"], [data-action="review"]) {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+#drive-grid .mini-button:hover { border-color: var(--line-hover); }
+#drive-grid .text-button { padding-inline: 2px; color: var(--muted); }
+#drive-grid .text-button:hover { color: var(--ink); }
+#drive-grid :is([data-action="cancel"], [data-action="duplicate-rerip"]):hover { color: var(--danger); }
+#drive-grid > .muted { padding-block: 18px; }
+
+@container drives (max-width: 650px) {
+  #drive-grid .drive-row { grid-template-columns: minmax(0, 1fr); }
+  #drive-grid .drive-actions { justify-content: flex-start; padding-left: 36px; min-height: 0; }
+}
+@container drives (max-width: 440px) {
+  #drive-grid summary { grid-template-columns: 24px minmax(0, 1fr) 16px; row-gap: 5px; }
+  #drive-grid .state-pill { grid-column: 2 / -1; }
+  #drive-grid .disclosure { grid-column: 3; grid-row: 1; }
+  #drive-grid button { min-height: 40px; }
+}
+@container drives (max-width: 280px) {
+  #drive-grid .drive-icon { display: none; }
+  #drive-grid summary { grid-template-columns: minmax(0, 1fr) 16px; }
+  #drive-grid .state-pill { grid-column: 1 / -1; }
+  #drive-grid .disclosure { grid-column: 2; }
+  #drive-grid :is(.drive-actions, .drive-hardware) { padding-left: 0; }
+}

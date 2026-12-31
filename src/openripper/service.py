@@ -954,6 +954,8 @@ class RipperService:
         self, job_id: str, drive: DriveInfo, *, media_type: str | None = None
     ) -> None:
         try:
+            # A settings change during a scan must not waive its promised approval.
+            review_before_rip = self.settings.review_before_rip
             self._update_job(job_id, status="scanning")
             titles = await self._scan_disc(job_id, drive.device)
             if not titles:
@@ -1094,7 +1096,7 @@ class RipperService:
             duplicate_review = (
                 not unresolved and bool(duplicate) and job_id not in self._approved_rerips
             )
-            if self.settings.review_before_rip or duplicate_review or uncertain_selection:
+            if review_before_rip or duplicate_review or uncertain_selection:
                 if duplicate_review:
                     assert duplicate is not None
                     dup_title = duplicate["title"] or duplicate["disc_name"]
@@ -2273,7 +2275,10 @@ class RipperService:
         if not job or job.get("status") != "needs_review":
             return None
         titles = job.get("titles")
-        if titles is not None:
+        if "has_ripped_files" in job:
+            if job["has_ripped_files"]:
+                return None
+        elif titles is not None:
             if any(item.get("ripped_path") for item in titles):
                 return None
         else:
@@ -2738,6 +2743,10 @@ class RipperService:
             raise KeyError(job_id)
         if job["status"] == "publishing":
             raise ValueError("Files are being published; wait for publication to finish")
+        if job["status"] == "needs_review":
+            raise ValueError("This job needs review. Use Discard to remove it without publishing")
+        if job["status"] not in ACTIVE_STATUSES:
+            raise ValueError("Job is not currently running")
         encode_task = self._encode_tasks.get(job_id)
         if encode_task:
             await self._encode_queue.remove(job_id)
@@ -2764,32 +2773,6 @@ class RipperService:
             current = self.database.fetchone("SELECT status FROM jobs WHERE id=?", (job_id,))
             if current and current["status"] in {"queued", "awaiting_start", "scanning", "ripping"}:
                 await self._record_ingest_end(job_id, "cancelled", "Cancelled")
-            return
-        if job["status"] not in (*ACTIVE_STATUSES, "needs_review"):
-            raise ValueError("Job is not currently running")
-        if job["status"] == "needs_review":
-            async with self._job_lock(job_id):
-                current_job = self.database.job_detail(job_id)
-                if not current_job:
-                    raise KeyError(job_id)
-                if current_job["status"] == "publishing":
-                    raise ValueError("Files are being published; wait for publication to finish")
-                if current_job["status"] != "needs_review":
-                    raise ValueError("Job is not currently running")
-                stage_path = current_job["stage_path"] or ""
-                if stage_path and ".openripper-staging" in Path(stage_path).parts:
-                    self._cleanup_staging(stage_path)
-                    self.database.execute(
-                        "UPDATE titles SET ripped_path='' WHERE job_id=?", (job_id,)
-                    )
-                self._update_job(
-                    job_id,
-                    status="cancelled",
-                    error="Cancelled",
-                    completed_at=now_iso(),
-                )
-                self.database.add_event("Job cancelled", job_id=job_id, level="warning")
-            await self.broadcast()
             return
         if job["status"] in {"encoding_queued", "encoding"}:
             await self._encode_queue.remove(job_id)
@@ -2932,6 +2915,7 @@ class RipperService:
             "queue_controls_supported": True,
             "slot_overrides_active": len(self._semaphore.active_overrides),
             "auto_rip": self.settings.auto_rip,
+            "review_before_rip": self.settings.review_before_rip,
             "updated_at": now_iso(),
         }
         return snapshot

@@ -52,6 +52,8 @@ def main() -> None:
             "integrations.js",
             "styles.css",
             "player.css",
+            "drives.css",
+            "queue.css",
             "preferences.css",
             "library.css",
             "showcase.webp",

@@ -234,9 +234,6 @@ html, body { overflow-x: clip; }
 #drives-button { gap: 8px; min-height: 42px; font-weight: 500; }
 #drives-button:hover, .focus-film:hover { color: var(--accent-ink); }
 #drive-count { background: var(--surface-subtle); margin-left: 0; border-radius: 6px; padding: 2px 7px; font-size: .8rem; }
-#automation-status { font-weight: 500; gap: 10px; }
-#automation-status::after { background: radial-gradient(circle 8px at 10.5px, white 95%, transparent) var(--input-border); }
-#automation-status[aria-checked="true"]::after { background: radial-gradient(circle 8px at 24.5px, white 95%, transparent) var(--beam); }
 .film-row {
   display: grid;
   grid-template-columns: 64px minmax(145px,1fr) minmax(115px,.58fr) minmax(200px,1.2fr) minmax(230px,1fr);
@@ -278,9 +275,6 @@ html, body { overflow-x: clip; }
 .mini-progress .job-note, .film-row .warning { grid-column: 1 / -1; margin: 0; }
 .inspector-heading { display:flex; justify-content:space-between; align-items:center; padding-bottom: 18px; }
 .inspector-heading h2 { font-size: 1.45rem; }
-#drives-dialog { width: min(94%, 510px); padding: 24px; }
-#drives-dialog .sidebar { margin: 0; }
-#drives-dialog .sidebar section { border: 0; padding: 18px 0; border-radius: 0; border-top: 1px solid var(--line); }
 #capacity-button { margin-top: 14px; }
 #storage-alert { width: 100%; margin: 12px 0; }
 @media(max-width: 1080px) {
@@ -420,7 +414,7 @@ html, body { overflow-x: clip; }
 }
 #queue .job-actions:has(.discard) .mini-button .glyph { display: none; }
 #queue .job-actions:has(.discard) .mini-button { border-radius: 30px; padding-inline: 14px; }
-#review-form .discard, #job-dialog .discard { margin-right: auto; }
+#review-form .discard, #job-panel .discard { margin-right: auto; }
 #clear-dialog {
   width: min(490px, calc(100% - 24px));
   border: 1px solid var(--line-strong);

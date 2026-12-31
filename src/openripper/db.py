@@ -507,6 +507,18 @@ class Database:
                     .limit(50)
                 ).all()
             ]
+            reviews = [job for job in (*active, *history) if job["status"] == "needs_review"]
+            if reviews:
+                review_ids = {job["id"] for job in reviews}
+                ripped_ids = set(
+                    session.scalars(
+                        select(Title.job_id)
+                        .where(Title.job_id.in_(review_ids), Title.ripped_path != "")
+                        .distinct()
+                    )
+                )
+                for job in reviews:
+                    job["has_ripped_files"] = job["id"] in ripped_ids
             counts = dict(
                 session.execute(select(Job.status, func.count()).group_by(Job.status)).all()
             )

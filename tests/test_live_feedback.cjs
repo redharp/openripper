@@ -438,6 +438,12 @@ wsCtx.renderQueue = () => {
 wsCtx.scheduleActivityHydration = () => {
   detailHydrateCalls += 1;
 };
+// Scan progress can be 100% before any files have been written.
+const scanned = {status: "needs_review", progress: 1, media_type: "tv", has_ripped_files: false};
+assert.equal(wsCtx.reviewAction(scanned), "Choose titles");
+assert.equal(wsCtx.reviewAction({...scanned, has_ripped_files: true}), "Match episodes");
+assert.equal(wsCtx.reviewAction({...scanned, has_ripped_files: true, media_type: "movie"}), "Review & publish");
+assert.equal(wsCtx.reviewAction({titles: [{ripped_path: "/staging/movie.mkv"}]}), "Review & publish");
 wsCtx.appState.detailJobId = "rip-1";
 wsCtx.appState.overview.active_jobs[0].status = "ripping";
 wsCtx.appState.overview.active_jobs[0].telemetry = {
@@ -459,7 +465,7 @@ wsCtx.applySocketPayload({
 });
 assert.equal(wsCtx.appState.overview.active_jobs[0].status, "ripping", "Empty status string must not wipe job status");
 assert.equal(queueRebuildCalls, 1, "Phase transition out of opening_title must rebuild #queue");
-assert.equal(detailHydrateCalls, 1, "Open detail modal must schedule activity hydration on matching telemetry tick");
+assert.equal(detailHydrateCalls, 1, "Open detail panel must schedule activity hydration on matching telemetry tick");
 console.log("Slim telemetry ticks, encode queue status, and duplicate detection checks passed");
 
 const queue = {

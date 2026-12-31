@@ -414,7 +414,7 @@ $("#notification-history-refresh")?.addEventListener("click", async () => {
 
 async function openNaming(jobId) {
   namingJob = await api(`/api/jobs/${jobId}`);
-  $("#job-dialog").close();
+  closeJobDetail();
   $("#naming-heading").textContent = `Process names · ${titleFor(namingJob)}`;
   $("#naming-provider").value =
     namingJob.media_type === "tv" ? "sonarr" : "radarr";

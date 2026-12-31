@@ -399,30 +399,12 @@ main {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
-.queue-toolbar, #automation-status {
+.queue-toolbar {
   display: flex;
   align-items: center;
   gap: 18px;
   color: var(--muted);
   font-size: .9rem;
-}
-#automation-status {
-  background: none;
-  color: var(--ink);
-  border: none;
-  font-weight: 550;
-  gap: 9px;
-  padding: 8px 0;
-}
-#automation-status::after {
-  content: "";
-  width: 35px;
-  height: 21px;
-  border-radius: 11px;
-  background: radial-gradient(circle 8px at 10.5px, var(--surface) 95%, transparent) var(--muted);
-}
-#automation-status[aria-checked="true"]::after {
-  background: radial-gradient(circle 8px at 24.5px, var(--surface) 95%, transparent) var(--accent);
 }
 #capacity-button { font-weight: 500; }
 .group-heading {
@@ -1582,19 +1564,13 @@ dialog::backdrop {
 .episode-name-field { grid-column: 1 / -1; }
 .episode-file select { width: 100%; min-width: 0; }
 .episode-file .path, .episode-file .field-help { overflow-wrap: anywhere; }
-#review-dialog .title-option { flex-wrap: wrap; }
-#review-dialog .title-option span { flex-basis: 100%; margin-left: 26px; }
 @media (max-width: 600px) {
   .episode-search { align-items: stretch; flex-direction: column; }
   .episode-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .matching-heading { align-items: start; flex-direction: column; }
 }
 
-#review-form > .dialog-actions { position: sticky; bottom: -28px; background: var(--surface); padding: 16px 0; border-top: 1px solid var(--line); z-index: 1; }
 .episode-file legend label { display: inline-flex; align-items: center; gap: 8px; }
-@media (max-width: 600px) {
-  #review-form > .dialog-actions { bottom: -20px; }
-}
 .section-heading-actions {
   display: flex;
   align-items: center;

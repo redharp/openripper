@@ -392,15 +392,78 @@ def test_auto_rip_switch_preserves_settings_and_does_not_apply_failed_save(tmp_p
         assert saved["integrations"]["sonarr"]["api_key"] == "test-value"
         assert saved["drive_paths"] == settings.drive_paths
         assert saved["preferred_languages"] == "fra,jpn"
-        for invalid in ({"auto_rip": "yes"}, {"auto_rip": False, "library_root": "/elsewhere"}):
+        for invalid in (
+            {},
+            {"auto_rip": "yes"},
+            {"review_before_rip": 1},
+            {"auto_rip": False, "review_before_rip": None},
+            {"auto_rip": False, "library_root": "/elsewhere"},
+        ):
             assert client.patch("/api/settings", json=invalid).status_code == 422
 
         def fail_save(_settings):
             raise OSError("Disk full")
 
         monkeypatch.setattr("openripper.api.persist_settings", fail_save)
-        assert client.patch("/api/settings", json={"auto_rip": False}).status_code == 422
-        assert client.get("/api/settings").json()["auto_rip"] is True
+        both = {"auto_rip": False, "review_before_rip": True}
+        assert client.patch("/api/settings", json=both).status_code == 422
+        assert client.get("/api/settings").json() == response.json()
+
+
+def test_changing_automation_does_not_approve_held_titles_or_publish_files(tmp_path):
+    settings = Settings(
+        library_root=tmp_path,
+        movie_root=tmp_path / "Movies",
+        tv_root=tmp_path / "TV",
+        database_url=f"sqlite:///{tmp_path / 'app.db'}",
+        preferences_path=tmp_path / "prefs.json",
+        simulate=True,
+        auto_rip=False,
+        poll_interval=999,
+        compatibility_check=False,
+        udev_discovery=False,
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        client.post("/api/poll")
+        (pending,) = client.get("/api/overview").json()["active_jobs"]
+        db = app.state.database
+        db.update_job(pending["id"], status="needs_review")
+        source = tmp_path / "staged.mkv"
+        source.write_bytes(b"kept")
+        db.create_job({
+            "id": "finished",
+            "drive_id": pending["drive_id"],
+            "disc_name": "OTHER_DISC",
+            "status": "needs_review",
+            "fingerprint": "other",
+        })
+        db.replace_titles("finished", [{"index": 0, "selected": True}])
+        db.execute("UPDATE titles SET ripped_path=? WHERE job_id='finished'", (str(source),))
+        before = client.get("/api/settings").json()
+        preview = client.patch("/api/settings", json={"review_before_rip": True})
+        assert preview.json() == {**before, "review_before_rip": True}
+        assert json.loads(settings.preferences_path.read_text())["review_before_rip"] is True
+        changed = {"auto_rip": True, "review_before_rip": False}
+        assert client.patch("/api/settings", json=changed).json() == {**before, **changed}
+        client.post("/api/poll")
+        snapshot = client.get("/api/overview").json()
+        assert snapshot["runtime"]["auto_rip"] is True
+        assert snapshot["runtime"]["review_before_rip"] is False
+        for group in ("active_jobs", "history"):
+            reviews = {
+                j["id"]: j["has_ripped_files"]
+                for j in snapshot[group] if j["status"] == "needs_review"
+            }
+            assert reviews == {pending["id"]: False, "finished": True}
+        assert client.post("/api/jobs/finished/cancel").status_code == 409
+        values = {**before, "auto_rip": True, "review_before_rip": True}
+        assert client.put("/api/settings", json=values).json() == values
+        assert client.get("/api/overview").json()["runtime"]["review_before_rip"] is True
+        values["library_root"] = str(tmp_path / "elsewhere")
+        assert client.put("/api/settings", json=values).status_code == 409
+        assert db.job_detail("finished")["status"] == "needs_review"
+        assert source.read_bytes() == b"kept"
 
 
 @pytest.mark.parametrize("value", ["1", "true", "TRUE", " yes "])

@@ -301,7 +301,7 @@ async def test_startup_recovery_preserves_publishing_and_cleans_only_marked_dire
 
 
 @pytest.mark.asyncio
-async def test_cancel_job_protects_tracked_publishing_and_allows_needs_review(
+async def test_stale_cancel_protects_publishing_and_finished_review_files(
     tmp_path: Path,
 ) -> None:
     service = make_service(tmp_path, output_mode="library", auto_rip=False)
@@ -330,7 +330,7 @@ async def test_cancel_job_protects_tracked_publishing_and_allows_needs_review(
         gate.set()
         await task
 
-    # needs_review job can be cancelled and its staging directory is cleaned up.
+    # A stale Cancel action must not double as consent to discard the finished files.
     stage = service.staging_folder(drive.id, "movie", "job-review")
     stage.mkdir(parents=True)
     staged_mkv = stage / "title00.mkv"
@@ -351,12 +351,29 @@ async def test_cancel_job_protects_tracked_publishing_and_allows_needs_review(
         "UPDATE titles SET ripped_path=? WHERE job_id=?", (str(staged_mkv), "job-review")
     )
 
-    await service.cancel_job("job-review")
-    cancelled = service.database.job_detail("job-review")
-    assert cancelled is not None
-    assert cancelled["status"] == "cancelled"
-    assert not stage.exists()
-    assert not cancelled["titles"][0]["ripped_path"]
+    with pytest.raises(ValueError, match="Discard"):
+        await service.cancel_job("job-review")
+    review = service.database.job_detail("job-review")
+    assert review["status"] == "needs_review"
+    assert review["titles"][0]["ripped_path"] == str(staged_mkv)
+    assert staged_mkv.read_bytes() == b"staged"
+
+
+async def test_disabling_preview_cannot_release_an_in_progress_scan(tmp_path, monkeypatch):
+    service = make_service(tmp_path, review_before_rip=True)
+    original_scan = service.backend.scan_disc
+
+    async def scan(device, progress=None):
+        service.settings.review_before_rip = False
+        return await original_scan(device, progress=progress)
+
+    monkeypatch.setattr(service.backend, "scan_disc", scan)
+    await service.poll_once()
+    await finish(service)
+    (job,) = service.overview()["active_jobs"]
+    assert job["status"] == "needs_review"
+    assert not job["has_ripped_files"]
+    assert not list(service.settings.library_root.rglob("*.mkv"))
 
 
 @pytest.mark.asyncio

@@ -1,8 +1,8 @@
 # OpenRipper screenshots
 
 These Chromium captures show the running app. The [three-drive demo](../README.md#try-it-without-a-drive)
-uses original artwork, fictional titles and simulated transfers. The settings
-screens come from a local Docker build running the public UVRIP executable.
+uses original artwork, fictional titles and simulated transfers. The UVRIP test screen
+comes from a local Docker build running the public UVRIP executable.
 
 ## Rip queue
 
@@ -12,6 +12,19 @@ Select the large disc or **Details** to inspect the current title and output pat
 ![Afterlight in focus with two other Blu-rays in the queue](screenshots/rip-queue.jpg)
 
 [Northbound in focus](screenshots/rip-queue-dark.png) · [Light appearance](screenshots/rip-queue-light.jpg) · [Phone layout](screenshots/rip-queue-mobile.png)
+
+## Choose titles in the queue
+
+Open **Drives** to see the disc and controls for each drive. When a scan needs
+your input, the title picker opens in the queue. Select **Later** to keep your
+draft in this tab while you work on another disc.
+
+These simulated discs paused in **Preview every disc**. Switching back to
+**Auto-rip** leaves those decisions in your hands.
+
+![Choosing a feature while three drives are visible](screenshots/inline-review.png)
+
+[Review on a phone](screenshots/inline-phone.png)
 
 ## Before inserting a disc
 

@@ -33,12 +33,12 @@ function updateEpisodeReview() {
   $("#episode-matching").hidden = !matching;
   $("#review-titles").closest("fieldset").hidden = matching;
   $("#review-season").closest("label").hidden = matching;
-  $("#review-heading").textContent = matching ? "Match episodes" : appState.reviewBeforeRip ? "Preview this rip" : "Name this rip";
+  $("#review-heading").textContent = matching ? "Match episodes" : appState.reviewBeforeRip ? "Choose titles" : "Review & publish";
   $("#review-description").textContent = matching
-    ? "Ripping is finished. Confirm the show and match each selected file to its actual episode. You can close this screen and return later."
+    ? "Files saved. Match the selected files to episodes before publishing."
     : appState.reviewBeforeRip
-      ? appState.reviewJob?.error || "Choose the titles to copy. You can match TV episodes after ripping."
-      : "Confirm the name and selected files to publish this rip.";
+      ? appState.reviewJob?.error || "Check the selection and name before ripping."
+      : "Files saved. Check the name and selection before publishing to your library.";
   $("#publish-button").textContent = appState.reviewBeforeRip ? "Start selected titles" : matching ? "Publish matched episodes" : "Publish to library";
   const chosen = new Set($$('input[name="selected_title"]:checked').map(el => Number(el.value)));
   const selectedBytes = (appState.reviewJob?.titles || [])

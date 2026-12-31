@@ -210,8 +210,9 @@ class StartRequest(BaseModel):
     media_type: str = Field(default="auto", pattern="^(auto|movie|tv)$")
 
 
-class AutoRipUpdate(BaseModel, extra="forbid"):
-    auto_rip: bool = Field(strict=True)
+class AutomationUpdate(BaseModel, extra="forbid"):
+    auto_rip: bool | None = Field(default=None, strict=True)
+    review_before_rip: bool | None = Field(default=None, strict=True)
 
 
 class PreferencesUpdate(BaseModel):
@@ -746,17 +747,28 @@ def create_app(
         return {"cleared": count}
 
     @app.patch("/api/settings")
-    async def set_auto_rip(payload: AutoRipUpdate) -> dict[str, Any]:
+    async def set_automation(payload: AutomationUpdate) -> dict[str, Any]:
+        changes = payload.model_dump(exclude_unset=True)
+        if not changes or None in changes.values():
+            raise HTTPException(422, "Supply a boolean for auto_rip or review_before_rip")
         async with service._poll_lock:
-            updated = replace(settings, auto_rip=payload.auto_rip)
+            updated = replace(settings, **changes)
             try:
                 persist_settings(updated)
             except OSError as exc:
-                raise HTTPException(422, f"Could not save automatic ripping: {exc}") from exc
+                raise HTTPException(422, f"Could not save automation settings: {exc}") from exc
             settings.auto_rip = updated.auto_rip
-            database.add_event(
-                "Automatic ripping enabled" if settings.auto_rip else "Automatic ripping paused"
-            )
+            settings.review_before_rip = updated.review_before_rip
+            if "auto_rip" in changes:
+                database.add_event(
+                    "Automatic ripping enabled" if settings.auto_rip else "Automatic ripping paused"
+                )
+            if "review_before_rip" in changes:
+                database.add_event(
+                    "Title preview enabled for future scans"
+                    if settings.review_before_rip
+                    else "Title preview disabled for future scans"
+                )
         await service.broadcast()
         return settings.public_preferences()
 
@@ -819,6 +831,7 @@ def create_app(
             protected = set(values) - {
                 "max_concurrent_rips",
                 "auto_rip",
+                "review_before_rip",
                 "min_free_gb",
                 "max_concurrent_encodes",
             }
@@ -835,8 +848,8 @@ def create_app(
             ):
                 raise HTTPException(
                     409,
-                    "While jobs are active, only automatic ripping, concurrent rips, "
-                    "concurrent encodes, and minimum free space can change",
+                    "While jobs are active, only automatic ripping, title preview, "
+                    "concurrent rips, concurrent encodes, and minimum free space can change",
                 )
             try:
                 for name in ("disc_folder_template", "movie_name_template", "tv_name_template"):

@@ -13,6 +13,19 @@ or TV library. Anything uncertain waits for your review.
 
 [More screenshots](docs/SCREENSHOTS.md) · Demo data shown.
 
+## When you insert a disc
+
+Choose a mode beside **Drives** in the queue.
+
+- **Auto-rip** scans and starts confident selections automatically.
+- **Preview every disc** scans automatically and lets you choose titles before ripping.
+- **Manual start** waits for you to start each disc.
+
+Duplicates and uncertain selections still pause. Changing modes leaves existing
+reviews pending. Use **Choose titles** before a rip, **Review & publish** for
+saved movies or **Match episodes** for TV. You can keep [the drive list open](docs/SCREENSHOTS.md#choose-titles-in-the-queue)
+throughout.
+
 ## Try it without a drive
 
 From a checkout with Docker Compose 2.24.4 or newer, run

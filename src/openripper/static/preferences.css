@@ -132,7 +132,7 @@
   align-items: center;
 }
 .settings-view .button,
-#job-dialog .button {
+#job-panel .button {
   font-weight: 560;
   border-radius: var(--radius-pill);
   font-size: .95rem;
@@ -166,7 +166,7 @@
   font-variant-numeric: tabular-nums;
 }
 @media (forced-colors: none) {
-  #settings-auto {
+  :is(#settings-auto, #cfg-review_before_rip) {
     appearance: none;
     width: 40px;
     height: 24px;
@@ -176,7 +176,7 @@
     cursor: pointer;
     transition: background var(--ease);
   }
-  #settings-auto::before {
+  :is(#settings-auto, #cfg-review_before_rip)::before {
     display: block;
     content: "";
     width: 18px;
@@ -185,45 +185,39 @@
     background: var(--ink);
     transition: transform var(--ease);
   }
-  #settings-auto:checked { background: var(--accent); }
-  #settings-auto:checked::before {
+  :is(#settings-auto, #cfg-review_before_rip):checked { background: var(--accent); }
+  :is(#settings-auto, #cfg-review_before_rip):checked::before {
     transform: translateX(16px);
     background: var(--button-ink);
   }
 }
 
 /* Job inspector */
-#job-dialog {
-  width: min(690px, calc(100vw - 24px));
-  max-height: 90dvh;
-  padding: 0;
-  border: 1px solid var(--line-strong);
-  scrollbar-width: thin;
-  overscroll-behavior: contain;
+#job-panel {
+  margin-block: 12px 24px;
+  border-radius: var(--radius);
+  background: var(--surface);
   overflow-wrap: anywhere;
   --inset: clamp(19px, 4vw, 32px);
 }
-#job-dialog::backdrop { backdrop-filter: blur(6px); }
-#job-dialog .dialog-head,
-#job-dialog .dialog-actions {
-  position: sticky;
-  background: var(--surface);
-  z-index: 1;
+#job-panel .dialog-head,
+#job-panel .dialog-actions {
   align-items: center;
   padding: 18px var(--inset);
 }
-#job-dialog .dialog-head {
-  top: 0;
+#job-panel .dialog-head {
+  flex-wrap: wrap;
   margin: 0;
   padding-top: 24px;
   padding-bottom: 10px;
 }
+#job-panel .dialog-head > div { flex: 1 1 220px; }
 #job-dialog-title {
   font-size: clamp(1.32rem, 3vw, 1.62rem);
   letter-spacing: -.035em;
   font-weight: 610;
 }
-#job-dialog .icon-button {
+#job-panel .icon-button {
   display: grid;
   place-items: center;
   color: var(--muted);
@@ -231,8 +225,8 @@
   border-radius: 50%;
   background: var(--surface-subtle);
 }
-#job-dialog .icon-button:hover { color: var(--ink); }
-#job-dialog .icon-button:focus-visible { outline-width: 2px; outline-offset: 2px; }
+#job-panel .icon-button:hover { color: var(--ink); }
+#job-panel .icon-button:focus-visible { outline-width: 2px; outline-offset: 2px; }
 .job-dialog-body {
   padding-inline: var(--inset);
   display: grid;
@@ -247,68 +241,67 @@
   border-left: 1px solid var(--line-strong);
   align-self: center;
 }
-#job-dialog .status-pill {
+#job-panel .status-pill {
   background: transparent;
   padding: 0;
   font-size: .9rem;
 }
-#job-dialog .status-pill::before {
+#job-panel .status-pill::before {
   content: "";
   width: 7px;
   height: 7px;
   background: currentColor;
   border-radius: 50%;
 }
-#job-dialog .detail-stats {
+#job-panel .detail-stats {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   margin: 20px 0 0;
   gap: 16px;
 }
-#job-dialog .detail-stats span { font-size: .86rem; }
-#job-dialog .detail-stats strong {
+#job-panel .detail-stats span { font-size: .86rem; }
+#job-panel .detail-stats strong {
   font-size: 1.12rem;
   letter-spacing: -.02em;
   font-weight: 570;
   font-variant-numeric: tabular-nums;
 }
-#job-dialog .detail-block {
+#job-panel .detail-block {
   margin-top: 20px;
   padding-top: 18px;
   font-size: .92rem;
 }
-#job-dialog .detail-block h3 {
+#job-panel .detail-block h3 {
   font-size: 1rem;
   margin-bottom: 8px;
   font-weight: 600;
 }
-#job-dialog .detail-block .path { font-size: .87rem; }
-#job-dialog summary { color: var(--muted); }
-#job-dialog summary:hover { color: var(--accent-ink); }
-#job-dialog .detail-list > div {
+#job-panel .detail-block .path { font-size: .87rem; }
+#job-panel summary { color: var(--muted); }
+#job-panel summary:hover { color: var(--accent-ink); }
+#job-panel .detail-list > div {
   padding: 5px 0;
   border: 0;
 }
-#job-dialog .detail-list > div:has(small[title]) {
+#job-panel .detail-list > div:has(small[title]) {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 20px;
 }
-#job-dialog .detail-list strong {
+#job-panel .detail-list strong {
   font-size: .91rem;
   font-weight: 450;
 }
-#job-dialog .detail-list small { font-size: .86rem; }
-#job-dialog .detail-list small[title] {
+#job-panel .detail-list small { font-size: .86rem; }
+#job-panel .detail-list small[title] {
   margin-top: 0;
   flex-shrink: 0;
 }
-#job-dialog .dialog-actions {
-  bottom: 0;
+#job-panel .dialog-actions {
   border-top: 1px solid var(--line);
   margin-inline: calc(-1 * var(--inset));
 }
-#job-dialog .button-danger {
+#job-panel .button-danger {
   margin-right: auto;
   border-color: transparent;
 }
@@ -341,14 +334,14 @@
   #settings-queue .field-help { margin-right: 0; }
   #settings-queue :is(.field, .check-field):not(:first-child) { margin-top: 18px; }
   #settings-queue input[type="number"] { width: 72px; }
-  #job-dialog .detail-stats { gap: 8px; grid-template-columns: 1fr 1fr 1.4fr; }
-  #job-dialog .detail-stats strong { font-size: .98rem; }
-  #job-dialog .detail-stats:has(> div:only-child) { grid-template-columns: 1fr; }
-  #job-dialog .dialog-actions { padding-block: 14px; }
-  #job-dialog .button { white-space: normal; }
+  #job-panel .detail-stats { gap: 8px; grid-template-columns: 1fr 1fr 1.4fr; }
+  #job-panel .detail-stats strong { font-size: .98rem; }
+  #job-panel .detail-stats:has(> div:only-child) { grid-template-columns: 1fr; }
+  #job-panel .dialog-actions { padding-block: 14px; }
+  #job-panel .button { white-space: normal; }
 }
 @media (max-width: 360px) {
-  #job-dialog .detail-stats { grid-template-columns: 1fr; }
-  #job-dialog .detail-stats > div { display: flex; align-items: baseline; gap: 8px; }
-  #job-dialog .detail-stats strong { margin: 0 0 0 auto; text-align: right; }
+  #job-panel .detail-stats { grid-template-columns: 1fr; }
+  #job-panel .detail-stats > div { display: flex; align-items: baseline; gap: 8px; }
+  #job-panel .detail-stats strong { margin: 0 0 0 auto; text-align: right; }
 }
