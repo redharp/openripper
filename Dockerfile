@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # UVRIP's Linux release is dynamically linked against glibc.
-FROM python:3.14-slim-trixie
+FROM python:3.15-slim-trixie
 ARG VERSION=0.4.1
 LABEL org.opencontainers.image.title="OpenRipper"
 LABEL org.opencontainers.image.description="Self-hosted automatic Blu-ray ripping with UVRIP"
