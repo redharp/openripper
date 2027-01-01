@@ -169,6 +169,36 @@ def test_symlinked_destination_is_refused(server):
     assert not (real / "KEYDB.cfg").exists()
 
 
+def test_symlink_into_makemkv_data_dir_is_written_through(server):
+    client, _, private_dir = server
+    data_dir = private_dir.parent / "data"
+    data_dir.mkdir(parents=True)
+    real = data_dir / "_private_data.tar"
+    real.write_bytes(b"old")
+    private_dir.mkdir(parents=True)
+    (private_dir / "_private_data.tar").symlink_to(real)
+    tar = _private_data_tar({"hkd_00000200.bin": _hkd()})
+    response = client.post(URL, headers=HEADERS, content=tar)
+    assert response.status_code == 200, response.text
+    assert (private_dir / "_private_data.tar").is_symlink()
+    assert real.read_bytes() == tar
+    assert key_material.uvrip_environment() == {"UVRIP_HK_CACHE": str(real.resolve())}
+    assert client.get("/api/capabilities").json()["private_data_installed"] is True
+
+
+def test_symlink_outside_the_config_directory_is_refused(server):
+    client, _, private_dir = server
+    outside = private_dir.parent.parent / "outside"
+    outside.mkdir(parents=True)
+    real = outside / "_private_data.tar"
+    real.write_bytes(b"old")
+    private_dir.mkdir(parents=True)
+    (private_dir / "_private_data.tar").symlink_to(real)
+    tar = _private_data_tar({"hkd_00000200.bin": _hkd()})
+    assert client.post(URL, headers=HEADERS, content=tar).status_code == 422
+    assert real.read_bytes() == b"old"
+
+
 def test_keydb_directory_matches_uvrip_default_search_order(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     import sys as real_sys

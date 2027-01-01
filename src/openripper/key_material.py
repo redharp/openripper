@@ -76,15 +76,22 @@ def hk_cache_path() -> Path:
     return private_data_path()
 
 
-def uvrip_environment() -> dict[str, str]:
-    """Only export UVRIP_HK_CACHE when the archive is a regular file."""
+def _archive_path() -> Path | None:
+    """Resolve the HK cache to a readable regular file, following MakeMKV's data_dir link."""
     path = hk_cache_path()
     try:
-        if path.is_file() and not path.is_symlink():
-            return {"UVRIP_HK_CACHE": str(path.resolve())}
-    except OSError:
+        resolved = path.resolve(strict=True)
+        if resolved.is_file():
+            return resolved
+    except (OSError, RuntimeError):
         pass
-    return {}
+    return None
+
+
+def uvrip_environment() -> dict[str, str]:
+    """Only export UVRIP_HK_CACHE when UVRIP can open the archive as a regular file."""
+    archive = _archive_path()
+    return {"UVRIP_HK_CACHE": str(archive)} if archive else {}
 
 
 def _tar_header(block: bytes) -> bool:
@@ -145,7 +152,15 @@ def _write(directory: Path, name: str, data: bytes) -> Path:
         raise OSError("destination must be a directory")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = directory / name
-    if target.is_symlink() or (target.exists() and not target.is_file()):
+    if target.is_symlink():
+        # MakeMKV's Docker image links ~/.MakeMKV/_private_data.tar to its data_dir, so
+        # keep the link and refresh the file it points at instead of replacing the link.
+        target = target.resolve(strict=False)
+        if directory.parent.resolve() not in target.parents:
+            raise OSError("destination link must stay inside its config directory")
+        if target.parent.is_symlink() or not target.parent.is_dir():
+            raise OSError("destination link does not point inside a writable directory")
+    if target.exists() and not target.is_file():
         raise OSError("destination must be a regular file")
     temporary: Path | None = None
     try:
