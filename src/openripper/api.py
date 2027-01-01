@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 from sqlalchemy.exc import IntegrityError
 
-from . import __version__, engine_upload
+from . import __version__, engine_upload, key_material
 from .arr import PROVIDERS, ArrClient, ArrConfig, ArrError
 from .artwork import dashboard_thumbnail_path, poster_path, published_videos, thumbnail_path
 from .config import Settings, uvrip_mock_enabled
@@ -680,6 +680,12 @@ def create_app(
             "engine_release": await asyncio.to_thread(engine_upload.known_release, engine_cmd),
             "engine_uploaded": Path(engine_cmd).parent.parent
             == engine_upload.engine_directory(settings.preferences_path),
+            "key_upload_limit": key_material.MAX_UPLOAD,
+            "keydb_default": str(key_material.keydb_default_path()),
+            "private_data_default": str(key_material.private_data_path()),
+            "hk_cache": str(key_material.hk_cache_path()),
+            "keydb_installed": key_material.keydb_default_path().is_file(),
+            "private_data_installed": key_material.private_data_path().is_file(),
             "drive_init_supported": available
             and bool(getattr(service.backend, "supports_drive_init", False)),
             "verify_mkv_supported": available
@@ -799,6 +805,29 @@ def create_app(
             except OSError as exc:
                 raise HTTPException(422, "Cannot write to the engine directory.") from exc
             return {**result, "build": build}
+
+    key_update = asyncio.Lock()
+
+    @app.post("/api/keys/upload")
+    async def upload_keys(request: Request):
+        if request.headers.get("content-type") != "application/octet-stream":
+            raise HTTPException(415, "Choose KEYDB.cfg or MakeMKV’s _private_data.tar.")
+        if key_update.locked():
+            raise HTTPException(409, "A key file upload is already in progress.")
+        async with key_update:
+            data = bytearray()
+            async for chunk in request.stream():
+                if len(data) + len(chunk) > key_material.MAX_UPLOAD:
+                    raise HTTPException(413, "Key files are limited to 128 MiB.")
+                data.extend(chunk)
+            try:
+                result = await asyncio.to_thread(key_material.install, bytes(data))
+            except key_material.KeyFileError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            except OSError as exc:
+                raise HTTPException(422, "Check write access to the key destination.") from exc
+            await service.broadcast()
+            return result
 
     @app.post("/api/engine/default")
     async def restore_engine(request: Request):

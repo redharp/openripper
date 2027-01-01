@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -12,6 +13,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from . import key_material
 from .compatibility import CompatibilityInfo
 from .config import Settings, uvrip_mock_enabled
 from .process import EJECT_TIMEOUT, process_group_options, stop_process
@@ -467,6 +469,7 @@ class UVRIPBackend:
                 stdin=asyncio.subprocess.PIPE if framed else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env={**os.environ, **key_material.uvrip_environment()},
                 limit=SUBPROCESS_STREAM_LIMIT,
                 **process_group_options(),
             )

@@ -3219,7 +3219,8 @@ function updateSettingsLockState(data = appState.overview) {
   if ($("#settings-min-free-gb"))
     $("#settings-min-free-gb").disabled = p.min_free_gb == null;
   engineFileControls();
-  $("#settings-save").disabled = $("#settings-form").hasAttribute("aria-busy") || $("#engine-install").hasAttribute("aria-busy") || (busy && p.max_concurrent_rips == null);
+  keyFileControls();
+  $("#settings-save").disabled = $("#settings-form").hasAttribute("aria-busy") || $("#engine-install").hasAttribute("aria-busy") || $("#key-install").hasAttribute("aria-busy") || (busy && p.max_concurrent_rips == null);
   updateQueueLimits();
   $$(".advanced-protected").forEach((el) => (el.disabled = busy || !supported));
 }
@@ -3814,8 +3815,69 @@ async function changeEngine(useDefault) {
 $("#engine-upload").addEventListener("click", () => changeEngine(false));
 $("#engine-reset").addEventListener("click", () => changeEngine(true));
 
+function keyFileControls(c = appState.capabilities) {
+  const block = $("#key-install");
+  const file = $("#key-file").files[0];
+  const lock = !c?.key_upload_limit || block.hasAttribute("aria-busy");
+  block.disabled = lock;
+  $("#key-upload-help").textContent = !c?.key_upload_limit
+    ? "This server does not support key uploads yet."
+    : c.keydb_installed || c.private_data_installed
+      ? `KEYDB.cfg saves to ${c.keydb_default}. MakeMKV’s _private_data.tar saves to ${c.private_data_default} and UVRIP reads ${c.hk_cache}.`
+      : `Choose KEYDB.cfg (saved to ${c.keydb_default}) or MakeMKV’s _private_data.tar (saved to ${c.private_data_default}; UVRIP reads ${c.hk_cache}). Up to 128 MiB.`;
+  $("#key-upload").disabled = lock || !file || !file.size || file.size > c?.key_upload_limit;
+}
+
+function keyUploadMessage(message, error = false) {
+  const result = $("#key-upload-result");
+  result.textContent = message;
+  result.classList.toggle("form-error", error);
+}
+
+const keyFile = $("#key-file");
+keyFile.addEventListener("change", () => {
+  const file = keyFile.files[0];
+  $("#key-filename").textContent = file ? `${file.name} · ${formatBytes(file.size)}` : "or drop it here";
+  const invalid = file && (!file.size || file.size > appState.capabilities.key_upload_limit);
+  keyUploadMessage(invalid ? "Select a non-empty file up to 128 MiB." : "", Boolean(invalid));
+  keyFileControls();
+});
+
+async function uploadKeyFile() {
+  const block = $("#key-install");
+  if (block.disabled || $("#settings-form").hasAttribute("aria-busy")) return;
+  const file = keyFile.files[0];
+  if (!file) return;
+  block.setAttribute("aria-busy", "true");
+  keyFileControls();
+  $("#settings-save").disabled = true;
+  keyUploadMessage(`Uploading ${file.name}…`);
+  try {
+    const result = await api("/api/keys/upload", {
+      method: "POST", body: file, headers: {"Content-Type": "application/octet-stream"},
+    });
+    keyFile.value = "";
+    $("#key-filename").textContent = "or drop it here";
+    await refreshCapabilities();
+    keyUploadMessage(
+      result.kind === "hk_cache"
+        ? `MakeMKV private data saved to ${result.path} (${result.members} hkd_ members) · UVRIP reads ${appState.capabilities.hk_cache}.`
+        : `KEYDB.cfg saved to ${result.path}. UVRIP uses it automatically.`,
+    );
+  } catch (error) {
+    keyUploadMessage(error.message, true);
+  } finally {
+    block.removeAttribute("aria-busy");
+    updateSettingsLockState();
+    keyFileControls();
+  }
+}
+
+$("#key-upload").addEventListener("click", () => uploadKeyFile());
+
 function updateEngineStatus(c = appState.capabilities) {
   engineFileControls(c);
+  keyFileControls(c);
   const status = $("#engine-status");
   const simulation = c?.ripper_backend === "simulation";
   const missing = !simulation && c?.engine_available === false;

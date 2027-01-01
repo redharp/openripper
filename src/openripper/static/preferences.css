@@ -476,8 +476,8 @@ label.queue-option { cursor: pointer; }
 .engine-file:focus-within, .engine-file:hover { outline: 2px solid var(--accent); outline-offset: 2px; }
 .engine-install-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
 .engine-install-actions .button { border-radius: var(--radius-pill); }
-#engine-upload-result, #engine-status { overflow-wrap: anywhere; }
-#engine-upload-result:empty { display: none; }
-#engine-upload-result.form-error { color: var(--danger); }
+#engine-upload-result, #engine-status, #key-upload-result { overflow-wrap: anywhere; }
+#engine-upload-result:empty, #key-upload-result:empty { display: none; }
+#engine-upload-result.form-error, #key-upload-result.form-error { color: var(--danger); }
 .engine-install:disabled .engine-file { opacity: .55; }
 .engine-install:disabled input { cursor: default; }

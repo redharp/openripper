@@ -55,6 +55,29 @@ installation, expand **Advanced engine settings** and specify the executable pat
 `OPENRIPPER_ENGINE_COMMAND` overrides the saved path at startup. See
 [UVRIP packaging](UVRIP-PACKAGING.md) to verify a native installation.
 
+### Decryption keys
+
+Expand **Advanced engine settings** and choose a key file under **Upload a key file**.
+The server decides the destination from the file contents:
+
+| File | Saved to | Read by UVRIP |
+| --- | --- | --- |
+| `KEYDB.cfg` text | First `aacs` directory UVRIP searches for this platform | Its normal KEYDB search |
+| MakeMKV `_private_data.tar` | `~/.MakeMKV/_private_data.tar` | `UVRIP_HK_CACHE` |
+
+The first `aacs` directory is `$XDG_CONFIG_HOME/aacs` (or `~/.config/aacs`) on Linux,
+`%APPDATA%\aacs` on Windows and `~/.MakeMKV` on macOS. The server sets
+`UVRIP_HK_CACHE` for each UVRIP process when that archive exists, and an existing
+`UVRIP_HK_CACHE` or `OPENRIPPER_HK_CACHE` from the environment takes precedence over
+the uploaded copy. The Optional KEYDB.cfg path setting still wins for KEYDB because
+UVRIP receives it as `--keydb`.
+
+Uploads are limited to 128 MiB. MakeMKV's archive must be a plain TAR holding only
+regular files with at least one `hkd_XXXXXXXX.bin` member of at most 4 MiB; compressed
+archives and archives with duplicate member numbers are rejected, matching what UVRIP
+itself accepts. In Docker, `HOME=/config`, so both files land on the `/config` volume
+and survive container restarts.
+
 This release supports Blu-ray, including UHD on compatible drives. DVD
 and audio CD ripping are unsupported. If you move from an older backend,
 keep existing jobs, preferences and media in place. Old backend selections
